@@ -421,11 +421,11 @@ const STRATEGIES = [
     minM5Txns: 8,        // Nov-11: 15→8 — pump.fun coins have thinner activity
     minBuyPct: 52,       // Nov-11: 58→52 — marginal buyer edge is enough with RugCheck backing it
     minCh1: -2,          // Nov-11: 0→-2 — allow slight h1 dip as long as m5 is positive
-    maxCh1: 35,          // Nov-18: cap — coin already up 35%+ in 1h has exhausted its move; we'd be buying the top
+    maxCh1: 100,         // Nov-28: 35→100 — RSI/MACD gate guards the top; let AM catch active 40%+ h1 runs
     maxMcap: 500000,     // Nov-27: 120k→500k — diagnostic data; 100k-500k best bracket (33% win, +13.2%)
     minMcap: 12000,      // Nov-27: 15k→12k — slight floor relaxation to widen AM pool
     minAgeMinutes: 60,   // Nov-27: 15→60 — AM covers 1h–6h; PS covers <1h
-    maxAgeDays: 0.25,    // Nov-27: 0.0382→0.25 — 6h cap (360/1440); 1-6h is best window (50% win, +13.3%)
+    maxAgeDays: 7,       // Nov-28: 0.25→7 — time is not the activity gate; minM5Txns/minBuyPct/minM5Ch are; 7d ceiling for meme sanity
     minLiq: 8000,        // Nov-27: 10k→8k — lower floor to match PS; data shows 10k-100k zone viable
     minLiqLocked: 8000,  // Nov-27: 10k→8k — same update
     maxLiq: 100000,      // Nov-27: 30k→100k — extend ceiling; 100k+ consistently 0% win so cap there
