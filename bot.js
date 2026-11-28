@@ -343,6 +343,17 @@ const MOMENTUM_REENTRY_MAX_LOSS    = -0.10;               // ignore if loss > 10
 //           ageMinutes, snapshotLow, postExitLow, exitPrice, exitTime, pnlPct }
 const momentumReentryWatch = new Map();
 
+// ── SL RE-ENTRY COOLDOWN (Nov-28) ─────────────────────────────────────────
+// After a loss STOP_LOSS exit, blocks same-coin re-entry via regular scan until:
+//   (a) Within 15 min: price recovers ABOVE the SL exit price (wick) → allow
+//   (b) After  15 min: h1 change > +2% (confirmed upward structure)  → allow
+//   (c) After  24h:    record auto-cleared, coin treated as fresh
+// momentumReentryWatch entries bypass this gate (they have their own HH/HL logic).
+const slReentryCooldown    = new Map();   // address → { exitPrice, exitTime }
+const SL_REENTRY_H1_PCT    = 2;           // h1 must be > +2% after the 15-min block
+const SL_REENTRY_BLOCK_MS  = 15 * 60 * 1000;    // 15-min hard block post-SL
+const SL_REENTRY_EXPIRE_MS = 24 * 60 * 60 * 1000; // auto-clear after 24h
+
 // ═════════════════════════════════════════════════════════════════════════════
 // ─── CORE OPERATING PRINCIPLE ─────────────────────────────────────────────────
 // ═════════════════════════════════════════════════════════════════════════════
@@ -2014,6 +2025,21 @@ async function analyzeSwingData(pairAddress, ageMinutes, entryPrice, isGroupA) {
   } catch (e) {
     return { swingSL: null, skipEntry: false, lowerLow: false }; // any error → fail open
   }
+}
+
+// ── SL re-entry cooldown check (Nov-28) ─────────────────────────────────────
+// Returns true (allow entry) or false (block).
+// Called in the main scan loop before enterPosition.
+// momentumReentryWatch entries skip this check — they carry their own HH/HL gate.
+function checkSLReentryCooldown(coin) {
+  const record = slReentryCooldown.get(coin.addr);
+  if (!record) return true;
+  const elapsed = Date.now() - record.exitTime;
+  if (elapsed >= SL_REENTRY_EXPIRE_MS) { slReentryCooldown.delete(coin.addr); return true; }
+  // Within 15-min block: allow ONLY if price has recovered above the SL exit price (wick scenario)
+  if (elapsed < SL_REENTRY_BLOCK_MS) return coin.price > record.exitPrice;
+  // After 15 min: allow ONLY if h1 > +2% (confirmed upward structure, not still declining)
+  return (coin.ch1 || 0) > SL_REENTRY_H1_PCT;
 }
 
 async function enterPosition(coin, overrides = {}) {
@@ -6677,6 +6703,8 @@ async function monitorPositions() {
             // High-slippage exit (rug-like) — block 6h to avoid chasing a falling knife
             recentSLCoins.set(pos.address, Date.now());
           }
+          // SL cooldown: 15-min block then h1>+2% gate on regular-scan re-entries (Nov-28)
+          slReentryCooldown.set(pos.address, { exitPrice: exitFillPrice, exitTime: Date.now() });
         } else {
           // Profitable trailing SL (capital secured, positive P&L) — allow same-day re-entry
           enteredToday.delete(pos.address);
@@ -8085,6 +8113,28 @@ async function scanForEntries() {
         }
       }
     }
+
+    // ── SL RE-ENTRY COOLDOWN GATE (Nov-28) ───────────────────────────────────────
+    // Block re-entry of coins recently stopped out at a loss unless:
+    //   within 15 min AND price > SL exit price (quick recovery / wick), OR
+    //   after  15 min AND h1 > +2% (upward structure confirmed)
+    if (!diagnosticMode && !globalGatesBypass && !coin._momentumReentry) {
+      if (!checkSLReentryCooldown(coin)) {
+        const rec     = slReentryCooldown.get(coin.addr);
+        const elapsed = rec ? Date.now() - rec.exitTime : 0;
+        const inBlk   = elapsed < SL_REENTRY_BLOCK_MS;
+        console.log(
+          `[SL-COOLDOWN] ${coin.symbol} — blocked: ` +
+          (inBlk
+            ? `within 15min, price $${fmtPrice(coin.price)} ≤ SL exit $${fmtPrice(rec?.exitPrice)}`
+            : `h1 ${(coin.ch1||0).toFixed(1)}% ≤ ${SL_REENTRY_H1_PCT}% gate`)
+        );
+        usedThisScan.add(coin.addr);
+        continue;
+      }
+    }
+    // Clear the record on successful pass-through (position will be fresh from here)
+    if (slReentryCooldown.has(coin.addr)) slReentryCooldown.delete(coin.addr);
 
     // ── BUILD signal alert fields (used for both entered and paused-entry alerts) ──
     const s = coin.strategy;
