@@ -3437,8 +3437,8 @@ async function processMomentumReentry(positions) {
         if (reRSI !== null && reMACD !== null) {
           const last2  = reCandles.slice(-2);
           const green2 = last2.length >= 2 && last2.every(c => c.close > c.open);
-          // Path A: RSI in 50-60 + MACD not declining + 2 green + price above exit
-          const pathA  = reRSI >= 50 && reRSI <= 60 && !reMACD.declining && green2 && price > (entry.exitPrice || 0);
+          // Path A: RSI in 50-75 + MACD not declining + 2 green + price above exit (Nov-29: widened from 60)
+          const pathA  = reRSI >= 50 && reRSI <= 75 && !reMACD.declining && green2 && price > (entry.exitPrice || 0);
           // Path B: RSI dipped below 50, now recovering above 45 + MACD not declining
           const pathB  = (entry.rsiMinSinceExit ?? 100) < 50 && reRSI > 45 && !reMACD.declining;
           if (!pathA && !pathB) {
@@ -3740,9 +3740,13 @@ async function checkEntryGate(pairAddress, ageMinutes, addr) {
     }
     const rsi  = computeRSI(candles);
     const macd = computeMACD(candles);
-    if (rsi !== null && rsi > 60) return { pass: false, reason: `RSI ${rsi.toFixed(0)} > 60` };
-    if (macd !== null && macd.declining) return { pass: false, reason: 'MACD declining' };
-    return { pass: true, rsi: rsi !== null ? +rsi.toFixed(1) : null, macdDir: macd ? (macd.declining ? '↓' : '↑') : null };
+    const macdDir = macd ? (macd.declining ? '↓' : '↑') : null;
+    // Universal hard gates (bypass-proof): RSI extremes signal exhaustion or freefall.
+    // These run regardless of globalGatesBypass — see scan loop universalBlock check.
+    if (rsi !== null && rsi > 85) return { pass: false, universalBlock: true, reason: `RSI ${rsi.toFixed(0)} > 85 (exhausted top)`, rsi: +rsi.toFixed(1), macdDir };
+    if (rsi !== null && rsi < 25) return { pass: false, universalBlock: true, reason: `RSI ${rsi.toFixed(0)} < 25 (freefall)`,       rsi: +rsi.toFixed(1), macdDir };
+    // MACD declining removed as hard gate (Nov-29) — soft signal only via TA scoring.
+    return { pass: true, universalBlock: false, rsi: rsi !== null ? +rsi.toFixed(1) : null, macdDir };
   } catch (e) {
     return { pass: true }; // fail open — never block on API error
   }
@@ -6807,26 +6811,26 @@ async function monitorPositions() {
         console.log(`[FLOOR] ${pos.symbol} milestone ${floorIdx+1} locked — floor $${activeFloor.toFixed(2)} (notionalGain $${notionalGain.toFixed(2)})`);
       }
 
-      // ── PRE-TP1 GAIN-TRAIL (Nov-28) ──────────────────────────────────────────
-      // When gain crosses 80% of tp1GainPct, start trailing SL at 90% of running
-      // peak notional gain — locks in 90% of whatever the best gain seen so far is.
+      // ── PRE-TP1 GAIN-TRAIL (Nov-28, updated Nov-29) ─────────────────────────
+      // When gain crosses 50% of tp1GainPct, start trailing SL at 80% of running
+      // peak notional gain — locks in 80% of whatever the best gain seen so far is.
       //
-      //   Tier 1 (TP1=+50%): trail engages at +40% | floor = gain × 90%
-      //   Tier 2 (TP1=+40%): trail engages at +32% | floor = gain × 90%
-      //   Tier 3 (TP1=+30%): trail engages at +24% | floor = gain × 90%
+      //   Tier 1 (TP1=+50%): trail engages at +25% | floor = gain × 80%
+      //   Tier 2 (TP1=+40%): trail engages at +20% | floor = gain × 80%
+      //   Tier 3 (TP1=+30%): trail engages at +15% | floor = gain × 80%
       //
       // "Peak" is handled by the activeFloor ratchet — it only moves up, never down,
-      // so computing 90% of CURRENT notionalGain and comparing to activeFloor gives
-      // the 90%-of-peak effect without needing a separate peak tracker.
+      // so computing 80% of CURRENT notionalGain and comparing to activeFloor gives
+      // the 80%-of-peak effect without needing a separate peak tracker.
       //
       // Gated pre-TP1 and when tpBypassed (tpBypassed rides to trailing SL only).
-      // After TP1 (capitalWithdrawn=true), the milestone system takes over.
+      // After TP1 (capitalWithdrawn=true), the POST-TP1 stepped trail takes over.
       // ─────────────────────────────────────────────────────────────────────────
       if (!pos.capitalWithdrawn && !pos.tpBypassed) {
-        const preTrailPct       = (pos.tp1GainPct || 50) / 100 * 0.80; // 80% of TP1
+        const preTrailPct       = (pos.tp1GainPct || 50) / 100 * 0.50; // 50% of TP1 (Nov-29: lowered from 80%)
         const preTrailThreshold = preTrailPct * pos.size;               // dollar threshold
         if (notionalGain >= preTrailThreshold) {
-          const trailFloor = notionalGain * 0.90; // 90% of current gain (ratchets via activeFloor)
+          const trailFloor = notionalGain * 0.80; // 80% of current gain (Nov-29: lowered from 90%)
           if (trailFloor > (activeFloor || 0)) {
             const wasInactive      = !pos.preTrailActive;
             activeFloor            = trailFloor;
@@ -6837,7 +6841,7 @@ async function monitorPositions() {
               pos.preTrailActive     = true;
               sendTelegram(
                 `🔒 *PRE-TP1 TRAIL ACTIVE — ${pos.symbol}*\n\n` +
-                `Gain crossed +${(preTrailPct * 100).toFixed(0)}% — SL now trails at 90% of peak\n` +
+                `Gain crossed +${(preTrailPct * 100).toFixed(0)}% — SL now trails at 80% of peak\n` +
                 `📊 Current gain: *+${gainPct.toFixed(1)}%* | Floor locked: *$${trailFloor.toFixed(2)}*\n` +
                 `🎯 Rides to TP1 at +${pos.tp1GainPct || 50}% — floor rises as coin climbs\n` +
                 `🔗 [Chart](${pos.dexUrl})`
@@ -6845,6 +6849,50 @@ async function monitorPositions() {
               console.log(`[PRE-TRAIL] ${pos.symbol} trail active: notional $${notionalGain.toFixed(2)}, floor $${trailFloor.toFixed(2)} (Tier ${pos.tier||1} TP1=${pos.tp1GainPct||50}%)`);
             }
           }
+        }
+      }
+
+      // ── POST-TP1 STEPPED TRAIL (Nov-29) ─────────────────────────────────────
+      // After TP1 sell (capitalWithdrawn=true), replace milestone-only approach with
+      // a price-based stepped trail that starts loose and tightens as coin climbs:
+      //
+      //   Allowance starts at 60% drawdown from current gain (locked: 40%)
+      //   Every +20% above TP1 price  → tighten by 5% (locked increases)
+      //   Minimum allowance:   10%    → locked floor = 90% of peak notional gain
+      //   RSI > 88 override:    5%    → TODO: wire per-tick RSI when available
+      //
+      //   Tier 1 (TP1=+50%):
+      //     Just after TP1: allow 60% drop → lock gain×0.40 (floor at +20% from entry)
+      //     TP1+20%  (+70% total): allow 55% → lock gain×0.45
+      //     TP1+40%  (+90% total): allow 50% → lock gain×0.50
+      //     TP1+100% (+150% total): allow 30% → lock gain×0.70
+      //     TP1+200% (+250% total): allow 10% → lock gain×0.90 (max protection)
+      //
+      // The activeFloor ratchet (never goes down) gives the peak-tracking effect.
+      // ─────────────────────────────────────────────────────────────────────────
+      if (pos.capitalWithdrawn && !pos.tpBypassed) {
+        const tp1Price        = pos.entryPrice * (1 + (pos.tp1GainPct || 50) / 100);
+        const pctAboveTP1     = (price - tp1Price) / tp1Price;          // may be negative if below TP1
+        const steps           = Math.max(0, Math.floor(pctAboveTP1 / 0.20));
+        const trailAllowance  = Math.max(0.10, 0.60 - steps * 0.05);   // 60% → 10%
+        const steppedFloor    = notionalGain * (1 - trailAllowance);    // lock (1-allowance) of gain
+        if (steppedFloor > (activeFloor || 0)) {
+          const wasFirst     = activeFloor === null || !pos.postTrailActive;
+          activeFloor        = steppedFloor;
+          updates.activeFloor = steppedFloor;
+          pos.activeFloor    = steppedFloor;
+          if (wasFirst) {
+            updates.postTrailActive = true;
+            pos.postTrailActive     = true;
+          }
+          sendTelegram(
+            `📈 *POST-TP1 TRAIL — ${pos.symbol}*\n\n` +
+            `Step ${steps} (+${(pctAboveTP1 * 100).toFixed(0)}% above TP1) | Allowance: ${(trailAllowance * 100).toFixed(0)}% drawdown\n` +
+            `🔒 Floor locked: *$${steppedFloor.toFixed(2)}* | Gain: +${gainPct.toFixed(1)}%\n` +
+            `🎯 Tightens 5% every +20% above TP1 → min 10% allowance\n` +
+            `🔗 [Chart](${pos.dexUrl})`
+          ).catch(() => {});
+          console.log(`[POST-TRAIL] ${pos.symbol} step ${steps} (+${(pctAboveTP1*100).toFixed(0)}% above TP1) allow ${(trailAllowance*100).toFixed(0)}% — floor $${steppedFloor.toFixed(2)}`);
         }
       }
 
@@ -8118,7 +8166,8 @@ async function scanForEntries() {
     // Block re-entry of coins recently stopped out at a loss unless:
     //   within 15 min AND price > SL exit price (quick recovery / wick), OR
     //   after  15 min AND h1 > +2% (upward structure confirmed)
-    if (!diagnosticMode && !globalGatesBypass && !coin._momentumReentry) {
+    // Nov-29: bypass-proof — globalGatesBypass no longer skips this gate.
+    if (!diagnosticMode && !coin._momentumReentry) {
       if (!checkSLReentryCooldown(coin)) {
         const rec     = slReentryCooldown.get(coin.addr);
         const elapsed = rec ? Date.now() - rec.exitTime : 0;
@@ -8231,17 +8280,23 @@ async function scanForEntries() {
     }
 
     // ── RSI/MACD entry gate (age-appropriate candles) ─────────────────────────
-    // Blocks entries at RSI > 60, declining MACD, or manipulation spikes.
-    // Runs in both diagnostic and live mode. Skipped only if globalGatesBypass. Fails open on API errors.
-    if (!globalGatesBypass && coin.pairAddress) {
+    // UNIVERSAL (Nov-29): RSI > 85 or RSI < 25 blocked bypass-proof via gate.universalBlock.
+    // MACD removed as hard gate — soft signal only via TA scoring.
+    // Manipulation spike check (gate.pass) runs only when globalGatesBypass is off.
+    // Fails open on API errors (checkEntryGate returns pass:true on throw).
+    if (coin.pairAddress) {
       const gate = await checkEntryGate(coin.pairAddress, coin.ageMinutes || 60, coin.addr);
-      if (!gate.pass) {
+      // Store RSI snapshot for entry Telegram message (always, even on block)
+      coin._entryRSI     = gate.rsi;
+      coin._entryMACDDir = gate.macdDir;
+      if (gate.universalBlock) {
+        console.log(`[RSI-GATE] ${coin.symbol} — ${gate.reason}`);
+        continue;
+      }
+      if (!globalGatesBypass && !gate.pass) {
         console.log(`[ENTRY-GATE] ${coin.symbol} — blocked: ${gate.reason}`);
         continue;
       }
-      // Store RSI snapshot for entry Telegram message
-      coin._entryRSI     = gate.rsi;
-      coin._entryMACDDir = gate.macdDir;
     }
 
     // Reserve coin BEFORE the async enterPosition call — a concurrent scan tick
