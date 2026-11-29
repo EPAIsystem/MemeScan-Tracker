@@ -8516,20 +8516,29 @@ async function main() {
   lastAnnouncedPeriodKey   = startCfg.currentPeriod?.key || null; // don't re-announce on restart
   if (startCfg.sessionFilters) sessionFilters = { ...sessionFilters, ...startCfg.sessionFilters };
 
-  // ── Restore trend-confirmed addresses from today's history (Nov-21) ────────
-  // Coins that exited today are eligible for auto re-entry even in manual mode.
+  // ── Restore trend-confirmed addresses + enteredToday from today's history ───
+  // trendConfirmedAddrs: coins that exited today are eligible for auto re-entry in manual mode.
+  // enteredToday: prevents re-entering coins already traded today after a restart.
+  //   Without this, a coin that was entered and hit SL before a restart would not
+  //   appear in enteredToday (cleared by restart) and could be immediately re-entered.
   try {
     const todayStart = new Date(); todayStart.setUTCHours(0, 0, 0, 0);
     const { history } = await getCollections();
     const todaySnap  = await db.collection(history).where('closedAt', '>=', todayStart.getTime()).get();
     todaySnap.docs.forEach(d => {
-      const addr = (d.data().address || '').toLowerCase();
-      if (addr) trendConfirmedAddrs.add(addr);
+      const data = d.data();
+      const addr = (data.address || '').toLowerCase();
+      if (!addr) return;
+      trendConfirmedAddrs.add(addr);    // eligible for partial-auto re-entry
+      // Only block full re-entry for loss exits (SL/FLOOR) — TP exits may legitimately re-enter
+      if (data.exitReason && (data.exitReason.includes('SL') || data.exitReason.includes('FLOOR'))) {
+        enteredToday.add(addr);
+      }
     });
     if (trendConfirmedAddrs.size > 0)
-      console.log(`[BOT] Partial-auto: restored ${trendConfirmedAddrs.size} trend-confirmed addr(s) from today's history`);
+      console.log(`[BOT] Restored ${trendConfirmedAddrs.size} trend-confirmed addr(s), ${enteredToday.size} SL-blocked addr(s) from today's history`);
   } catch(e) {
-    console.warn('[BOT] Could not restore trend-confirmed addrs:', e.message);
+    console.warn('[BOT] Could not restore today\'s history:', e.message);
   }
 
   if (globalGatesBypass || lpLockBypass || !strategyFiltersActive) {
