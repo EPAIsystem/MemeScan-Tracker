@@ -8279,6 +8279,16 @@ async function scanForEntries() {
       console.log(`[PARTIAL-AUTO] ${coin.symbol} — trend confirmed, auto-entering in manual mode`);
     }
 
+    // ── RACE GUARD: claim coin BEFORE the first await ────────────────────────
+    // enteredToday + usedThisScan must be claimed synchronously before ANY await
+    // in this code path.  Without this, a concurrent scan tick that fires while
+    // we are suspended at checkEntryGate (below) will pass the enteredToday.has()
+    // check and also enter the same coin — producing duplicate positions and double
+    // losses as observed with BADEND (Nov-29).
+    // Rolled back (enteredToday.delete) on any gate-block or enterPosition failure.
+    enteredToday.add(coin.addr);
+    usedThisScan.add(coin.addr);
+
     // ── RSI/MACD entry gate (age-appropriate candles) ─────────────────────────
     // UNIVERSAL (Nov-29): RSI > 85 or RSI < 25 blocked bypass-proof via gate.universalBlock.
     // MACD removed as hard gate — soft signal only via TA scoring.
@@ -8291,19 +8301,16 @@ async function scanForEntries() {
       coin._entryMACDDir = gate.macdDir;
       if (gate.universalBlock) {
         console.log(`[RSI-GATE] ${coin.symbol} — ${gate.reason}`);
+        enteredToday.delete(coin.addr); // release — gate blocked, coin not entered
         continue;
       }
       if (!globalGatesBypass && !gate.pass) {
         console.log(`[ENTRY-GATE] ${coin.symbol} — blocked: ${gate.reason}`);
+        enteredToday.delete(coin.addr); // release — gate blocked, coin not entered
         continue;
       }
     }
 
-    // Reserve coin BEFORE the async enterPosition call — a concurrent scan tick
-    // starting during the Firestore await would otherwise find the coin absent
-    // from enteredToday and enter it a second time. Roll back if entry fails.
-    enteredToday.add(coin.addr);
-    usedThisScan.add(coin.addr);
     const pos = await enterPosition(coin);
     if (!pos) {
       enteredToday.delete(coin.addr); // no position created — release the reservation
