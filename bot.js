@@ -809,15 +809,23 @@ function detectStrategy(pair, openStrategies) {
   //      If m5Ch ≥ 3% regardless of h1, the coin is moving RIGHT NOW.
   //
   if (!globalGatesBypass) {
+    // Nov-30: HH/HL exemption — if the coin has ≥4 price snapshots in memory, HH/HL gate will
+    // evaluate its structure directly. A pump+pullback can make h1 appear flat even on a healthy
+    // HH/HL setup (gains cancel in the h1 window). Let HH/HL decide instead of the dead coin gate.
+    const hhhlHistLen = (priceHistory.get(addr) || []).length;
+    const hhhlCanEval = hhhlHistLen >= 4;
+
     if (ch1 === null) {
       const s5OpenDead = openStrategies.some(st => st.id === 4);
-      const pass = (ageMinutes >= 60 && ageMinutes < 240 && m5Ch >= 0.5)  // young coin pumping NOW — h1 covers whole life
+      const pass = hhhlCanEval                                            // HH/HL will evaluate structure directly
+                || (ageMinutes >= 60 && ageMinutes < 240 && m5Ch >= 0.5)  // young coin pumping NOW — h1 covers whole life
                 || (m5Ch >= 3)                                            // strong m5 on any coin overrides flat h1
                 || (s5OpenDead && ageMinutes < 60 && m5Ch >= -5);        // PS: very young, slight pullback ok
       if (!pass) return rej('dead');
     } else if (Math.abs(ch1) < 0.5) {
       const s5OpenDead = openStrategies.some(st => st.id === 4);
-      const pass = (ageMinutes >= 60 && ageMinutes < 240 && m5Ch >= 0.5) // young coin pumping NOW
+      const pass = hhhlCanEval                                            // HH/HL will evaluate structure directly
+                || (ageMinutes >= 60 && ageMinutes < 240 && m5Ch >= 0.5) // young coin pumping NOW
                 || (ch24 <= -10 && buyPct >= 50 && liq >= 5000)          // BB: genuinely crashed, buyers present
                 || (m5Ch >= 3)                                            // strong m5 overrides flat h1
                 || (s5OpenDead && ageMinutes < 60 && m5Ch >= -5);        // PS: very young, slight pullback ok
@@ -859,22 +867,17 @@ function detectStrategy(pair, openStrategies) {
     //      the most recent reading must be ≥ the reading 2 ticks ago (6 seconds).
     //      This catches coins that peaked between scans and are now coming down.
     //
-    // Exception: Bottom Bounce (id=0) is designed to enter on oversold recovery —
-    // it can have a slightly negative m5 as the coin is stabilising. Allow m5Ch ≥ -3%.
-    // Strategy 5 (Pump Spec) enters on pullbacks — allow m5Ch down to -5% when s5 is open.
-    // All other strategies require m5Ch ≥ -1% (no meaningful decline allowed).
-    const s5Open = openStrategies.some(st => st.id === 4);
-    const momFloor = s5Open ? -5 : -1; // Nov-27: implement PS pullback exception (was always -1%)
-    if (m5Ch !== null && m5Ch < momFloor) {
-      return rej('mom'); // PS: −5% floor; all others: −1% floor
+    // Nov-30: HH/HL-aligned momentum gate — meme coins pull back sharply during HL formation.
+    // Traditional -1% floor was blocking valid HH/HL pullback entries before they reached the
+    // HH/HL gate. Widened to -15% (meme coin pullback range). HH/HL + RSI now own quality control.
+    // PS was already at -5%; unified to -15% for all strategies.
+    if (m5Ch !== null && m5Ch < -15) {
+      return rej('mom'); // only reject true crashes (< -15%); pullbacks allowed for HH/HL entries
     }
 
-    const liveHist = priceHistory.get(addr) || [];
-    if (liveHist.length >= 3) {
-      const newest = liveHist[liveHist.length - 1]?.price;
-      const older  = liveHist[liveHist.length - 3]?.price; // ~6 seconds ago
-      if (newest && older && newest < older * 0.995) return rej('live'); // 0.5% live dip floor — price must not be falling between scans (restored Nov-14)
-    }
+    // Nov-30: live gate REMOVED — the 0.5%/15s dip check was blocking HL-formation entries.
+    // HH/HL gate (downstream) validates price structure more rigorously than a tick-level check.
+    // gateStats.live counter kept for SCAN-DIAG compatibility but will always be 0.
   } // end globalGatesBypass check
 
   const base = {
