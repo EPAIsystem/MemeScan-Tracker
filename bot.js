@@ -2162,6 +2162,8 @@ async function enterPosition(coin, overrides = {}) {
     ageMinutes:   coin.ageMinutes  || 0,
     // ATR at entry (from computeTATrendScore) — stored for reference / future adaptive SL use
     atrAtEntry: coinSwingState.get(coin.addr)?.atr ?? null,
+    // TA total score at entry — used by 15-min re-entry gate to require originalScore+1
+    taTotalScoreAtEntry: coinSwingState.get(coin.addr)?.totalScore ?? null,
     // Universal progressive trail state — gap % of ATH gain given back (Phase 3)
     slTrailMode: slTrailMode,            // locked at entry — never changes after ('30' or '50')
     trailPct:    slTrailMode === '50' ? 50 : 30,  // current gap integer % (50→5 or 30→5)
@@ -3434,7 +3436,7 @@ async function processPullbackWatchlist(positions, slotCount, usedThisScan) {
         `📊 Buy%: ${coin.buyPct.toFixed(0)}% | Liq: $${(coin.liq/1000).toFixed(0)}k\n` +
         `📈 Age: ${ageLabel} | m5: ${m5Ch>0?'+':''}${m5Ch.toFixed(1)}% | h1: ${coin.ch1!=null?(coin.ch1>0?'+':'')+coin.ch1.toFixed(1)+'%':'<1h'}\n\n` +
         tpInfo +
-        `🛑 SL: $${fmtPrice(coin.price * s.slx)} | Trail: ${s.initialTrailPct}% → floors at 5%\n\n` +
+        `🛑 SL: $${fmtPrice(pos.sl)} | Trail: ${pos.trailPct}% → floors at 5%\n\n` +
         `\`${coin.addr}\`\n🔗 [Chart](${coin.dexUrl})`
       );
       console.log(`[BOT] Entered ${coin.symbol} via ${s.label} (pullback) at $${coin.price}`);
@@ -3465,6 +3467,21 @@ async function processMomentumReentry(positions) {
     if (recentSLCoins.has(addr)) {
       momentumReentryWatch.delete(addr);
       continue;
+    }
+    // Duplicate guard: if main scan already claimed this coin, skip
+    if (enteredToday.has(addr)) {
+      momentumReentryWatch.delete(addr);
+      continue;
+    }
+    // Re-entry block gate: loss_sl_pending (15-min window) and hard blocks skip here.
+    // The 15-min elevated-score evaluation happens in the main scan path.
+    const _mrblk = reentryBlock.get(addr);
+    if (_mrblk && now < _mrblk.unblockAt) {
+      if (diagnosticMode) {
+        const _minsLeft = Math.ceil((_mrblk.unblockAt - now) / 60000);
+        console.log(`[MREENTRY] ${entry.symbol} — reentryBlock active (${_mrblk.reason}) ${_minsLeft}min — skip`);
+      }
+      continue; // Keep in watch; the main scan may clear the block during the 15-min window
     }
     if (positions.length >= MAX_POSITIONS) continue;
 
@@ -3602,7 +3619,12 @@ async function processMomentumReentry(positions) {
       _postExitLow:      entry.postExitLow,
     };
 
-    enteredToday.delete(addr); // clear so enterPosition doesn't reject it
+    // Race guard: claim coin synchronously before any await — prevents main scan
+    // from also entering the same coin while we await enterPosition().
+    if (enteredToday.has(addr)) {
+      momentumReentryWatch.delete(addr);
+      continue;
+    }
     enteredToday.add(addr);
     const pos = await enterPosition(coin);
     if (!pos) {
@@ -7351,9 +7373,16 @@ async function monitorPositions() {
           }
           // SL cooldown: 15-min block then h1>+2% gate on regular-scan re-entries (Nov-28)
           slReentryCooldown.set(pos.address, { exitPrice: exitFillPrice, exitTime: Date.now() });
-          // Re-entry block: 6h absolute block after loss SL — prevents chasing a losing coin
-          reentryBlock.set(pos.address, { unblockAt: Date.now() + 6 * 60 * 60 * 1000, reason: 'loss_sl' });
-          console.log(`[REENTRY] 🔒 ${pos.symbol} blocked 6h after loss SL (pnl $${pnl.toFixed(2)})`);
+          // Re-entry block: 15-min evaluation window — requires originalTAScore+1 to re-enter.
+          // If not achieved within 15 min, the cleanup loop upgrades to 6h hard block.
+          const _reqScore = Math.min((pos.taTotalScoreAtEntry ?? 5) + 1, 9);
+          reentryBlock.set(pos.address, {
+            unblockAt:      Date.now() + 15 * 60 * 1000,
+            reason:         'loss_sl_pending',
+            requiredTAScore: _reqScore,
+            originalTAScore: pos.taTotalScoreAtEntry ?? 5,
+          });
+          console.log(`[REENTRY] ⏳ ${pos.symbol} 15min window (need score≥${_reqScore}) after loss SL (pnl $${pnl.toFixed(2)})`);
         } else {
           // Profitable trailing SL (capital secured, positive P&L) — allow same-day re-entry
           enteredToday.delete(pos.address);
@@ -8513,9 +8542,17 @@ async function scanForEntries() {
   for (const [addr, ts] of recentSLCoins) {
     if (nowTs - ts > SL_BLOCK_MS) recentSLCoins.delete(addr);
   }
-  // Clean up expired re-entry blocks
+  // Clean up / upgrade expired re-entry blocks
   for (const [addr, blk] of reentryBlock) {
-    if (nowTs >= blk.unblockAt) reentryBlock.delete(addr);
+    if (nowTs >= blk.unblockAt) {
+      if (blk.reason === 'loss_sl_pending') {
+        // 15-min window expired without qualifying TA score → upgrade to 6h hard block
+        reentryBlock.set(addr, { unblockAt: nowTs + 6 * 60 * 60 * 1000, reason: 'loss_sl_6h' });
+        console.log(`[REENTRY] 🔒 ${addr.slice(0,8)} 15min window expired without score≥${blk.requiredTAScore} → 6h block`);
+      } else {
+        reentryBlock.delete(addr);
+      }
+    }
   }
 
   // Score and match each candidate to a strategy
@@ -8531,9 +8568,10 @@ async function scanForEntries() {
   for (const pair of candidates) {
     const addr = pair.baseToken?.address || '';
     if (openAddrs.has(addr) || enteredToday.has(addr) || recentSLCoins.has(addr)) continue;
-    // Re-entry block gate: skip coins recently exited (loss_sl/profit_trail/planned_tp)
+    // Re-entry block gate: skip coins recently exited (profit_trail/planned_tp/loss_sl_6h)
+    // loss_sl_pending gets a pass here — it goes through to the TA gate for elevated-score eval.
     const _rblk = reentryBlock.get(addr);
-    if (_rblk && nowTs < _rblk.unblockAt) {
+    if (_rblk && nowTs < _rblk.unblockAt && _rblk.reason !== 'loss_sl_pending') {
       if (diagnosticMode) {
         const minsLeft = Math.ceil((_rblk.unblockAt - nowTs) / 60000);
         console.log(`[REENTRY] ⛔ ${addr.slice(0, 8)} blocked (${_rblk.reason}) for ${minsLeft}min more`);
@@ -8541,7 +8579,10 @@ async function scanForEntries() {
       gateStats.live++;
       continue;
     }
-    if (_rblk) reentryBlock.delete(addr); // expired — clean up
+    // Expired non-pending blocks: delete; expired loss_sl_pending: handled by cleanup above
+    if (_rblk && nowTs >= _rblk.unblockAt && _rblk.reason !== 'loss_sl_pending') {
+      reentryBlock.delete(addr);
+    }
 
     const result = detectStrategy(pair, openStrategies);
     if (result) {
@@ -8589,6 +8630,23 @@ async function scanForEntries() {
         }
         console.log(`[TA-GATE] ✅ ${result.symbol} dir:${taState.directionScore}/str:${taState.strengthScore}=${taState.totalScore} [${taState.entryMode}] atr:${taState.atr?.toFixed(8) ?? 'n/a'} | ema:${taState.details.ema} macd:${taState.details.macd} slope:${taState.details.linSlope} obv:${taState.details.obv} rsi:${taState.details.rsi}`);
         coinSwingState.set(result.addr, { ...taState, updatedAt: Date.now() });
+
+        // ── 15-MIN RE-ENTRY WINDOW: elevated TA score check ──────────────────
+        // Coins with an active loss_sl_pending block must rescore at originalScore+1.
+        // Coins that pass are cleared and allowed to re-enter; those that fail stay
+        // blocked until the 15-min window expires, then the cleanup upgrades to 6h.
+        const _pendingBlk = reentryBlock.get(result.addr);
+        if (_pendingBlk && _pendingBlk.reason === 'loss_sl_pending') {
+          if (taState.totalScore >= _pendingBlk.requiredTAScore) {
+            reentryBlock.delete(result.addr);
+            console.log(`[REENTRY] ✅ ${result.symbol} 15min window PASSED: score ${taState.totalScore}≥${_pendingBlk.requiredTAScore} (was ${_pendingBlk.originalTAScore}) → allowing re-entry`);
+          } else {
+            const _minsLeft = Math.ceil((_pendingBlk.unblockAt - nowTs) / 60000);
+            console.log(`[REENTRY] ⏳ ${result.symbol} 15min gate: score ${taState.totalScore}/${_pendingBlk.requiredTAScore} needed (${_minsLeft}min left)`);
+            gateStats.live++;
+            continue;
+          }
+        }
 
         // Track strategy distribution for period stats
         const _stratKeys = ['bb','am','sc','or','ps'];
@@ -9057,7 +9115,7 @@ async function scanForEntries() {
       `📈 Age: ${ageLabel} | m5: ${coin.m5Ch>0?'+':''}${coin.m5Ch.toFixed(1)}% | h1: ${coin.ch1!=null?(coin.ch1>0?'+':'')+coin.ch1.toFixed(1)+'%':'<1h'}\n` +
       `🧠 RSI@entry: ${coin._entryRSI ?? '—'} | MACD: ${coin._entryMACDDir ?? '—'} | ${getLiqBucket(coin.liq||0)} liq | ${getAgeBucket(coin.ageMinutes||0)}\n\n` +
       tpInfo +
-      `🛑 SL: $${fmtPrice(coin.price * s.slx)} | Trail: ${s.initialTrailPct}% → floors at 5%\n\n` +
+      `🛑 SL: $${fmtPrice(pos.sl)} | Trail: ${pos.trailPct}% → floors at 5%\n\n` +
       `\`${coin.addr}\`\n🔗 [Chart](${coin.dexUrl})`
     );
     console.log(`[BOT] Entered ${coin.symbol} via ${s.label} at $${coin.price}`);
