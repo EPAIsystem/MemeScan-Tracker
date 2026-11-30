@@ -352,6 +352,7 @@ const momentumReentryWatch = new Map();
 //   (c) After  24h:    record auto-cleared, coin treated as fresh
 // momentumReentryWatch entries bypass this gate (they have their own HH/HL logic).
 const slReentryCooldown    = new Map();   // address → { exitPrice, exitTime }
+const reentryBlock         = new Map();   // address → { unblockAt, reason } — absolute re-entry gate
 const SL_REENTRY_H1_PCT    = 2;           // h1 must be > +2% after the 15-min block
 const SL_REENTRY_BLOCK_MS  = 15 * 60 * 1000;    // 15-min hard block post-SL
 const SL_REENTRY_EXPIRE_MS = 24 * 60 * 60 * 1000; // auto-clear after 24h
@@ -2097,6 +2098,27 @@ async function enterPosition(coin, overrides = {}) {
     return null;
   }
 
+  // ── ATR-based SL override (from TA trend gate, Dec-30) ────────────────────
+  // computeTATrendScore stores ATR at the time the entry gate passed.
+  // Use it for a data-driven initial SL:
+  //   Strong entry  (totalScore ≥ 7): 2.0×ATR below entry — wider to ride volatility
+  //   Moderate entry (totalScore < 7): 1.5×ATR below entry — tighter to cut losses faster
+  // Falls back to swingSL / fixedFloor if ATR is unavailable or would breach floor.
+  if (overrides.sl == null) {
+    const _taSwing  = coinSwingState.get(coin.addr);
+    const _atrEntry = _taSwing?.atr;
+    if (_atrEntry && _atrEntry > 0) {
+      const _mult  = (_taSwing.totalScore >= 7) ? 2.0 : 1.5;
+      const _atrSL = effectiveEntry - _mult * _atrEntry;
+      if (_atrSL > 0 && _atrSL > fixedFloor) {
+        swingSL = _atrSL;
+        console.log(`[ATR-SL] ${coin.symbol} ${_mult}×ATR → SL $${fmtPrice(_atrSL)} (entry $${fmtPrice(effectiveEntry)} atr=${_atrEntry.toFixed(8)} score=${_taSwing.totalScore})`);
+      } else {
+        console.log(`[ATR-SL] ${coin.symbol} ATR-SL $${fmtPrice(effectiveEntry - _mult * _atrEntry)} below floor $${fmtPrice(fixedFloor)} — using floor`);
+      }
+    }
+  }
+
   const slFloor        = swingSL ?? fixedFloor;
   const initialSLPrice = slFloor;
 
@@ -2138,6 +2160,8 @@ async function enterPosition(coin, overrides = {}) {
     // Pool address (for GeckoTerminal OHLCV) and age in minutes (for candle sizing)
     pairAddress:  coin.pairAddress || '',
     ageMinutes:   coin.ageMinutes  || 0,
+    // ATR at entry (from computeTATrendScore) — stored for reference / future adaptive SL use
+    atrAtEntry: coinSwingState.get(coin.addr)?.atr ?? null,
     // Universal progressive trail state — gap % of ATH gain given back (Phase 3)
     slTrailMode: slTrailMode,            // locked at entry — never changes after ('30' or '50')
     trailPct:    slTrailMode === '50' ? 50 : 30,  // current gap integer % (50→5 or 30→5)
@@ -4426,6 +4450,7 @@ async function checkDayRestart() {
     // Clear in-memory state so old coins don't block fresh entries
     enteredToday.clear();
     recentSLCoins.clear();
+    reentryBlock.clear();
     alertCooldown.clear();
     momentumReentryWatch.clear();
     taScoreCache.clear();
@@ -7326,9 +7351,15 @@ async function monitorPositions() {
           }
           // SL cooldown: 15-min block then h1>+2% gate on regular-scan re-entries (Nov-28)
           slReentryCooldown.set(pos.address, { exitPrice: exitFillPrice, exitTime: Date.now() });
+          // Re-entry block: 6h absolute block after loss SL — prevents chasing a losing coin
+          reentryBlock.set(pos.address, { unblockAt: Date.now() + 6 * 60 * 60 * 1000, reason: 'loss_sl' });
+          console.log(`[REENTRY] 🔒 ${pos.symbol} blocked 6h after loss SL (pnl $${pnl.toFixed(2)})`);
         } else {
           // Profitable trailing SL (capital secured, positive P&L) — allow same-day re-entry
           enteredToday.delete(pos.address);
+          // Re-entry block: 5-min cooldown after profit trail — prevents immediate same-scan re-entry
+          reentryBlock.set(pos.address, { unblockAt: Date.now() + 5 * 60 * 1000, reason: 'profit_trail' });
+          console.log(`[REENTRY] ⏳ ${pos.symbol} 5min cooldown after profit trail (pnl $${pnl.toFixed(2)})`);
         }
         // ── MOMENTUM RE-ENTRY WATCH ───────────────────────────────────────────
         // For AM(1), SC(2), PS(4): if loss ≤ 10% and not rug-slippage,
@@ -7525,6 +7556,8 @@ async function monitorPositions() {
           if (!_result?.ok) { closingNow.delete(pos.id); continue; }
           await updateDailyStats(exitPnl, exitPnl > 0, isManual, calcExitFeeUsd(pos, price, exitFillPrice, pos.remaining, _result.exitImpactPct), pos.strategyId ?? null);
           enteredToday.delete(pos.address);
+          // Re-entry block: 30s after planned floor exit — prevents same-scan re-entry
+          reentryBlock.set(pos.address, { unblockAt: Date.now() + 30 * 1000, reason: 'planned_tp' });
           await sendTelegram(
             `🔒 *FLOOR EXIT — ${pos.symbol}*\n\n` +
             `*${pos.strategyLabel}*\n` +
@@ -8480,6 +8513,10 @@ async function scanForEntries() {
   for (const [addr, ts] of recentSLCoins) {
     if (nowTs - ts > SL_BLOCK_MS) recentSLCoins.delete(addr);
   }
+  // Clean up expired re-entry blocks
+  for (const [addr, blk] of reentryBlock) {
+    if (nowTs >= blk.unblockAt) reentryBlock.delete(addr);
+  }
 
   // Score and match each candidate to a strategy
   // Use both address and mint fields to catch duplicates regardless of which was stored
@@ -8494,6 +8531,17 @@ async function scanForEntries() {
   for (const pair of candidates) {
     const addr = pair.baseToken?.address || '';
     if (openAddrs.has(addr) || enteredToday.has(addr) || recentSLCoins.has(addr)) continue;
+    // Re-entry block gate: skip coins recently exited (loss_sl/profit_trail/planned_tp)
+    const _rblk = reentryBlock.get(addr);
+    if (_rblk && nowTs < _rblk.unblockAt) {
+      if (diagnosticMode) {
+        const minsLeft = Math.ceil((_rblk.unblockAt - nowTs) / 60000);
+        console.log(`[REENTRY] ⛔ ${addr.slice(0, 8)} blocked (${_rblk.reason}) for ${minsLeft}min more`);
+      }
+      gateStats.live++;
+      continue;
+    }
+    if (_rblk) reentryBlock.delete(addr); // expired — clean up
 
     const result = detectStrategy(pair, openStrategies);
     if (result) {
