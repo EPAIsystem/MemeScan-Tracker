@@ -52,7 +52,7 @@ let diagnosticMode       = false;
 let diagnosticReal       = false;  // Nov-23: true = diagnostic mode uses real funds
 let diagnosticTradeCount = 0;
 const DIAGNOSTIC_TARGET  = 1000;
-const DIAG_MIN_LIQ       = 8000;
+const DIAG_MIN_LIQ       = 5000;  // Nov-30: 8k→5k — open-gate observation run
 const DIAG_MAX_POSITIONS = 100;
 
 // ─── SESSION FILTERS ─────────────────────────────────────────────────────────
@@ -401,18 +401,19 @@ const STRATEGIES = [
     desc: '1h+ old token caught at the bottom going up',
     // Nov-27: re-enabled — running all 5 strategies to let diagnostic data show which performs best
     // ── Entry criteria ──
-    minAgeDays: 0.042,  // Nov-12: ≥ 1 hour — anything under 1h is PS territory, not BB
-    maxCh24: -5,        // Nov-11: -20→-5 — open to any meaningful pullback, not just big crashes
-    minCh24: -85,       // Nov-9: not a dead coin
-    maxCh1: 12,         // Nov-9: h1 not already mooned
-    minCh1: -8,         // Nov-9: h1 turning; not in freefall
-    minM5Ch: 0,         // Nov-10: 1.5→0 — pullback watchlist confirms the bounce; scan detects stabilisation
-    minBuyPct: 55,      // Nov-11: 60→55 — relaxed to accommodate pump.fun/PumpSwap ecosystem
-    minLiq: 18000,      // Nov-13: 12k→18k — tighter LP liq floor; compensates for looser rug risk
-    minLiqLocked: 12000,// Nov-13: 8k→12k — higher bar for LP-locked coins
-    minM5Txns: 3,       // Nov-13: 5→3 — crashed coins have very thin volume; 3 is enough to confirm it's alive
-    rugCheckMaxRisk: 65,         // Nov-13: BB crashed coins score higher on rug checks; slightly below standard 75
-    rugCheckMaxUnlockedRisk: 50, // Nov-13: 40→50 — unlocked LP ceiling raised alongside liq floor increase
+    // Nov-30: open-gate observation — age floor removed; liq floor 5k; ceilings off
+    // Behavioral signals (bounce thesis) remain; data will show optimal age/liq/mcap
+    maxCh24: -5,        // needs some pullback
+    minCh24: -85,       // not a dead coin
+    maxCh1: 12,
+    minCh1: -8,         // h1 turning; not in freefall
+    minM5Ch: 0,
+    minBuyPct: 52,
+    minLiq: 5000,       // Nov-30: 18k→5k — open observation floor
+    minLiqLocked: 3000, // Nov-30: 12k→3k — open observation floor
+    minM5Txns: 2,       // Nov-30: 3→2 — keep minimal activity signal
+    rugCheckMaxRisk: 75,
+    rugCheckMaxUnlockedRisk: 60,
     // ── TP / SL (standard 3-step) ──
     tp1x: 1.20, tp2x: 1.45, tp3x: 2.00,
     slx: 0.90,          // –10% SL: if a bounce thesis fails –10%, thesis is wrong
@@ -428,18 +429,17 @@ const STRATEGIES = [
     // (from 1h all the way to multi-day trending coins).
     // SC (id=2) handles the aggressive surge for 1h–24h coins; AM and SC
     // compete on score when both criteria are met and the highest scorer wins.
-    minM5Ch: 0,          // Nov-13: 0.5→0 — catch sideways coins about to move; any non-negative m5 is valid
-    minM5Txns: 8,        // Nov-11: 15→8 — pump.fun coins have thinner activity
-    minBuyPct: 52,       // Nov-11: 58→52 — marginal buyer edge is enough with RugCheck backing it
-    minCh1: -2,          // Nov-11: 0→-2 — allow slight h1 dip as long as m5 is positive
-    maxCh1: 100,         // Nov-28: 35→100 — RSI/MACD gate guards the top; let AM catch active 40%+ h1 runs
-    maxMcap: 500000,     // Nov-27: 120k→500k — diagnostic data; 100k-500k best bracket (33% win, +13.2%)
-    minMcap: 12000,      // Nov-27: 15k→12k — slight floor relaxation to widen AM pool
-    minAgeMinutes: 60,   // Nov-27: 15→60 — AM covers 1h–6h; PS covers <1h
-    maxAgeDays: 7,       // Nov-28: 0.25→7 — time is not the activity gate; minM5Txns/minBuyPct/minM5Ch are; 7d ceiling for meme sanity
-    minLiq: 8000,        // Nov-27: 10k→8k — lower floor to match PS; data shows 10k-100k zone viable
-    minLiqLocked: 8000,  // Nov-27: 10k→8k — same update
-    maxLiq: 100000,      // Nov-27: 30k→100k — extend ceiling; 100k+ consistently 0% win so cap there
+    // Nov-30: open-gate observation — age/liq/mcap ceilings removed; floors lowered
+    // Behavioral signals remain; data will show optimal ranges per strategy
+    minM5Ch: 0,
+    minM5Txns: 5,
+    minBuyPct: 50,
+    minCh1: -2,
+    maxCh1: 100,
+    minMcap: 5000,      // Nov-30: 12k→5k — open floor
+    minLiq: 5000,       // Nov-30: 8k→5k — open floor
+    minLiqLocked: 3000, // Nov-30: 8k→3k — open floor
+    // maxMcap, maxLiq, minAgeMinutes, maxAgeDays: removed for observation run
     // ── TP / SL (partial profit — sell in bits) ──
     tp1x: 1.28, tp2x: 1.70, tp3x: 3.00,  // Nov-9: TP1 at +28% — captures the common 20–40% pop
     slx: 0.80,           // Nov-26: 0.86→0.80 — 20% SL; tighter exit cuts loss per trade
@@ -455,17 +455,15 @@ const STRATEGIES = [
     // ── Entry criteria — use m5 as primary signal, not h1 ──
     // h1 is a lagging indicator — the surge may already be over by then
     // m5 catches it while it's still happening
-    minAgeDays: 0.042,  // Nov-12: ≥ 1 hour — anything under 1h is PS territory, not SC
-    minM5Ch: 3,          // Nov-11: 5→3 — 5% was too rare; 3% is still a genuine surge
-    minM5Txns: 10,       // Nov-11: 20→10 — allow thinner activity in pump ecosystem
-    minCh1: 0,           // h1 not negative (newly graduated coins may lack h1 history)
-    minBuyPct: 55,       // Nov-11: 62→55 — align with pump.fun ecosystem reality
-    maxMcap: 120000,     // Nov-26: 500k→120k — aligned with active strategies
-    minMcap: 15000,      // Nov-26: new — floor $15k mcap
-    minLiq: 10000,       // Nov-26: 8k→10k — aligned with active strategies
-    minLiqLocked: 10000, // Nov-26: 8k→10k — same update
-    maxLiq: 30000,       // Nov-26: new — 30k ceiling
-    maxAgeDays: 1,       // Nov-9: SC is for young graduated coins only; AM handles 1–3 days
+    // Nov-30: open-gate observation — age/liq/mcap ceilings removed; floors lowered
+    minM5Ch: 3,          // surge signal — keep
+    minM5Txns: 8,
+    minCh1: 0,
+    minBuyPct: 52,
+    minMcap: 5000,      // Nov-30: 15k→5k — open floor
+    minLiq: 5000,       // Nov-30: 10k→5k — open floor
+    minLiqLocked: 3000, // Nov-30: 10k→3k — open floor
+    // maxMcap, maxLiq, minAgeDays, maxAgeDays: removed for observation run
     // ── TP / SL (quick first profit, trail the rest) ──
     tp1x: 1.30, tp2x: 2.00, tp3x: 4.00,  // Nov-9: genuine surges can run far
     slx: 0.80,           // Nov-26: 0.85→0.80 — 20% SL
@@ -479,14 +477,16 @@ const STRATEGIES = [
     desc: '1 day+ established coin recovering steadily',
     // Nov-27: re-enabled — running all 5 strategies to let diagnostic data show which performs best
     // ── Entry criteria ──
-    minAgeDays: 1,       // Nov-12: 3→1 — any coin ≥ 1 day old qualifies as "old recovery"
-    minCh24: 0.5,        // Nov-13: 2→0.5 — catch early recovery before 24h fully green
-    minCh1: 0.5,         // Nov-10: 1.5→0.5 — ch24≥2% already confirms recovery; 0.5% checks h1 trend intact
-    maxCh1: 20,          // Nov-9: tighter spike guard — >20% in 1h on old coin is suspicious
-    minBuyPct: 50,       // Nov-11: 58→50 — marginal buyer dominance allowed with RugCheck backing
-    minLiq: 28000,       // Nov-13: 20k→28k — tighter LP liq floor; compensates for looser rug risk
-    minLiqLocked: 18000, // Nov-13: 12k→18k — higher bar for LP-locked coins
-    minBuys24: 15,       // Nov-11: 35→15 — lower activity floor for pump ecosystem
+    // Nov-30: open-gate observation — age floor removed; liq floor lowered
+    // OR behavioral signals (recovery trend) remain unchanged
+    minCh24: 0.5,
+    minCh1: 0.5,
+    maxCh1: 20,
+    minBuyPct: 50,
+    minLiq: 5000,       // Nov-30: 28k→5k — open floor
+    minLiqLocked: 3000, // Nov-30: 18k→3k — open floor
+    minBuys24: 10,      // Nov-30: 15→10 — slightly lower for open run
+    // minAgeDays: removed for observation run
     // ── TP / SL (conservative) ──
     tp1x: 1.12, tp2x: 1.30, tp3x: 1.65,
     slx: 0.92,
@@ -498,14 +498,12 @@ const STRATEGIES = [
     maxSlots: 20, // Nov-11: removed per-strategy cap — all strategies compete freely for the global 20 slots
     desc: 'pump.fun / PumpSwap < 1 hour old — speculative pullback entry',
     // ── Entry criteria ──
-    maxAgeDays: 0.0417, // Nov-27: 0.0382→0.0417 — exactly 60 min cap (60/1440); PS covers <1h only
-    minAgeMinutes: 10,   // Nov-27: 15→10 — lower floor; 10-60 min is PS window
-    minLiq: 8000,        // Nov-27: 10k→8k — restore 8k floor; sufficient for young pump coins
-    minLiqLocked: 8000,  // Nov-27: 10k→8k — same update
-    maxLiq: 50000,       // Nov-27: 30k→50k — extend ceiling to 50k for PS
-    minMcap: 12000,      // Nov-27: 15k→12k — slight floor relaxation
-    maxMcap: 80000,      // Nov-27: 120k→80k — tighter ceiling for young pump coins
-    minH1Ch: 2,          // Nov-11: 5→2 — h1 just needs to show positive trend, not strongly up
+    // Nov-30: open-gate observation — age ceiling/floor removed; liq/mcap ceilings off
+    minLiq: 5000,       // Nov-30: 8k→5k — open floor
+    minLiqLocked: 3000, // Nov-30: 8k→3k — open floor
+    minMcap: 5000,      // Nov-30: 12k→5k — open floor
+    minH1Ch: 0,         // Nov-30: 2→0 — observe all; data will show optimal
+    // maxAgeDays, minAgeMinutes, maxLiq, maxMcap: removed for observation run
     minM5Ch: -5,         // allow pullback entry — not chasing the top
     maxM5Ch: 4,          // Nov-11: 2→4 — wider pullback window; allows more entry points
     minM5Sells: 1,       // at least one sell — confirms real 2-sided trading
@@ -2885,7 +2883,49 @@ async function generateDiagnosticReport(isFinalReport = false) {
       .map(b => `  ${b}: ${ageG[b].length} trades | ${pct(ageG[b].filter(g=>g>5).length,ageG[b].length)} profit | avg ${avg(ageG[b])}%`)
       .join('\n') || '  no data';
 
-    // ── 8. Open-position snapshot section (unrealized breakdown) ─────────────
+    // ── 8. Per-strategy breakdown ─────────────────────────────────────────────
+    const stratLabels = { 0:'📉 BB', 1:'⚡ AM', 2:'🚀 SC', 3:'📈 OR', 4:'🎯 PS' };
+    const stratG = {};
+    trades.forEach(t => {
+      const id = t.strategyId ?? 'unknown';
+      if (!stratG[id]) stratG[id] = [];
+      stratG[id].push(t);
+    });
+    function bestBucket(groups, order) {
+      return order
+        .filter(b => groups[b]?.length >= 3)
+        .map(b => ({ b, wins: groups[b].filter(g => g > 5).length, n: groups[b].length,
+                     winPct: groups[b].filter(g => g > 5).length / groups[b].length }))
+        .sort((a, z) => z.winPct - a.winPct);
+    }
+    const stratLines = [0, 1, 2, 3, 4].filter(id => stratG[id]?.length >= 2).map(id => {
+      const sts     = stratG[id];
+      const winRate = pct(sts.filter(t => t.gainPct > 5).length, sts.length);
+      const avgGn   = avg(sts.map(t => t.gainPct));
+      // age buckets for this strategy
+      const ageGS = {};
+      sts.forEach(t => { const b = t.ageMinutes !== null ? getAgeBucket(t.ageMinutes) : '?'; (ageGS[b]=ageGS[b]||[]).push(t.gainPct); });
+      const ageSorted = bestBucket(ageGS, ageOrder);
+      const bestAge  = ageSorted[0];
+      const worstAge = ageSorted[ageSorted.length - 1];
+      // liq buckets for this strategy
+      const liqGS = {};
+      sts.forEach(t => { const b = t.liqBucket||'?'; (liqGS[b]=liqGS[b]||[]).push(t.gainPct); });
+      const liqSorted = bestBucket(liqGS, liqOrder);
+      const bestLiq = liqSorted[0];
+      const lines = [
+        `  *${stratLabels[id] || id}* — ${sts.length} trades | ${winRate} win | avg ${avgGn}%`,
+      ];
+      if (bestAge)  lines.push(`    Age: best ${bestAge.b} (${pct(bestAge.wins,bestAge.n)}, n=${bestAge.n})` +
+        (worstAge && worstAge.b !== bestAge.b ? ` · worst ${worstAge.b} (${pct(worstAge.wins,worstAge.n)}, n=${worstAge.n})` : ''));
+      if (bestLiq)  lines.push(`    Liq: best ${bestLiq.b} (${pct(bestLiq.wins,bestLiq.n)}, n=${bestLiq.n})`);
+      return lines.join('\n');
+    }).join('\n');
+    const stratSection = stratLines
+      ? `\n🎯 *Per-Strategy Breakdown*\n${stratLines}`
+      : '';
+
+    // ── 9. Open-position snapshot section (unrealized breakdown) ─────────────
     let openSection = '';
     if (totalOpen > 0) {
       const openGains   = openDiag.map(t => t.gainPct);
@@ -3028,6 +3068,7 @@ async function generateDiagnosticReport(isFinalReport = false) {
       ``,
       `⏱ *Age / Timeframe Performance*`,
       ageLines,
+      stratSection,
       ``,
       `🚪 *Exit Reason Breakdown*`,
       exitReasonLines,
