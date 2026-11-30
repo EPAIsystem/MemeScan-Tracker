@@ -5759,13 +5759,23 @@ function computeHHHL(addr, ageMinutes, result) {
   try {
     const candleMs  = getCandleMs(ageMinutes);
     const candles   = buildCandlesFromHistory(addr, candleMs);
-    if (candles.length >= 4) {
+    if (candles.length >= 3) {
+      // Nov-30: lowered 4→3 — analyzeSwings already handles 3-candle sets natively
       const swing = analyzeSwings(candles);
       const rsi   = calcRSI(candles);
       return { ...swing, rsi, fromCandles: true };
     }
+    if (candles.length >= 1 && result) {
+      // Nov-30: 1–2 candle proxy — coin is still building history (< 2 min old on 1-min candles).
+      // analyzeSwings needs 3 candles; use m5Ch as a lightweight stand-in:
+      //   -5% ≤ m5Ch ≤ 20% → not crashing, not at extreme top → allow while history accumulates.
+      // HH/HL full evaluation kicks in automatically once 3 candles are present.
+      const { m5Ch } = result;
+      const canEnter = (m5Ch ?? 0) >= -5 && (m5Ch ?? 0) <= 20;
+      return { canEnter, rsi: null, fromCandles: false };
+    }
     if (ageMinutes >= 360 && result) {
-      // Not enough candle history yet — use % change proxy for older coins
+      // No candle history yet for an older coin — use % change proxy
       return { canEnter: checkHHHLSynthetic(result), rsi: null, fromCandles: false };
     }
     return { canEnter: false, rsi: null, fromCandles: false };
