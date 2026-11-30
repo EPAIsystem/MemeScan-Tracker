@@ -52,7 +52,7 @@ let diagnosticMode       = false;
 let diagnosticReal       = false;  // Nov-23: true = diagnostic mode uses real funds
 let diagnosticTradeCount = 0;
 const DIAGNOSTIC_TARGET  = 1000;
-const DIAG_MIN_LIQ       = 5000;  // Nov-30: 8k→5k — open-gate observation run
+const DIAG_MIN_LIQ       = 3000;  // Nov-30: 5k→3k — matches absolute liq floor; HH/HL+RSI own quality control
 const DIAG_MAX_POSITIONS = 100;
 
 // ─── SESSION FILTERS ─────────────────────────────────────────────────────────
@@ -748,6 +748,9 @@ function detectStrategy(pair, openStrategies) {
   // to confirm two-sided trading on a fresh pump. PS targets 10–60 min coins; this unblocks them.
   const honeyMinSells = ageMinutes < 90 ? 1 : 3; // Nov-27: relax for fresh coins (<90 min)
   if (sells24 < honeyMinSells) return rej('honey');
+  // Nov-30: age gate moved here — always enforced regardless of /skipgates
+  // Sub-1-min coins have no price history and can't be evaluated by HH/HL
+  if (ageMinutes < 1) return rej('age');
   if (!globalGatesBypass) {
     // (old sells24===0 check superseded by always-on sells24<3 above)
 
@@ -855,8 +858,7 @@ function detectStrategy(pair, openStrategies) {
       // pump.fun + Strategy 5 open — fall through to Strategy 5 evaluation
     }
 
-    // UNIVERSAL AGE RANGE: 1 minute minimum
-    if (ageMinutes < 1) return rej('age');
+    // (age gate moved above — applies even with /skipgates active)
 
     // ── RISING MOMENTUM GATE ────────────────────────────────────────────────
     // The bot must only enter when the coin is actively moving UP — not during a
