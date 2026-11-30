@@ -7780,30 +7780,35 @@ async function refreshCandidatePool() {
   const graduatedSeen = new Set();
   const dexBoostAddrs = new Set(); // merged into trending map below
 
-  // ── GeckoTerminal — trending Solana pools (6H) ─────────────────────────────
-  // Top 100 organic momentum coins — no paid boosts, purely tx/volume growth.
-  // Pages 1-5 × 20 results = up to 100 pools.
+  // ── GeckoTerminal — trending Solana pools (multi-duration) ──────────────────
+  // Three windows: 1h (hot right now), 6h (sustained momentum), 24h (older coins).
+  // Each window surfaces different coins — combined gives broader age coverage.
+  // Pages 1-5 × 20 results × 3 durations = up to 300 trending pools.
+  // Nov-30: added 1h + 24h durations alongside existing 6h (Option A pool expansion).
   const MAX_FDV_USD     = 10_000_000; // skip coins with FDV > $10M (too large for $50 position to move meaningfully)
   const gtTrendingPools = [];
-  for (let page = 1; page <= 5; page++) {
-    try {
-      const r = await httpGet('api.coingecko.com', `/api/v3/onchain/networks/solana/trending_pools?duration=6h&page=${page}`);
-      if (r.status === 401 || r.status === 403) {
-        console.log(`[POOL] GeckoTerminal trending: HTTP ${r.status} — API key may be required`); break;
-      }
-      const d     = JSON.parse(r.body);
-      const pools = d.data || [];
-      gtTrendingPools.push(...pools);
-      console.log(`[POOL] GT trending page ${page}: ${pools.length} pools`);
-      if (pools.length < 20) break; // end of data
-    } catch(e) { console.log(`[POOL] GT trending page ${page} error: ${e.message}`); break; }
-    await sleep(300);
+  for (const duration of ['1h', '6h', '24h']) {
+    for (let page = 1; page <= 5; page++) {
+      try {
+        const r = await httpGet('api.coingecko.com', `/api/v3/onchain/networks/solana/trending_pools?duration=${duration}&page=${page}`);
+        if (r.status === 401 || r.status === 403) {
+          console.log(`[POOL] GT trending ${duration}: HTTP ${r.status} — API key required`); break;
+        }
+        const d     = JSON.parse(r.body);
+        const pools = d.data || [];
+        gtTrendingPools.push(...pools);
+        console.log(`[POOL] GT trending ${duration} page ${page}: ${pools.length} pools`);
+        if (pools.length < 20) break;
+      } catch(e) { console.log(`[POOL] GT trending ${duration} page ${page} error: ${e.message}`); break; }
+      await sleep(200);
+    }
   }
 
   // ── GeckoTerminal — new Solana pools ───────────────────────────────────────
   // Newly launched coins gaining traction — equivalent to DexScreener "New Trending" tab.
+  // Nov-30: expanded from 5 pages to 10 (Option A pool expansion — more fresh launches).
   const gtNewPools = [];
-  for (let page = 1; page <= 5; page++) {
+  for (let page = 1; page <= 10; page++) {
     try {
       const r = await httpGet('api.coingecko.com', `/api/v3/onchain/networks/solana/new_pools?page=${page}`);
       if (r.status === 401 || r.status === 403) {
@@ -7815,7 +7820,7 @@ async function refreshCandidatePool() {
       console.log(`[POOL] GT new page ${page}: ${pools.length} pools`);
       if (pools.length < 20) break;
     } catch(e) { console.log(`[POOL] GT new page ${page} error: ${e.message}`); break; }
-    await sleep(300);
+    await sleep(200);
   }
 
   // ── Fetch DexScreener pair data for each GeckoTerminal pool ───────────────
