@@ -220,6 +220,8 @@ let watchingCoinsSnapshot = []; // updated each scan; holds near-miss coins for 
 
 // ─── PRICE HISTORY TRACKER ────────────────────────────────────────────────────
 const priceHistory  = new Map(); // addr → [{price, score, ts}, ...]
+const coinSwingState = new Map(); // addr → HH/HL swing result (canEnter, peakHigh, hlPrice, rsi)
+const hhhlBlacklist  = new Map(); // addr → {blacklistedAt, lastLH} — blocked until new HH/HL forms
 // SC rug detection: 15s rolling price window per live position
 const scPriceWindow = new Map(); // addr → [{price, ts}, ...]
 const scRugSignals  = new Map(); // addr → number of rug signals fired this session
@@ -282,8 +284,8 @@ const ALLOWED_DEXES = new Set([
 const PUMPSWAP_DEXES = new Set(['pumpswap','pump_amm','pump-amm','pump_swap','pump-swap']);
 // ─── DIAGNOSTIC GATE COUNTERS ────────────────────────────────────────────────
 // gateStats: per-scan (console only); gatePeriodStats: 20-scan window (sent to Telegram on heartbeat)
-const gateStats       = { total:0, chain:0, liqFloor:0, price:0, honey:0, txns:0, avgT:0, ratio:0, young:0, dead:0, noAct:0, dex:0, age:0, mom:0, live:0, noMatch:0 };
-const gatePeriodStats = { total:0, chain:0, liqFloor:0, price:0, honey:0, txns:0, avgT:0, ratio:0, young:0, dead:0, noAct:0, dex:0, age:0, mom:0, live:0, noMatch:0 };
+const gateStats       = { total:0, chain:0, liqFloor:0, price:0, honey:0, txns:0, avgT:0, ratio:0, young:0, dead:0, noAct:0, dex:0, age:0, mom:0, live:0, noMatch:0, hhhl:0, rsi:0 };
+const gatePeriodStats = { total:0, chain:0, liqFloor:0, price:0, honey:0, txns:0, avgT:0, ratio:0, young:0, dead:0, noAct:0, dex:0, age:0, mom:0, live:0, noMatch:0, hhhl:0, rsi:0 };
 // LP gate stats — per 20-scan period
 const lpPeriodStats   = { checked:0, passed:0, failRisk:0, failLiq:0, failRatio:0, rcFail:0 };
 // Strategy distribution — how many matched each strategy per period
@@ -2586,6 +2588,11 @@ async function realClose(pos, exitPrice, exitReason, pnl, extraData = {}) {
   // Clean up graduation grace state for this position
   graduationGrace.delete(pos.id);
   posLastLiq.delete(pos.id);
+  // HH/HL: blacklist coin after exhaustion exit — no re-entry until new HH/HL forms
+  if (pos.hhhlExhausted) {
+    hhhlBlacklist.set(pos.address, { blacklistedAt: Date.now(), lastLH: exitPrice });
+    console.log(`[HHHL] ${pos.symbol} blacklisted after exhaustion exit`);
+  }
   return { ok: true, txHash, exitImpactPct };
 }
 
@@ -3145,7 +3152,7 @@ async function generateDiagnosticReport(isFinalReport = false) {
         ? `_Diagnostic complete (${DIAGNOSTIC_TARGET} trades). Mode is now OFF — review data to refine strategy filters._`
         : `_Snapshot only — diagnostic still running (${diagnosticTradeCount}/${DIAGNOSTIC_TARGET} logged). /diagreport anytime for a fresh snapshot._`,
     ].join('\n');
-    await sendTelegram(msg);
+    await sendTelegramLong(msg);
   } catch(e) {
     console.error('[DIAG] generateDiagnosticReport error:', e.message);
     await sendTelegram(`❌ *Diagnostic Report Failed*\n\`${e.message}\``).catch(() => {});
@@ -5636,6 +5643,170 @@ function priceQualityLabel(addr) {
   return '➡️ STABLE';
 }
 
+// ─── HH/HL TREND FILTER (Nov-30) ─────────────────────────────────────────────
+// Entries only on coins showing Higher High → Higher Low structure.
+// Exhaustion = new peak < previous peak → tighten to 5% trail → blacklist.
+
+/** Age-appropriate candle timeframe (user spec: <1h=1min, 1-6h=5min, 6-24h=50min, 24h+=60min) */
+function getCandleMs(ageMinutes) {
+  if (ageMinutes < 60)   return 60_000;
+  if (ageMinutes < 360)  return 5 * 60_000;
+  if (ageMinutes < 1440) return 50 * 60_000;
+  return 60 * 60_000;
+}
+
+/** Build OHLC candles from stored 15s price snapshots */
+function buildCandlesFromHistory(addr, candleMs) {
+  const hist = priceHistory.get(addr) || [];
+  const candles = [];
+  for (const snap of hist) {
+    const start = Math.floor(snap.ts / candleMs) * candleMs;
+    const last  = candles[candles.length - 1];
+    if (last && last.ts === start) {
+      last.high  = Math.max(last.high, snap.price);
+      last.low   = Math.min(last.low,  snap.price);
+      last.close = snap.price;
+    } else {
+      candles.push({ ts: start, open: snap.price, high: snap.price, low: snap.price, close: snap.price });
+    }
+  }
+  return candles;
+}
+
+/**
+ * Detect HH/HL structure in candles.
+ * Rule: Initial Low → any Peak (HH, ≥3% above low) → Pullback Low where Low2 > InitLow (HL confirmed)
+ * Returns { canEnter, peakHigh, hlPrice, initLow }
+ */
+function analyzeSwings(candles) {
+  if (candles.length < 3) return { canEnter: false };
+  let initLow  = candles[0].low;
+  let peakHigh = 0;
+  let peakIdx  = -1;
+  for (let i = 0; i < candles.length; i++) {
+    const c = candles[i];
+    // Keep updating initial low until we see a meaningful peak
+    if (peakIdx < 0 && c.low < initLow) initLow = c.low;
+    if (c.high > peakHigh) { peakHigh = c.high; peakIdx = i; }
+  }
+  // Peak must be at least 3% above initial low to be meaningful
+  if (peakIdx < 0 || peakHigh < initLow * 1.03) return { canEnter: false };
+  // After the peak: find the Higher Low (above initLow, below peakHigh)
+  let hlPrice = null;
+  for (let i = peakIdx + 1; i < candles.length; i++) {
+    const c = candles[i];
+    if (c.low > initLow && c.low < peakHigh * 0.98) {
+      if (hlPrice === null || c.low < hlPrice) hlPrice = c.low;
+    }
+  }
+  return { canEnter: hlPrice !== null, peakHigh, hlPrice, initLow };
+}
+
+/** Standard RSI(14) from candle closes; returns null if fewer than 15 candles */
+function calcRSI(candles, period = 14) {
+  const closes = candles.map(c => c.close);
+  if (closes.length < period + 1) return null;
+  let gains = 0, losses = 0;
+  for (let i = 1; i <= period; i++) {
+    const d = closes[i] - closes[i - 1];
+    if (d > 0) gains += d; else losses -= d;
+  }
+  let avgGain = gains / period;
+  let avgLoss = losses / period;
+  for (let i = period + 1; i < closes.length; i++) {
+    const d = closes[i] - closes[i - 1];
+    avgGain = (avgGain * (period - 1) + Math.max(d, 0)) / period;
+    avgLoss = (avgLoss * (period - 1) + Math.max(-d, 0)) / period;
+  }
+  if (avgLoss === 0) return 100;
+  return 100 - 100 / (1 + avgGain / avgLoss);
+}
+
+/**
+ * Synthetic HH/HL check for older coins (6h+) without enough candle history.
+ * Uses DexScreener % change fields as a proxy: ch6 as the recent HH signal,
+ * ch1 as the HL signal (pulled back from ch6 high but not fully reversed).
+ */
+function checkHHHLSynthetic(result) {
+  const { m5Ch, ch1, ch6, ch24, ageMinutes } = result;
+  if (ageMinutes < 1440) {
+    // 6-24h: use 6h peak vs 1h pullback
+    if (ch6 == null || ch1 == null) return false;
+    const hasHH      = ch6 > 5;
+    const hasHL      = ch1 < ch6 * 0.75 && ch1 > -15;
+    const recovering = (m5Ch ?? 0) >= -1;
+    return hasHH && hasHL && recovering;
+  } else {
+    // 24h+: use whichever of 24h/6h is higher as the peak reference
+    if (ch24 == null || ch6 == null) return false;
+    const peak  = Math.max(ch6, ch24);
+    if (peak < 10) return false;
+    const hasHL = (ch1 ?? 0) < peak * 0.5 && (ch1 ?? 0) > -20;
+    return hasHL && (m5Ch ?? 0) >= -1;
+  }
+}
+
+/**
+ * Master HH/HL check: build candles from local history; fall back to synthetic for older coins.
+ * Returns { canEnter, peakHigh?, hlPrice?, rsi?, fromCandles }
+ */
+function computeHHHL(addr, ageMinutes, result) {
+  try {
+    const candleMs  = getCandleMs(ageMinutes);
+    const candles   = buildCandlesFromHistory(addr, candleMs);
+    if (candles.length >= 4) {
+      const swing = analyzeSwings(candles);
+      const rsi   = calcRSI(candles);
+      return { ...swing, rsi, fromCandles: true };
+    }
+    if (ageMinutes >= 360 && result) {
+      // Not enough candle history yet — use % change proxy for older coins
+      return { canEnter: checkHHHLSynthetic(result), rsi: null, fromCandles: false };
+    }
+    return { canEnter: false, rsi: null, fromCandles: false };
+  } catch(e) {
+    return { canEnter: false, rsi: null, fromCandles: false };
+  }
+}
+
+/**
+ * Per-tick exhaustion detector for open positions.
+ * Tracks peak → pullback → recovery pattern in memory on pos object.
+ * Returns true (once) when recovery peak is significantly lower than the original peak → exhaustion.
+ */
+function checkPositionExhaustion(pos, currentPrice) {
+  const gain = (currentPrice - pos.entryPrice) / pos.entryPrice * 100;
+  if (pos._hhhlPeak1        == null) pos._hhhlPeak1        = 0;
+  if (pos._hhhlInPullback   == null) pos._hhhlInPullback    = false;
+  if (pos._hhhlPullbackLow  == null) pos._hhhlPullbackLow   = gain;
+  if (pos._hhhlExhausted)            return false; // already flagged
+
+  if (!pos._hhhlInPullback) {
+    if (gain > pos._hhhlPeak1) pos._hhhlPeak1 = gain;
+    // Pullback: dropped 4%+ from a peak of at least 8%
+    if (pos._hhhlPeak1 >= 8 && gain < pos._hhhlPeak1 - 4) {
+      pos._hhhlInPullback   = true;
+      pos._hhhlPullbackLow  = gain;
+    }
+  } else {
+    if (gain < pos._hhhlPullbackLow) pos._hhhlPullbackLow = gain;
+    // Recovery: price bounced 2%+ from pullback low
+    if (gain > pos._hhhlPullbackLow + 2) {
+      if (gain >= pos._hhhlPeak1) {
+        // New high — continuation, reset tracking
+        pos._hhhlPeak1       = gain;
+        pos._hhhlInPullback  = false;
+        pos._hhhlPullbackLow = gain;
+      } else if (gain < pos._hhhlPeak1 * 0.9) {
+        // Failed to reach previous peak (>10% gap) — Lower High = exhaustion
+        pos._hhhlExhausted = true;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 // ─── SURGE_CATCH PULLBACK GATE ────────────────────────────────────────────────
 // Called for every SURGE_CATCH candidate in the entry loop.
 // Returns true → enter now.  false → keep watching (or discard if dumped).
@@ -7482,6 +7653,25 @@ async function monitorPositions() {
             `ATH: $${fmtPrice(ATH)} | Gain: +${ATHGainPct.toFixed(1)}%\n🔗 [Chart](${pos.dexUrl})`
           ).catch(() => {});
         }
+
+        // ── HH/HL EXHAUSTION OVERRIDE (Nov-30) ───────────────────────────────
+        // If this position made a first significant peak, pulled back, then failed
+        // to make a new high → Lower High detected → force trail to 5% immediately.
+        if (!pos.hhhlExhausted && gainPct >= 5 && checkPositionExhaustion(pos, price)) {
+          pos.hhhlExhausted    = true;
+          updates.hhhlExhausted = true;
+          gapPct = 5;
+          newSL  = Math.max(pos.currentSL ?? 0, ATH * 0.95);
+          updates.trailPct  = 5;
+          pos.trailPct      = 5;
+          console.log(`[HHHL] ${pos.symbol} exhaustion — lower high detected, trail forced to 5%`);
+          sendTelegram(
+            `📉 *HH/HL EXHAUSTION — ${pos.symbol}*\n` +
+            `New peak failed to exceed previous — trend weakening\n` +
+            `Trail tightened to *5%* | ATH: $${fmtPrice(ATH)} | SL: $${fmtPrice(newSL)}\n` +
+            `Gain: +${gainPct.toFixed(1)}%\n🔗 [Chart](${pos.dexUrl})`
+          ).catch(() => {});
+        }
       }
 
       if (newSL !== undefined) {
@@ -8056,6 +8246,24 @@ async function scanForEntries() {
         const price = parseFloat(pair.priceUsd || 0);
         const m5Sells = (result.m5Txns || 0) - (result.m5Buys || 0);
         recordPriceHistory(result.addr, price, result.score, result.m5Vol || 0, result.m5Buys || 0, Math.max(0, m5Sells));
+
+        // ── HH/HL TREND GATE (Nov-30) ─────────────────────────────────────────
+        // Entry only when coin shows Higher High → Higher Low structure.
+        // Blacklisted coins (exhaustion/downtrend) stay blocked until new HH/HL forms.
+        const hhhlState = computeHHHL(result.addr, result.ageMinutes || 0, result);
+        if (hhhlBlacklist.has(result.addr)) {
+          if (!hhhlState.canEnter) { gateStats.hhhl++; continue; }
+          hhhlBlacklist.delete(result.addr);  // new uptrend structure confirmed — cleared
+          console.log(`[HHHL] ${result.symbol}: blacklist cleared — new HH/HL uptrend`);
+        }
+        if (!hhhlState.canEnter) { gateStats.hhhl++; continue; }
+        // RSI gate: skip overbought (>78) or deeply oversold (<35) when RSI data available
+        if (hhhlState.rsi !== null && (hhhlState.rsi < 35 || hhhlState.rsi > 78)) {
+          gateStats.rsi++;
+          continue;
+        }
+        coinSwingState.set(result.addr, { ...hhhlState, updatedAt: Date.now() });
+
         // Track strategy distribution for period stats
         const _stratKeys = ['bb','am','sc','or','ps'];
         const _sk = _stratKeys[result.strategy.id];
@@ -8088,7 +8296,7 @@ async function scanForEntries() {
       lpLockBypass           ? 'LP BYPASSED'     : '',
     ].filter(Boolean).join(' + ');
     const bypassPrefix = bypassNote ? ` [${bypassNote}]` : '';
-    console.log(`[SCAN-DIAG]${bypassPrefix} dex:${g.dex} mom:${g.mom} dead:${g.dead} young:${g.young} ratio:${g.ratio} avgT:${g.avgT} noAct:${g.noAct} noMatch:${g.noMatch} | honey:${g.honey} txns:${g.txns} chain:${g.chain} liqFloor:${g.liqFloor} price:${g.price} age:${g.age} live:${g.live} | TOTAL:${g.total}`);
+    console.log(`[SCAN-DIAG]${bypassPrefix} dex:${g.dex} mom:${g.mom} dead:${g.dead} young:${g.young} ratio:${g.ratio} avgT:${g.avgT} noAct:${g.noAct} noMatch:${g.noMatch} | honey:${g.honey} txns:${g.txns} chain:${g.chain} liqFloor:${g.liqFloor} price:${g.price} age:${g.age} live:${g.live} | hhhl:${g.hhhl||0} rsi:${g.rsi||0} | TOTAL:${g.total}`);
     // Accumulate into period stats before resetting (period stats are flushed to Telegram on heartbeat)
     Object.keys(gateStats).forEach(k => { gatePeriodStats[k] = (gatePeriodStats[k] || 0) + gateStats[k]; });
     Object.keys(gateStats).forEach(k => { gateStats[k] = 0; });
@@ -8805,6 +9013,24 @@ function fmtTradeResult(size, totalPnl) {
 }
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+/** Send a Telegram message, splitting into ≤3900-char chunks if it exceeds the API limit. */
+async function sendTelegramLong(text) {
+  const MAX = 3900;
+  if (!text || text.length <= MAX) { await sendTelegram(text); return; }
+  const lines = text.split('\n');
+  let chunk   = '';
+  for (const line of lines) {
+    const next = chunk ? chunk + '\n' + line : line;
+    if (next.length > MAX) {
+      if (chunk) { await sendTelegram(chunk); await sleep(600); }
+      chunk = line;
+    } else {
+      chunk = next;
+    }
+  }
+  if (chunk) await sendTelegram(chunk);
+}
 
 async function deleteTelegramMessage(chatId, messageId) {
   if (!TELEGRAM_TOKEN || !chatId || !messageId) return;
