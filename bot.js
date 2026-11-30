@@ -173,7 +173,7 @@ const PULLBACK_MAX_DROP    =  0.25;        // discard if price drops 25%+ from q
 const RESISTANCE_MIN_GAP   =  0.08;        // resistance must be ≥8% above entry to be meaningful
 const RESISTANCE_EXIT_FRAC =  0.50;        // take 50% of remaining at resistance
 const SCAN_INTERVAL   = 15000;  // 15s — entry scanner
-const PRICE_CHECK     =  3000;  //  3s — position monitor (all hot-path reads cached; ~5,760 reads/day total)
+const PRICE_CHECK     =   500;  // 500ms — position monitor (batch fetch: 1 call/tick for all positions)
 
 // ─── SURGE MOMENTUM MODE ──────────────────────────────────────────────────────
 // Fast-surging coins skip TP1/TP2, ride to 80%+ then full-exit.
@@ -3199,6 +3199,64 @@ async function getCurrentPriceAndLiq(address, chain) {
   } catch(e) { return { price: null, liq: null }; }
 }
 
+// ─── BATCH PRICE FETCHER ─────────────────────────────────────────────────────
+// Fetches price+liq for ALL open positions in a single Dexscreener call per
+// chain (up to 30 pairs per call). Called once per PRICE_CHECK tick before the
+// main monitor loop — avoids N sequential HTTP requests at 500ms intervals.
+// Falls back to individual getCurrentPriceAndLiq() for any position missing
+// a pairAddress or whose pair was absent from the batch response.
+async function batchFetchPricesForPositions(positions) {
+  const priceMap = new Map(); // token address → { price, liq }
+
+  // Group by chain
+  const byChain = {};
+  for (const pos of positions) {
+    const chain = pos.chain || 'solana';
+    if (!byChain[chain]) byChain[chain] = [];
+    byChain[chain].push(pos);
+  }
+
+  for (const [chain, chainPositions] of Object.entries(byChain)) {
+    const withPair    = chainPositions.filter(p => p.pairAddress);
+    const withoutPair = chainPositions.filter(p => !p.pairAddress);
+
+    // Batch calls (30 pairs per call — Dexscreener limit)
+    for (let i = 0; i < withPair.length; i += 30) {
+      const batch = withPair.slice(i, i + 30);
+      const addrs = batch.map(p => p.pairAddress).join(',');
+      try {
+        const r    = await httpGet('api.dexscreener.com', `/latest/dex/pairs/${chain}/${addrs}`);
+        const data = JSON.parse(r.body);
+        for (const pair of (data.pairs || [])) {
+          const pos = batch.find(p => p.pairAddress === pair.pairAddress);
+          if (pos) {
+            priceMap.set(pos.address, {
+              price: parseFloat(pair.priceUsd || 0),
+              liq:   pair.liquidity?.usd ?? null,
+            });
+          }
+        }
+      } catch(e) { /* batch failed — will fall back below */ }
+    }
+
+    // Individual fallback: positions without pairAddress
+    for (const pos of withoutPair) {
+      const result = await getCurrentPriceAndLiq(pos.address, pos.chain);
+      priceMap.set(pos.address, result);
+    }
+
+    // Individual fallback: positions not returned by the batch call
+    for (const pos of withPair) {
+      if (!priceMap.has(pos.address)) {
+        const result = await getCurrentPriceAndLiq(pos.address, pos.chain);
+        priceMap.set(pos.address, result);
+      }
+    }
+  }
+
+  return priceMap;
+}
+
 // ─── PULLBACK WATCHLIST PROCESSOR ────────────────────────────────────────────
 // Called each scan cycle. Checks BB and OR coins sitting in the watchlist.
 // When a coin hits the flat zone (-0.5% ≤ m5Ch ≤ +0.5%) and then bounces 3%
@@ -6138,6 +6196,11 @@ async function monitorPositions() {
   // Track coins where rug emergency exit fired this tick — skip normal processing
   const rugExitedThisTick = new Set();
 
+  // ── BATCH PRICE FETCH ─────────────────────────────────────────────────────
+  // One Dexscreener call for all positions (instead of N sequential calls).
+  // Enables 500ms polling without exceeding rate limits.
+  const priceCache = await batchFetchPricesForPositions(remaining_positions);
+
   for (const pos of remaining_positions) {
     const isManual = !!pos.isManual;
 
@@ -6146,7 +6209,7 @@ async function monitorPositions() {
 
     // Auto-close after 7 days
     if (Date.now() - pos.enteredAt > 7 * 86400000) {
-      const price   = await getCurrentPrice(pos.address, pos.chain) || pos.entryPrice;
+      const price   = (priceCache.get(pos.address)?.price) || pos.entryPrice;
       const exitFillPriceExp = pos.tradingMode === 'paper'
         ? simulateFillPrice(price, pos.size * pos.remaining, pos.liquidityAtEntry || 0, false)
         : price;
@@ -6161,7 +6224,7 @@ async function monitorPositions() {
       continue;
     }
 
-    const { price, liq: currentLiq } = await getCurrentPriceAndLiq(pos.address, pos.chain);
+    const { price, liq: currentLiq } = priceCache.get(pos.address) || { price: null, liq: null };
     if (!price || price <= 0) continue;
 
     // ── LIQUIDITY DRAIN EXIT ──────────────────────────────────────────────────
