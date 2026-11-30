@@ -754,108 +754,34 @@ function detectStrategy(pair, openStrategies) {
   if (!globalGatesBypass) {
     // (old sells24===0 check superseded by always-on sells24<3 above)
 
-    // ── ANTI-MANIPULATION GLOBAL FILTERS ───────────────────────────────────────
-    // Reject bot farms and thin-pool manipulation before wasting scoring cycles.
-    if (m5Txns > ANTI_MANIP_M5_TXNS_MAX) return rej('txns');                        // 40+ txns/min = bot spam
-    if (avgTrade !== null && avgTrade < ANTI_MANIP_AVG_TRADE_FLOOR) return rej('avgT'); // micro-trade spam
-    if (mcLiqRatio > ANTI_MANIP_MC_LIQ_RATIO_MAX_LOCKED) return rej('ratio');          // thin pool gate — 40× (LP lock check tightens to 30× for unlocked Solana coins)
+    // ── ANTI-MANIPULATION GLOBAL FILTER ────────────────────────────────────────
+    // Only the extreme thin-pool gate remains — TA scoring handles txn/trade quality.
+    if (mcLiqRatio > ANTI_MANIP_MC_LIQ_RATIO_MAX_LOCKED) return rej('ratio');       // 40× hard cap
   }
 
   // ageMinutes declared at top of function (after ageDays) — needed by honeyMinSells and dead coin guard
 
-  // ── YOUNG COIN STRICTER ENTRY GATE (< 1 day old) ─────────────────────────────
-  // Coins under 24 hours are prime rug-pull candidates.  Require stronger proof
-  // of genuine trading activity before we commit capital to them.
-  //
-  // EXEMPTION: Surge Catch (id 2) bypasses the global $20 avgTrade gate.
-  // SC has its own avgTrade gate (ANTI_MANIP_SC_AVG_TRADE = $15) applied below in
-  // strategy scoring. The $20 global gate was killing SC candidates before SC's
-  // own gate ever ran. buyPct and m5Txns gates still apply to ALL young coins.
-  const dexId      = pair.dexId || '';
-  const isPumpFun  = dexId === 'pump-fun';
+  // Nov-30: Young coin gate, dead coin guard, and txns/avgTrade ceilings removed.
+  // TA scoring (computeTATrendScore) handles trend quality for all coin ages.
+  // Only the 7 universal gates remain above.
 
-  const scIsOpen = openStrategies.some(st => st.id === 2);
-  const s5OpenForYoung = isPumpFun && openStrategies.some(st => st.id === 4);
-  if (!globalGatesBypass && ageDays < 1) {
-    // avgTrade gate: pump.fun/pumpswap meme coins trade at $3–$10 per swap by nature.
-    // $12 was too strict and blocked legitimate young coins. Floor lowered to $5 (Nov-27).
-    // SC has its own $15 gate; pump.fun coins for S5 use the global $8 floor only.
-    if (!scIsOpen && !s5OpenForYoung && avgTrade !== null && avgTrade < 5) return rej('young'); // Nov-27: 12→5 — meme coin micro-trades are normal
-    if (s5OpenForYoung) {
-      if (buyPct < 50) return rej('young');  // ≥50% buy dominance — restored Nov-14
-      if (m5Txns  <  6) return rej('young'); // ≥6 txns/5min — restored Nov-14
-    } else {
-      if (buyPct < 50)  return rej('young'); // ≥50% buy dominance — restored Nov-14
-      if (m5Txns  <  6) return rej('young'); // ≥6 txns/5min — restored Nov-14
-    }
-  }
+  const dexId     = pair.dexId || '';
+  const isPumpFun = dexId === 'pump-fun';
 
-  // DEAD COIN GUARD: reject coins where the 1h price change is missing or effectively flat.
-  //
-  // ch1 === null       → DexScreener returned no h1 data (coin too new / data gap)
-  // Math.abs(ch1) < 0.5 → displays as "0.0%" on the signal — price has not moved in the last hour.
-  //
-  // THREE EXEMPTIONS (flat h1 is NOT always a dead coin):
-  //
-  //   1. YOUNG COIN (60–240 min old) with strong m5:
-  //      h1 covers the coin's entire life, so a coin pumping NOW can show ~0% h1.
-  //      Allow if m5Ch ≥ 2%.
-  //
-  //   2. BOTTOM BOUNCE candidate (ch24 ≤ -10%) with stabilising h1:
-  //      A coin that dropped -25% in 24h and is now flat in h1 has STOPPED falling.
-  //      That stabilisation is the SIGNAL for a bounce — rejecting it misses BNB-type
-  //      setups that MemeScan PRO rates 80+ (oversold + buyers coming in).
-  //      Allow if buyPct ≥ 50% (buyers are still present) and liq ≥ 5000.
-  //      Nov-11: liq floor lowered 10000→5000 to match BB's updated minLiq (5k).
-  //
-  //   3. Strong m5 on any coin:
-  //      If m5Ch ≥ 3% regardless of h1, the coin is moving RIGHT NOW.
-  //
   if (!globalGatesBypass) {
-    // Nov-30: HH/HL exemption — if the coin has ≥4 price snapshots in memory, HH/HL gate will
-    // evaluate its structure directly. A pump+pullback can make h1 appear flat even on a healthy
-    // HH/HL setup (gains cancel in the h1 window). Let HH/HL decide instead of the dead coin gate.
-    const hhhlHistLen = (priceHistory.get(addr) || []).length;
-    const hhhlCanEval = hhhlHistLen >= 4;
-
-    if (ch1 === null) {
-      const s5OpenDead = openStrategies.some(st => st.id === 4);
-      const pass = hhhlCanEval                                            // HH/HL will evaluate structure directly
-                || (ageMinutes >= 60 && ageMinutes < 240 && m5Ch >= 0.5)  // young coin pumping NOW — h1 covers whole life
-                || (m5Ch >= 3)                                            // strong m5 on any coin overrides flat h1
-                || (s5OpenDead && ageMinutes < 60 && m5Ch >= -5);        // PS: very young, slight pullback ok
-      if (!pass) return rej('dead');
-    } else if (Math.abs(ch1) < 0.5) {
-      const s5OpenDead = openStrategies.some(st => st.id === 4);
-      const pass = hhhlCanEval                                            // HH/HL will evaluate structure directly
-                || (ageMinutes >= 60 && ageMinutes < 240 && m5Ch >= 0.5) // young coin pumping NOW
-                || (ch24 <= -10 && buyPct >= 50 && liq >= 5000)          // BB: genuinely crashed, buyers present
-                || (m5Ch >= 3)                                            // strong m5 overrides flat h1
-                || (s5OpenDead && ageMinutes < 60 && m5Ch >= -5);        // PS: very young, slight pullback ok
-      if (!pass) return rej('dead');
-    }
-
-    // ── ACTIVITY RECENCY GATE ──────────────────────────────────────────────────
-    // The coin must be actively trading RIGHT NOW — not stale or sleeping.
-    // m5Txns = number of transactions in the last 5 minutes (DexScreener).
-    // Zero transactions in 5 minutes means the coin has gone quiet — skip it.
-    // Even 1-2 transactions confirms the coin is live; scoring rewards higher activity.
+    // ── ACTIVITY RECENCY GATE (universal) ─────────────────────────────────────
+    // m5Txns < 1 means the coin has gone completely quiet — skip it.
     if (!m5Txns || m5Txns < 1) return rej('noAct');
 
-    // ── GRADUATED-DEX GATE ─────────────────────────────────────────────────────
-    // ALLOWED_DEXES defined at module level (shared with scanForEntries).
-    // Bonding-curve pump.fun ('pump-fun') normally blocked; allowed through ONLY when
-    // Strategy 5 (Pump Speculative) is open — it has its own entry criteria for them.
+    // ── GRADUATED-DEX GATE (universal) ────────────────────────────────────────
     if (!ALLOWED_DEXES.has(dexId)) {
       const s5Open = openStrategies.some(st => st.id === 4);
       if (!(isPumpFun && s5Open)) {
-        // Log unknown dexIds so we can expand ALLOWED_DEXES — remove once confirmed
         if (dexId && dexId !== 'pump-fun' && dexId !== 'pumpfun') {
           console.log(`[DEX-GATE] Blocked: dexId="${dexId}" symbol=${pair.baseToken?.symbol}`);
         }
         return rej('dex');
       }
-      // pump.fun + Strategy 5 open — fall through to Strategy 5 evaluation
     }
 
     // (age gate moved above — applies even with /skipgates active)
@@ -869,17 +795,9 @@ function detectStrategy(pair, openStrategies) {
     //      the most recent reading must be ≥ the reading 2 ticks ago (6 seconds).
     //      This catches coins that peaked between scans and are now coming down.
     //
-    // Nov-30: HH/HL-aligned momentum gate — meme coins pull back sharply during HL formation.
-    // Traditional -1% floor was blocking valid HH/HL pullback entries before they reached the
-    // HH/HL gate. Widened to -15% (meme coin pullback range). HH/HL + RSI now own quality control.
-    // PS was already at -5%; unified to -15% for all strategies.
-    if (m5Ch !== null && m5Ch < -15) {
-      return rej('mom'); // only reject true crashes (< -15%); pullbacks allowed for HH/HL entries
-    }
-
-    // Nov-30: live gate REMOVED — the 0.5%/15s dip check was blocking HL-formation entries.
-    // HH/HL gate (downstream) validates price structure more rigorously than a tick-level check.
-    // gateStats.live counter kept for SCAN-DIAG compatibility but will always be 0.
+    // Nov-30: Momentum gate removed — TA scoring (computeTATrendScore) evaluates price
+    // direction and strength via EMA, MACD, linear regression and ADX. A -15% m5 crash
+    // will naturally fail Group A direction indicators; no separate m5Ch floor needed.
   } // end globalGatesBypass check
 
   const base = {
@@ -3980,6 +3898,349 @@ function computeVolumeTrend(candles, periods = 5) {
   return 'flat';
 }
 
+// ─── NEW TA MATH HELPERS (Nov-30) ────────────────────────────────────────────
+
+/**
+ * Linear regression slope of candle closes.
+ * Positive = uptrend, negative = downtrend, null if < 3 candles.
+ */
+function calcLinearSlope(candles) {
+  const n = candles.length;
+  if (n < 3) return null;
+  const closes = candles.map(c => c.close);
+  const xMean  = (n - 1) / 2;
+  const yMean  = closes.reduce((s, v) => s + v, 0) / n;
+  let num = 0, den = 0;
+  for (let i = 0; i < n; i++) {
+    num += (i - xMean) * (closes[i] - yMean);
+    den += (i - xMean) * (i - xMean);
+  }
+  return den === 0 ? 0 : num / den;
+}
+
+/**
+ * On-Balance Volume direction — returns true if OBV is net-bullish across the series.
+ * Compares average OBV in the most recent third vs first third of candles.
+ */
+function calcOBVRising(candles) {
+  if (candles.length < 3) return false;
+  let obv = 0;
+  const obvSeries = [0];
+  for (let i = 1; i < candles.length; i++) {
+    const vol = candles[i].vol || 0;
+    if      (candles[i].close > candles[i - 1].close) obv += vol;
+    else if (candles[i].close < candles[i - 1].close) obv -= vol;
+    obvSeries.push(obv);
+  }
+  const third      = Math.max(1, Math.floor(obvSeries.length / 3));
+  const recentAvg  = obvSeries.slice(-third).reduce((s, v) => s + v, 0) / third;
+  const priorAvg   = obvSeries.slice(0, third).reduce((s, v) => s + v, 0) / third;
+  return recentAvg > priorAvg;
+}
+
+/**
+ * Average True Range (simple average, Wilder smoothing not needed for a gate).
+ * Returns ATR value or null if fewer than 2 candles.
+ */
+function calcATR(candles, period = 14) {
+  if (candles.length < 2) return null;
+  const trs = [];
+  for (let i = 1; i < candles.length; i++) {
+    const h  = candles[i].high     ?? candles[i].close;
+    const l  = candles[i].low      ?? candles[i].close;
+    const pc = candles[i - 1].close;
+    trs.push(Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc)));
+  }
+  const usePeriod = Math.min(period, trs.length);
+  return trs.slice(-usePeriod).reduce((s, v) => s + v, 0) / usePeriod;
+}
+
+/**
+ * Full ADX: returns { adx, plusDI, minusDI } or null.
+ * Requires at least period+1 candles (e.g. 15 for ADX-14).
+ */
+function calcADXFull(candles, period = 14) {
+  if (candles.length < period + 1) return null;
+  const trs = [], plusDMs = [], minusDMs = [];
+  for (let i = 1; i < candles.length; i++) {
+    const h  = candles[i].high     ?? candles[i].close;
+    const l  = candles[i].low      ?? candles[i].close;
+    const ph = candles[i-1].high   ?? candles[i-1].close;
+    const pl = candles[i-1].low    ?? candles[i-1].close;
+    const pc = candles[i-1].close;
+    trs.push(Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc)));
+    const upMove   = h - ph;
+    const downMove = pl - l;
+    plusDMs.push(upMove > downMove && upMove > 0 ? upMove : 0);
+    minusDMs.push(downMove > upMove && downMove > 0 ? downMove : 0);
+  }
+  function wilderSmooth(arr, p) {
+    let val = arr.slice(0, p).reduce((s, v) => s + v, 0);
+    const out = [val];
+    for (let i = p; i < arr.length; i++) {
+      val = val - val / p + arr[i];
+      out.push(val);
+    }
+    return out;
+  }
+  const atrArr   = wilderSmooth(trs,     period);
+  const plusArr  = wilderSmooth(plusDMs,  period);
+  const minusArr = wilderSmooth(minusDMs, period);
+  const diPlus   = plusArr.map((v, i)  => atrArr[i] > 0 ? (v / atrArr[i]) * 100 : 0);
+  const diMinus  = minusArr.map((v, i) => atrArr[i] > 0 ? (v / atrArr[i]) * 100 : 0);
+  const dxArr    = diPlus.map((p, i) => {
+    const dSum = p + diMinus[i];
+    return dSum > 0 ? (Math.abs(p - diMinus[i]) / dSum) * 100 : 0;
+  });
+  if (dxArr.length < period) return null;
+  const adxArr = wilderSmooth(dxArr, period);
+  return {
+    adx:     adxArr[adxArr.length - 1],
+    plusDI:  diPlus[diPlus.length - 1],
+    minusDI: diMinus[diMinus.length - 1],
+  };
+}
+
+/**
+ * Returns true if Bollinger Band width is expanding (volatility breakout signal).
+ * Compares current BB width vs width 2 candles ago — 5% wider = expanding.
+ */
+function calcBBWidthExpanding(candles, period = 20) {
+  if (candles.length < period + 2) return false;
+  const bbNow  = computeBollingerBands(candles, period);
+  const bbPrev = computeBollingerBands(candles.slice(0, -2), period);
+  if (!bbNow || !bbPrev) return false;
+  const widthNow  = bbNow.upper  - bbNow.lower;
+  const widthPrev = bbPrev.upper - bbPrev.lower;
+  return widthNow > widthPrev * 1.05;
+}
+
+// ─── COMPUTE TA TREND SCORE (Nov-30 — primary entry gate) ────────────────────
+// Replaces computeHHHL + all experimental filters.
+// Groups: A = Direction (5 indicators), B = Strength (4 indicators).
+// Thresholds:
+//   Young  (3–4 candles):  total ≥ 3,  dir ≥ 2, str ≥ 1
+//   Standard (5–13):       total ≥ 5,  dir ≥ 2, str ≥ 2
+//   Full (14+):            total ≥ 5,  dir ≥ 2, str ≥ 2  (ADX / +DI/-DI available)
+//
+const taTrendCache = new Map(); // addr → { state, ts }
+const TA_TREND_TTL = 60_000;   // 60 s — reuse within one scan cycle
+
+function computeTATrendScore(addr, ageMinutes, result) {
+  const cached = taTrendCache.get(addr);
+  if (cached && (Date.now() - cached.ts) < TA_TREND_TTL) return cached.state;
+
+  const FAIL = (reason) => {
+    const state = { directionScore: 0, strengthScore: 0, totalScore: 0,
+                    canEnter: false, entryMode: reason, atr: null, details: { reason } };
+    taTrendCache.set(addr, { state, ts: Date.now() });
+    return state;
+  };
+
+  try {
+    const candleMs = getCandleMs(ageMinutes);
+    const candles  = buildCandlesFromHistory(addr, candleMs);
+    const n        = candles.length;
+
+    // ── 1-2 candle proxy (coin too fresh for TA — m5Ch stand-in) ─────────────
+    if (n < 3) {
+      if (n >= 1 && result) {
+        const { m5Ch } = result;
+        const canEnter = (m5Ch ?? 0) >= -5 && (m5Ch ?? 0) <= 25;
+        const state = { directionScore: 0, strengthScore: 0, totalScore: 0,
+                        canEnter, entryMode: 'proxy', atr: null,
+                        details: { proxy: true, m5Ch: m5Ch ?? 0 } };
+        taTrendCache.set(addr, { state, ts: Date.now() });
+        return state;
+      }
+      // For older coins with no history yet, use synthetic proxy if ageMinutes >= 360
+      if (ageMinutes >= 360 && result) {
+        const canEnter = checkHHHLSynthetic(result);
+        const state = { directionScore: 0, strengthScore: 0, totalScore: 0,
+                        canEnter, entryMode: 'synthetic', atr: null,
+                        details: { synthetic: true } };
+        taTrendCache.set(addr, { state, ts: Date.now() });
+        return state;
+      }
+      return FAIL('noHistory');
+    }
+
+    const price   = candles[n - 1].close;
+    const details = { candles: n };
+
+    // ── ATR (for SL calibration, stored with entry) ───────────────────────────
+    const atr = calcATR(candles, Math.min(14, n));
+
+    // ── GROUP A: Direction indicators (max 5) ─────────────────────────────────
+    let directionScore = 0;
+
+    // A1: EMA cross — adaptive periods to candle count
+    const emaPF = n >= 7 ? 3 : 2;
+    const emaPS = n >= 7 ? 7 : 3;
+    const emaFast = computeEMA(candles, emaPF);
+    const emaSlow = computeEMA(candles, emaPS);
+    if (emaFast !== null && emaSlow !== null && emaFast > emaSlow) {
+      directionScore++;
+      details.ema = `A${emaPF}>A${emaPS}✓`;
+    } else {
+      details.ema = emaFast !== null && emaSlow !== null ? `A${emaPF}<A${emaPS}✗` : 'skip';
+    }
+
+    // A2: MACD histogram — positive and rising
+    // Standard MACD(12,26) needs ~29 candles; for < 29 use shorter periods
+    if (n >= 10) {
+      const mFast = n >= 29 ? 12 : (n >= 15 ? 6 : 3);
+      const mSlow = n >= 29 ? 26 : (n >= 15 ? 12 : 7);
+      const mac   = n >= 29 ? computeMACD(candles) :
+                    // Build a mini MACD inline for fewer candles
+                    (() => {
+                      if (candles.length < mSlow + 3) return null;
+                      const closes = candles.map(c => c.close);
+                      function emaSeq(data, p) {
+                        const k = 2 / (p + 1);
+                        let v = data.slice(0, p).reduce((s, x) => s + x, 0) / p;
+                        return data.slice(p).map(x => (v = x * k + v * (1 - k)));
+                      }
+                      const e1 = emaSeq(closes, mFast);
+                      const e2 = emaSeq(closes, mSlow);
+                      const diff = e2.length - 1;
+                      const h0 = e1[e1.length - 1] - e2[e2.length - 1];
+                      const h1 = e1[e1.length - 2 - (e1.length - e2.length)] - e2[e2.length - 2];
+                      return { current: h0, declining: h0 < h1 };
+                    })();
+      if (mac && mac.current > 0 && !mac.declining) {
+        directionScore++;
+        details.macd = 'pos↑✓';
+      } else {
+        details.macd = mac ? (mac.current > 0 ? 'pos↓' : 'neg') : 'skip';
+      }
+    } else {
+      details.macd = 'skip';
+    }
+
+    // A3: Price above BB middle AND BB middle slope rising
+    const bbPeriod = n >= 20 ? 20 : (n >= 10 ? 10 : (n >= 7 ? 7 : null));
+    let bbNow = null;
+    if (bbPeriod) {
+      bbNow = computeBollingerBands(candles, bbPeriod);
+      if (bbNow && price > bbNow.middle) {
+        const bbPrev = candles.length > bbPeriod ? computeBollingerBands(candles.slice(0, -2), bbPeriod) : null;
+        const bbSlope = bbPrev ? bbNow.middle > bbPrev.middle : false;
+        if (bbSlope) {
+          directionScore++;
+          details.bbDir = 'above+up✓';
+        } else {
+          details.bbDir = 'above/flat';
+        }
+      } else {
+        details.bbDir = bbNow ? 'below✗' : 'skip';
+      }
+    } else {
+      details.bbDir = 'skip';
+    }
+
+    // A4: Linear regression slope > 0
+    const slope = calcLinearSlope(candles);
+    if (slope !== null && slope > 0) {
+      directionScore++;
+      details.linSlope = `up(${(slope * 1e6).toFixed(2)})✓`;
+    } else {
+      details.linSlope = slope !== null ? 'down✗' : 'n/a';
+    }
+
+    // A5: +DI > -DI (requires 14+ candles)
+    let adxFull = null;
+    if (n >= 15) {
+      adxFull = calcADXFull(candles, 14);
+      if (adxFull && adxFull.plusDI > adxFull.minusDI) {
+        directionScore++;
+        details.di = `+DI${adxFull.plusDI.toFixed(0)}>-DI${adxFull.minusDI.toFixed(0)}✓`;
+      } else {
+        details.di = adxFull
+          ? `+DI${adxFull.plusDI.toFixed(0)}<-DI${adxFull.minusDI.toFixed(0)}✗`
+          : 'skip';
+      }
+    } else {
+      details.di = 'skip';
+    }
+
+    // ── GROUP B: Strength indicators (max 4) ──────────────────────────────────
+    let strengthScore = 0;
+
+    // B1: ADX > 20 — trend has directional strength (requires 14+ candles)
+    if (adxFull) {
+      if (adxFull.adx > 20) {
+        strengthScore++;
+        details.adx = `${adxFull.adx.toFixed(0)}✓`;
+      } else {
+        details.adx = `${adxFull.adx.toFixed(0)}(<20)`;
+      }
+    } else {
+      details.adx = 'skip';
+    }
+
+    // B2: BB width expanding (volatility breakout)
+    if (bbPeriod && n >= bbPeriod + 2) {
+      if (calcBBWidthExpanding(candles, bbPeriod)) {
+        strengthScore++;
+        details.bbStr = 'expanding✓';
+      } else {
+        details.bbStr = 'contracting';
+      }
+    } else {
+      details.bbStr = 'skip';
+    }
+
+    // B3: OBV rising
+    if (calcOBVRising(candles)) {
+      strengthScore++;
+      details.obv = 'rising✓';
+    } else {
+      details.obv = 'flat/fall';
+    }
+
+    // B4: RSI in 45–70 zone AND rising
+    const rsiPeriod = n >= 15 ? 14 : Math.max(3, Math.floor(n * 0.65));
+    const rsi = calcRSI(candles, rsiPeriod);
+    if (rsi !== null) {
+      const rsiPrev = n >= rsiPeriod + 2 ? calcRSI(candles.slice(0, -2), rsiPeriod) : null;
+      const rsiRising = rsiPrev !== null ? rsi > rsiPrev : rsi > 50;
+      if (rsi >= 45 && rsi <= 70 && rsiRising) {
+        strengthScore++;
+        details.rsi = `${rsi.toFixed(0)}↑✓`;
+      } else {
+        details.rsi = `${rsi.toFixed(0)}${rsiRising ? '↑' : '↓'}${rsi < 45 ? '(low)' : rsi > 70 ? '(ob)' : ''}`;
+      }
+    } else {
+      details.rsi = 'n/a';
+    }
+
+    // ── Determine entry mode and canEnter ─────────────────────────────────────
+    const totalScore = directionScore + strengthScore;
+    let canEnter   = false;
+    let entryMode  = 'blocked';
+
+    if (n <= 4) {
+      // Young: total ≥ 3, dir ≥ 2, str ≥ 1
+      if (totalScore >= 3 && directionScore >= 2 && strengthScore >= 1) {
+        canEnter = true; entryMode = 'young';
+      }
+    } else {
+      // Standard / Full: total ≥ 5, dir ≥ 2, str ≥ 2
+      if (totalScore >= 5 && directionScore >= 2 && strengthScore >= 2) {
+        canEnter = true; entryMode = n >= 15 ? 'full' : 'standard';
+      }
+    }
+
+    const state = { directionScore, strengthScore, totalScore, canEnter, entryMode, atr, details };
+    taTrendCache.set(addr, { state, ts: Date.now() });
+    return state;
+  } catch(e) {
+    console.log(`[TA-SCORE] Error for ${addr}: ${e.message}`);
+    return FAIL('error');
+  }
+}
+
 // Cache TA bonuses per token address — avoids re-fetching GeckoTerminal within 60 s
 const taScoreCache = new Map(); // addr → { taBonus, ts }
 const TA_CACHE_TTL = 60_000;   // 60 seconds
@@ -6178,13 +6439,13 @@ async function filterByLpLock(matches) {
     const isPumpSwap = ['pumpswap','pump_amm','pump-amm','pump_swap','pump-swap']
       .includes((coin.dexId || '').toLowerCase());
     if (isPumpSwap) {
-      // Nov-14: risk ceiling restored at 80
-      if (rc.riskScore > 80) {
-        console.log(`[RUGCHECK] ❌ ${coin.symbol} — PumpSwap graduated, risk ${rc.riskScore}/100 > 80, rejected`);
+      // Nov-30: risk ceiling raised 80→85 (universal threshold — TA gate handles trend quality)
+      if (rc.riskScore > 85) {
+        console.log(`[RUGCHECK] ❌ ${coin.symbol} — PumpSwap graduated, risk ${rc.riskScore}/100 > 85, rejected`);
         lpPeriodStats.failRisk++;
         lpLockCache.set(coin.addr, { locked: false, ts: Date.now() });
       } else {
-        console.log(`[RUGCHECK] ✅ ${coin.symbol} — PumpSwap graduated, risk ${rc.riskScore}/100 ≤ 80, PASSED`);
+        console.log(`[RUGCHECK] ✅ ${coin.symbol} — PumpSwap graduated, risk ${rc.riskScore}/100 ≤ 85, PASSED`);
         lpPeriodStats.passed++;
         lpLockCache.set(coin.addr, { locked: true, ts: Date.now() });
         passed.add(coin.addr);
@@ -6209,12 +6470,12 @@ async function filterByLpLock(matches) {
       ? _lockedLiq
       : _baseLiq;
     const strictRatio = ANTI_MANIP_MC_LIQ_RATIO_MAX; // 30×
-    const riskOk      = rc.riskScore <= 80;
+    const riskOk      = rc.riskScore <= 85; // Nov-30: 80→85 universal threshold
     const liqOk       = coin.liq >= strictLiq;
     const ratioOk     = (coin.mcLiqRatio || 999) <= strictRatio;
 
     if (!riskOk) {
-      console.log(`[RUGCHECK] ❌ ${coin.symbol} — LP unlocked, risk ${rc.riskScore}/100 > 80, rejected`);
+      console.log(`[RUGCHECK] ❌ ${coin.symbol} — LP unlocked, risk ${rc.riskScore}/100 > 85, rejected`);
       lpPeriodStats.failRisk++;
       lpLockCache.set(coin.addr, { locked: false, ts: Date.now() });
     } else if (!liqOk) {
@@ -6226,7 +6487,7 @@ async function filterByLpLock(matches) {
       lpPeriodStats.failRatio++;
       lpLockCache.set(coin.addr, { locked: false, ts: Date.now() });
     } else {
-      console.log(`[RUGCHECK] ✅ ${coin.symbol} — LP unlocked, risk ${rc.riskScore}/100 ≤ 80, liq $${coin.liq.toFixed(0)}${_trendTier > 0 ? ` [trending:${_trendTier} floor=$${strictLiq}]` : ''}, PASSED`);
+      console.log(`[RUGCHECK] ✅ ${coin.symbol} — LP unlocked, risk ${rc.riskScore}/100 ≤ 85, liq $${coin.liq.toFixed(0)}${_trendTier > 0 ? ` [trending:${_trendTier} floor=$${strictLiq}]` : ''}, PASSED`);
       lpPeriodStats.passed++;
       lpLockCache.set(coin.addr, { locked: true, ts: Date.now() });
       passed.add(coin.addr);
@@ -8166,7 +8427,11 @@ async function refreshCandidatePool() {
   _candidatePool    = candidates;
   _candidatePoolMap = scanTrendingMap;
   _candidatePoolAt  = Date.now();
-  console.log(`[POOL] Cache committed: ${candidates.length} candidates, ${scanTrendingMap.size} trending addrs`);
+  // Nov-30: Per-source breakdown so we can see which feeds are actually contributing
+  console.log(`[POOL] ✅ Cache committed: ${candidates.length} total candidates`);
+  console.log(`[POOL]   GT trending: ${gtTrendingPools.length} pools (1h+6h+24h) → ${dexFetched} pairs via DexScreener`);
+  console.log(`[POOL]   GT new:      ${gtNewPools.length} pools`);
+  console.log(`[POOL]   Trending map: ${scanTrendingMap.size} addrs (DexBoost + pump.fun + Birdeye)`);
 }
 
 // ─── SCANNER ─────────────────────────────────────────────────────────────────
@@ -8262,22 +8527,20 @@ async function scanForEntries() {
         const m5Sells = (result.m5Txns || 0) - (result.m5Buys || 0);
         recordPriceHistory(result.addr, price, result.score, result.m5Vol || 0, result.m5Buys || 0, Math.max(0, m5Sells));
 
-        // ── HH/HL TREND GATE (Nov-30) ─────────────────────────────────────────
-        // Entry only when coin shows Higher High → Higher Low structure.
-        // Blacklisted coins (exhaustion/downtrend) stay blocked until new HH/HL forms.
-        const hhhlState = computeHHHL(result.addr, result.ageMinutes || 0, result);
-        if (hhhlBlacklist.has(result.addr)) {
-          if (!hhhlState.canEnter) { gateStats.hhhl++; continue; }
-          hhhlBlacklist.delete(result.addr);  // new uptrend structure confirmed — cleared
-          console.log(`[HHHL] ${result.symbol}: blacklist cleared — new HH/HL uptrend`);
-        }
-        if (!hhhlState.canEnter) { gateStats.hhhl++; continue; }
-        // RSI gate: skip overbought (>78) or deeply oversold (<35) when RSI data available
-        if (hhhlState.rsi !== null && (hhhlState.rsi < 35 || hhhlState.rsi > 78)) {
-          gateStats.rsi++;
+        // ── TA TREND GATE (Nov-30) ────────────────────────────────────────────
+        // Primary entry gate: multi-indicator TA scoring replaces HH/HL + RSI.
+        // Dir(≥2) + Str(≥1-2) required; thresholds scale with candle count.
+        const taState = computeTATrendScore(result.addr, result.ageMinutes || 0, result);
+        if (!taState.canEnter) {
+          gateStats.hhhl++;
+          if (diagnosticMode) {
+            const d = taState.details;
+            console.log(`[TA-GATE] ❌ ${result.symbol} dir:${taState.directionScore}/str:${taState.strengthScore} [${taState.entryMode}] ema:${d.ema} macd:${d.macd} bb:${d.bbDir} slope:${d.linSlope} di:${d.di} adx:${d.adx} bb✓:${d.bbStr} obv:${d.obv} rsi:${d.rsi} n:${d.candles}`);
+          }
           continue;
         }
-        coinSwingState.set(result.addr, { ...hhhlState, updatedAt: Date.now() });
+        console.log(`[TA-GATE] ✅ ${result.symbol} dir:${taState.directionScore}/str:${taState.strengthScore}=${taState.totalScore} [${taState.entryMode}] atr:${taState.atr?.toFixed(8) ?? 'n/a'} | ema:${taState.details.ema} macd:${taState.details.macd} slope:${taState.details.linSlope} obv:${taState.details.obv} rsi:${taState.details.rsi}`);
+        coinSwingState.set(result.addr, { ...taState, updatedAt: Date.now() });
 
         // Track strategy distribution for period stats
         const _stratKeys = ['bb','am','sc','or','ps'];
@@ -8311,7 +8574,7 @@ async function scanForEntries() {
       lpLockBypass           ? 'LP BYPASSED'     : '',
     ].filter(Boolean).join(' + ');
     const bypassPrefix = bypassNote ? ` [${bypassNote}]` : '';
-    console.log(`[SCAN-DIAG]${bypassPrefix} dex:${g.dex} mom:${g.mom} dead:${g.dead} young:${g.young} ratio:${g.ratio} avgT:${g.avgT} noAct:${g.noAct} noMatch:${g.noMatch} | honey:${g.honey} txns:${g.txns} chain:${g.chain} liqFloor:${g.liqFloor} price:${g.price} age:${g.age} live:${g.live} | hhhl:${g.hhhl||0} rsi:${g.rsi||0} | TOTAL:${g.total}`);
+    console.log(`[SCAN-DIAG]${bypassPrefix} ratio:${g.ratio} noAct:${g.noAct} dex:${g.dex} noMatch:${g.noMatch} | honey:${g.honey} chain:${g.chain} liqFloor:${g.liqFloor} price:${g.price} age:${g.age} | ta-gate:${g.hhhl||0} | (removed: mom:${g.mom} dead:${g.dead} young:${g.young} avgT:${g.avgT} txns:${g.txns} rsi:${g.rsi||0} live:${g.live}) | TOTAL:${g.total}`);
     // Accumulate into period stats before resetting (period stats are flushed to Telegram on heartbeat)
     Object.keys(gateStats).forEach(k => { gatePeriodStats[k] = (gatePeriodStats[k] || 0) + gateStats[k]; });
     Object.keys(gateStats).forEach(k => { gateStats[k] = 0; });
