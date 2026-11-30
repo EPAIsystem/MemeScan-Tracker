@@ -3050,6 +3050,71 @@ async function generateDiagnosticReport(isFinalReport = false) {
       `  _(slippage already reflected in all P&L figures above)_`,
     ].join('\n');
 
+    // ── 11. Multi-entry coin analysis ────────────────────────────────────────
+    // Group closed trades by token address; find coins entered 2+ times.
+    const byAddr = {};
+    closedOnly.forEach(t => {
+      const key = t.address || t.symbol || 'unknown';
+      if (!byAddr[key]) byAddr[key] = [];
+      byAddr[key].push(t);
+    });
+    const multiEntryCoins = Object.entries(byAddr)
+      .filter(([, ts]) => ts.length >= 2)
+      .sort((a, b) => b[1].length - a[1].length);  // most entries first
+
+    let multiSection = '';
+    if (multiEntryCoins.length > 0) {
+      const totalMultiEntries = multiEntryCoins.reduce((s, [, ts]) => s + ts.length, 0);
+      const coinBlocks = multiEntryCoins.slice(0, 10).map(([addr, ts]) => {
+        // Sort by enteredAt ascending
+        const sorted = [...ts].sort((a, b) => (a.enteredAt || 0) - (b.enteredAt || 0));
+        const sym    = sorted[0].symbol || addr.slice(0, 8);
+
+        const entryLines = sorted.map((t, i) => {
+          const stratLabel = stratLabels[t.strategyId] ?? `S${t.strategyId}`;
+          const ageFmt     = t.ageMinutes != null ? `${t.ageMinutes < 60 ? Math.round(t.ageMinutes) + 'min' : (t.ageMinutes/60).toFixed(1) + 'h'}` : '?';
+          const liqFmt     = t.liqAtEntry != null ? `$${t.liqAtEntry >= 1000 ? (t.liqAtEntry/1000).toFixed(0)+'k' : t.liqAtEntry.toFixed(0)}` : '?';
+          const gainFmt    = `${t.gainPct >= 0 ? '+' : ''}${t.gainPct}%`;
+          const exitFmt    = (t.exitReason || 'unknown').replace(/_/g, ' ');
+          // Check if this entry is a near-duplicate of the previous one
+          let dupFlag = '';
+          if (i > 0) {
+            const prev  = sorted[i - 1];
+            const dtMs  = (t.enteredAt || 0) - (prev.enteredAt || 0);
+            const dtMin = dtMs / 60000;
+            if (dtMin < 1) dupFlag = ' ⚠️ DUP?';
+            else if (dtMin < 10) dupFlag = ` (re-entry ${Math.round(dtMin)}min later)`;
+          }
+          return `    #${i+1} ${stratLabel}  age ${ageFmt}  liq ${liqFmt}  → ${gainFmt} ${exitFmt}${dupFlag}`;
+        });
+
+        // Pattern detection
+        const reasons   = sorted.map(t => t.exitReason || '');
+        const hasSlThenEntry = reasons.slice(0, -1).some((r, i) =>
+          r.includes('stop') && (sorted[i + 1].enteredAt - sorted[i].closedAt) < 3600000);
+        const hasFloorThenEntry = reasons.slice(0, -1).some((r, i) =>
+          r.includes('FLOOR') && (sorted[i + 1].enteredAt - sorted[i].closedAt) < 3600000);
+        const allSameStrat = sorted.every(t => t.strategyId === sorted[0].strategyId);
+        const wins = sorted.filter(t => t.gainPct > 5).length;
+        const patternBits = [];
+        if (hasSlThenEntry)    patternBits.push('SL→re-entry');
+        if (hasFloorThenEntry) patternBits.push('floor exit→re-entry');
+        if (allSameStrat)      patternBits.push(`same strat (${stratLabels[sorted[0].strategyId] ?? sorted[0].strategyId})`);
+        if (!allSameStrat)     patternBits.push('multi-strat');
+        patternBits.push(`${wins}/${sorted.length} wins`);
+        const pattern = `  Pattern: ${patternBits.join(' · ')}`;
+
+        return [`  *${sym}* (${sorted.length} entries)`, ...entryLines, pattern].join('\n');
+      }).join('\n');
+
+      const moreStr = multiEntryCoins.length > 10 ? `\n  _...and ${multiEntryCoins.length - 10} more coins_` : '';
+      multiSection = [
+        ``,
+        `🔁 *Multi-Entry Coins* (${multiEntryCoins.length} coins, ${totalMultiEntries} entries)`,
+        coinBlocks + moreStr,
+      ].join('\n');
+    }
+
     const msg = [
       headerLine,
       `Win Rate (>+5%): *${pct(profitableTotal,total)}* | Avg Gain: *${avg(allGains)}%*`,
@@ -3073,6 +3138,7 @@ async function generateDiagnosticReport(isFinalReport = false) {
       `🚪 *Exit Reason Breakdown*`,
       exitReasonLines,
       lossSection,
+      multiSection,
       buildDiagReasoning(trades, liqG, mcG, ageG),
       ``,
       isFinalReport
