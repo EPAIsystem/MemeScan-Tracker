@@ -1167,10 +1167,32 @@ async function checkTradingPeriod() {
 
 // ─── POSITION CACHE ───────────────────────────────────────────────────────────
 // Reduces Firestore reads from ~250K/day to ~1.5K/day
-// Full re-query every 60s; individual updates/closes patch in-place.
+// Full re-query every 300s; individual updates/closes patch in-place.
+// Firebase Spark quota: 50k reads/day. With 22 open positions:
+//   60s TTL  → ~31,680 reads/day (>60% of quota, leaves nothing for reports)
+//   300s TTL → ~6,336 reads/day  (safe, well under quota)
 let _posCache   = null;
 let _posCacheAt = 0;
-const POS_TTL   = 60000; // 60 seconds between full re-queries
+const POS_TTL   = 300000; // 5 minutes between full re-queries (was 60s, Dec-1)
+
+// ─── DIAGNOSTIC TRADES CACHE ──────────────────────────────────────────────────
+// diagnostic_trades collection is read by /status, hourly summary, and /diagreport.
+// Without caching it burns ~600 reads/day (14+ docs × many calls). Cache for 5 min.
+let _diagCache   = null;
+let _diagCacheAt = 0;
+const DIAG_TTL   = 300000; // 5 minutes
+
+async function getDiagTrades() {
+  const now = Date.now();
+  if (_diagCache && now - _diagCacheAt < DIAG_TTL) return _diagCache;
+  const snap = await db.collection('diagnostic_trades').get();
+  _diagCache   = snap.docs.map(d => d.data());
+  _diagCacheAt = now;
+  return _diagCache;
+}
+
+// Call this after writing/deleting diagnostic_trades to keep cache fresh
+function invalidateDiagCache() { _diagCacheAt = 0; }
 
 // ─── TRADING CONFIG CACHE ─────────────────────────────────────────────────────
 // paper_config/control + paper_config/wallets cached for 30s
@@ -2635,6 +2657,7 @@ async function logDiagnosticTrade(pos, exitPrice, exitReason, pnl) {
       exitFeeUsd:   +diagExitFeeUsd.toFixed(4),
     };
     await db.collection('diagnostic_trades').add(record);
+    invalidateDiagCache(); // new trade written — next read gets fresh data
     diagnosticTradeCount++;
     console.log(`[DIAG] Trade #${diagnosticTradeCount}/${DIAGNOSTIC_TARGET}: ${pos.symbol} ${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(1)}% → ${record.outcome}`);
     if (diagnosticTradeCount >= DIAGNOSTIC_TARGET) {
@@ -2746,9 +2769,8 @@ function buildDiagReasoning(trades, liqG, mcG, ageG) {
 
 async function generateDiagnosticReport(isFinalReport = false) {
   try {
-    // ── 1. Closed trades from Firestore ──────────────────────────────────────
-    const snap   = await db.collection('diagnostic_trades').get();
-    const closed = snap.docs.map(d => d.data());
+    // ── 1. Closed trades from Firestore (cached 5 min to stay inside Spark quota) ──
+    const closed = await getDiagTrades();
 
     // ── 2. Still-open diagnostic positions (unrealized) ──────────────────────
     let openDiag = [];
@@ -4703,8 +4725,7 @@ async function pollTelegramCommands() {
         let diagStatusLine = '';
         if (diagnosticMode) {
           try {
-            const dSnap   = await db.collection('diagnostic_trades').get();
-            const dTrades = dSnap.docs.map(d => d.data());
+            const dTrades = await getDiagTrades(); // cached 5 min
             const dNet    = dTrades.reduce((s, t) => s + (t.pnl || 0), 0);
             const dWins   = dTrades.filter(t => (t.pnl || 0) > 0).length;
             const dWinPct = dTrades.length > 0 ? Math.round(dWins / dTrades.length * 100) : 0;
@@ -5462,6 +5483,7 @@ async function pollTelegramCommands() {
               _oldSnap.docs.forEach(d => _delBatch.delete(d.ref));
               await _delBatch.commit();
               _clearedCount = _oldSnap.size;
+              invalidateDiagCache();
             }
           } catch(_e) { console.warn('[DIAG] Could not clear diagnostic_trades:', _e.message); }
           await saveBypassFlags();
@@ -5500,6 +5522,7 @@ async function pollTelegramCommands() {
               _oldSnap2.docs.forEach(d => _delBatch2.delete(d.ref));
               await _delBatch2.commit();
               _clearedCount2 = _oldSnap2.size;
+              invalidateDiagCache();
             }
           } catch(_e2) { console.warn('[DIAG] Could not clear diagnostic_trades:', _e2.message); }
           await saveBypassFlags();
@@ -5555,6 +5578,7 @@ async function pollTelegramCommands() {
             snap.docs.forEach(d => batch.delete(d.ref));
             await batch.commit();
             cleared = snap.size;
+            invalidateDiagCache(); // force fresh read after wipe
           }
         } catch(e) {
           await sendTelegram(`❌ Error clearing diagnostic data: ${e.message}`);
@@ -9183,9 +9207,8 @@ async function sendHourlySummary() {
   let diagSection = '';
   try {
     const oneHourAgo = Date.now() - 3600000;
-    const diagSnap = await db.collection('diagnostic_trades').get();
-    const diagPaperTrades = diagSnap.docs
-      .map(d => d.data())
+    const _allDiagTrades = await getDiagTrades(); // cached 5 min
+    const diagPaperTrades = _allDiagTrades
       .filter(t => (t.tradingMode === 'paper' || !t.tradingMode) && (t.closedAt || 0) >= oneHourAgo);
     if (diagPaperTrades.length > 0) {
       const dWins    = diagPaperTrades.filter(t => t.pnl > 0).length;
