@@ -8236,16 +8236,24 @@ async function monitorPositions() {
 
     // ── EXIT PRESSURE SCORE (EPS) — Dec-1 ────────────────────────────────────
     // Composite 0–5 bearish exit signal computed after all SL/TP checks.
-    // Score ≥1: progressively tighten trailing SL.
-    // Score  5: force-exit immediately (all 5 signals confirmed reversal).
+    // Score 5: force-exit immediately (overrides everything, including grace).
+    // Score 4 + strong entry TA (≥7): 10-min grace period — watch to see which
+    //   force dominates (entry strength vs exit pressure) before acting.
+    // Score 1–3 (or score 4 without strong TA): progressive SL tighten.
+    // Score 0: hold, normal operation.
     // Skip if position is already being closed this tick.
     if (!closingNow.has(pos.id)) {
       try {
-        const epsScore = computeExitPressureScore(pos, price, remaining_positions);
+        const epsScore     = computeExitPressureScore(pos, price, remaining_positions);
+        const EPS_GRACE_MS = 10 * 60 * 1000;  // 10 minutes
+        const entryTAScore = pos.taTotalScoreAtEntry ?? 0;
+        const graceStart   = pos.epsGraceStart ? new Date(pos.epsGraceStart).getTime() : 0;
+        const inGrace      = graceStart > 0;
+        const graceAge     = inGrace ? Date.now() - graceStart : 0;
 
         if (epsScore >= 5) {
-          // ── FORCE EXIT ──────────────────────────────────────────────────
-          console.log(`[EPS] 🚨 ${pos.symbol} score=${epsScore} — FORCE EXIT`);
+          // ── FORCE EXIT — always, even during grace ──────────────────────
+          console.log(`[EPS] 🚨 ${pos.symbol} score=${epsScore} — FORCE EXIT${inGrace ? ' (overrides grace)' : ''}`);
           closingNow.add(pos.id);
           try {
             const exitFillPrice = price;
@@ -8267,9 +8275,48 @@ async function monitorPositions() {
           }
           continue;  // skip updatePosition — position is closed
 
+        } else if (inGrace) {
+          // ── GRACE PERIOD ACTIVE — monitor conflict resolution ───────────
+          if (epsScore <= 2) {
+            // Entry strength is dominating — EPS receded, clear grace and hold
+            updates.epsGraceStart = null;
+            console.log(`[EPS-GRACE] ✅ ${pos.symbol} EPS dropped to ${epsScore} in grace — entry TA winning, hold`);
+
+          } else if (epsScore === 3) {
+            // Partial improvement — clear grace, apply score-3 tighten and monitor normally
+            updates.epsGraceStart = null;
+            const epsSL = Math.max(price * 0.95, updates.currentSL ?? pos.currentSL ?? 0);
+            if (epsSL > (updates.currentSL ?? pos.currentSL ?? 0) * 1.001) {
+              updates.currentSL      = epsSL;
+              updates.trailingActive = true;
+            }
+            console.log(`[EPS-GRACE] ⚠️ ${pos.symbol} EPS=${epsScore} — grace ended (partial recovery), SL tightened ×0.95`);
+
+          } else if (graceAge >= EPS_GRACE_MS) {
+            // Grace expired at EPS=4 — no recovery, apply ultra tighten and exit grace
+            updates.epsGraceStart = null;
+            const epsSL = Math.max(price * 0.93, updates.currentSL ?? pos.currentSL ?? 0);
+            if (epsSL > (updates.currentSL ?? pos.currentSL ?? 0) * 1.001) {
+              updates.currentSL      = epsSL;
+              updates.trailingActive = true;
+            }
+            console.log(`[EPS-GRACE] ⏰ ${pos.symbol} 10min grace expired at EPS=${epsScore} — no recovery, ultra tighten ×0.93`);
+
+          } else {
+            // Still within grace window, EPS=4, holding — log remaining time
+            const minsLeft = Math.ceil((EPS_GRACE_MS - graceAge) / 60000);
+            console.log(`[EPS-GRACE] ⏳ ${pos.symbol} EPS=${epsScore} TA=${entryTAScore} — observing (${minsLeft}min remaining)`);
+          }
+
+        } else if (epsScore === 4 && entryTAScore >= 7) {
+          // ── GRACE TRIGGER — EPS=4 but entry TA was strong ──────────────
+          // Don't tighten yet; give the position 10 min to show which force wins.
+          updates.epsGraceStart = new Date().toISOString();
+          console.log(`[EPS-GRACE] 🕐 ${pos.symbol} EPS=${epsScore} vs strong entry TA=${entryTAScore} — 10min grace started`);
+
         } else if (epsScore >= 1) {
-          // ── TIGHTEN SL based on score ───────────────────────────────────
-          // Score 1→×0.97, 2→×0.96, 3→×0.95, 4→×0.93
+          // ── NORMAL EPS TIGHTEN — no grace applicable ────────────────────
+          // Score 1→×0.97, 2→×0.96, 3→×0.95, 4→×0.93 (EPS=4 only reaches here if entryTA<7)
           const tightPct = epsScore >= 4 ? 0.93
                          : epsScore === 3 ? 0.95
                          : epsScore === 2 ? 0.96
@@ -8899,6 +8946,25 @@ async function scanForEntries() {
               gateStats.hhhl++;
               continue;
             }
+          }
+        }
+
+        // ── EPS ENTRY GATE (Dec-1) ────────────────────────────────────────────
+        // Even with a strong TA score, if the coin already shows ≥3 bearish
+        // exhaustion signals (RSI divergence, RVol exhaustion, CMF negative,
+        // SAR flip), entering now means buying into an already-reversing move.
+        // Correlation defense is excluded at entry (no position exists yet).
+        // We pass an empty array for allPositions to skip that signal naturally.
+        {
+          const _epsEntryStub  = { addr: result.addr, symbol: result.symbol, entryTime: null };
+          const _epsEntryScore = computeExitPressureScore(_epsEntryStub, result.price || 0, []);
+          if (_epsEntryScore >= 3) {
+            console.log(`[EPS-GATE] ❌ ${result.symbol} EPS=${_epsEntryScore}/4 bearish signals at entry — exhaustion/reversal, skipped`);
+            gateStats.hhhl++;
+            continue;
+          }
+          if (_epsEntryScore >= 1) {
+            console.log(`[EPS-GATE] ⚠️ ${result.symbol} EPS=${_epsEntryScore}/4 at entry — proceeding with caution`);
           }
         }
 
