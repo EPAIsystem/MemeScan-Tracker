@@ -2258,18 +2258,19 @@ async function enterPosition(coin, overrides = {}) {
     isUngraduated: PUMPSWAP_DEXES.has(coin.dexId || ''),
     // Diagnostic mode fields — entry signals stored for post-trade analysis
     isDiagnostic: diagnosticMode || false,
-    diagEntry: diagnosticMode ? {
+    // Dec-1: diagEntry always populated (was diagnostic-only) — feeds trade journal for all paper closes
+    diagEntry: {
       m5Ch:       coin.m5Ch       ?? null,
       ch1:        coin.ch1        ?? null,
       ch24:       coin.ch24       ?? null,
       buyPct:     coin.buyPct     ?? null,
-      m5Txns:     coin.m5Txns     ?? null,
+      m5Txns:     coin.m5Txns    ?? null,
       ageMinutes: coin.ageMinutes ?? null,
       liq:        coin.liq        ?? null,
       mcap:       coin.mcap       ?? null,
       score:      coin.score      ?? null,
       strategyId: s.id,
-    } : null,
+    },
   };
   // Nov-20 safety: wrap Firestore write — if it fails after a real swap, sell
   // back immediately to prevent an orphan token with no monitoring record.
@@ -2569,8 +2570,9 @@ async function realClose(pos, exitPrice, exitReason, pnl, extraData = {}) {
     }
   }
   await closePosition(pos.id, { exitPrice, exitReason, pnl, ...extraData });
-  if (pos.isDiagnostic) {
-    logDiagnosticTrade(pos, exitPrice, exitReason, pnl).catch(e => console.warn('[DIAG] log error:', e.message));
+  // Dec-1: log trade journal for ALL paper-mode closes (diagnostic_trades is the paper trade history)
+  if (pos.tradingMode !== 'real') {
+    logDiagnosticTrade(pos, exitPrice, exitReason, pnl).catch(e => console.warn('[PAPER-LOG] log error:', e.message));
   }
   // Clean up graduation grace state for this position
   graduationGrace.delete(pos.id);
@@ -2675,16 +2677,9 @@ async function logDiagnosticTrade(pos, exitPrice, exitReason, pnl) {
     await db.collection('diagnostic_trades').add(record);
     invalidateDiagCache(); // new trade written — next read gets fresh data
     diagnosticTradeCount++;
-    console.log(`[DIAG] Trade #${diagnosticTradeCount}/${DIAGNOSTIC_TARGET}: ${pos.symbol} ${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(1)}% → ${record.outcome}`);
-    if (diagnosticTradeCount >= DIAGNOSTIC_TARGET) {
-      console.log('[DIAG] Target reached — generating report and disabling diagnostic mode');
-      diagnosticMode = false;
-      diagnosticReal = false;
-      await saveBypassFlags().catch(() => {});
-      await generateDiagnosticReport(true); // isFinalReport=true — target reached, mode off
-    }
+    console.log(`[PAPER-LOG] Trade #${diagnosticTradeCount}: ${pos.symbol} ${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(1)}% pnl:${(pnl||0).toFixed(2)} → ${record.outcome}`);
   } catch(e) {
-    console.warn('[DIAG] logDiagnosticTrade error:', e.message);
+    console.warn('[PAPER-LOG] logDiagnosticTrade error:', e.message);
   }
 }
 
@@ -5483,106 +5478,31 @@ async function pollTelegramCommands() {
 
         if (!diagArg || diagArg === 'status') {
           // ── Status ──────────────────────────────────────────────────────────
-          const diagLabel = !diagnosticMode
-            ? 'OFF'
-            : diagnosticReal ? '🔴 REAL (live funds)' : '🔬 PAPER (safe)';
+          // Dec-1: Diagnostic mode permanently disabled. Paper mode IS the diagnostic.
           await sendTelegram(
-            `🔬 *DIAGNOSTIC MODE — ${diagnosticMode ? 'ACTIVE' : 'OFF'}*\n\n` +
-            `Mode: *${diagLabel}*\n` +
-            `Trades logged: *${diagnosticTradeCount}/${DIAGNOSTIC_TARGET}*\n` +
-            (diagnosticMode
-              ? `All filters bypassed (liq ≥ $${(DIAG_MIN_LIQ/1000).toFixed(0)}k only)\n` +
-                `Slot cap: ${DIAG_MAX_POSITIONS}\n\n` +
-                `Send /diagnostic off to stop. /diagreport for snapshot.`
-              : `\nSend /diagnostic paper → safe test\nSend /diagnostic real → live funds test`)
+            `📊 *PAPER TRADE JOURNAL — STATUS*\n\n` +
+            `All paper trades are logged automatically.\n` +
+            `Trades logged (since last clear): *${diagnosticTradeCount}*\n\n` +
+            `Use /diagreport to view trade analysis.\n` +
+            `Use /diagclear to start a fresh measurement period.`
           );
 
-        } else if (diagArg === 'paper' || diagArg === 'on') {
-          // ── Enable diagnostic PAPER ─────────────────────────────────────────
-          diagnosticMode        = true;
-          diagnosticReal        = false;
-          globalGatesBypass     = true;
-          lpLockBypass          = false; // Nov-25: security checks ACTIVE in diagnostic — RugCheck + holder concentration run normally
-          strategyFiltersActive = false;
-          autoEntryPaused       = false;
-          dayHaltedToday        = false;
-          diagnosticTradeCount  = 0;
-          let _clearedCount = 0;
-          try {
-            const _oldSnap = await db.collection('diagnostic_trades').get();
-            if (!_oldSnap.empty) {
-              const _delBatch = db.batch();
-              _oldSnap.docs.forEach(d => _delBatch.delete(d.ref));
-              await _delBatch.commit();
-              _clearedCount = _oldSnap.size;
-              invalidateDiagCache();
-            }
-          } catch(_e) { console.warn('[DIAG] Could not clear diagnostic_trades:', _e.message); }
-          await saveBypassFlags();
-          const _sfLine = fmtSessionFilters() !== 'None active'
-            ? `🔍 Session filters active:\n${fmtSessionFilters()}\n\n`
-            : `🔍 No session filters set — use /filter to narrow entries\n\n`;
+        } else if (diagArg === 'paper' || diagArg === 'on' || diagArg === 'real') {
+          // ── Diagnostic mode permanently disabled (Dec-1) ────────────────────
           await sendTelegram(
-            `🔬 *DIAGNOSTIC PAPER — ON (FRESH START)*\n\n` +
-            (_clearedCount > 0 ? `🗑 Previous data cleared (${_clearedCount} trades wiped)\n\n` : ``) +
-            `✅ Strategy filters bypassed · Liq ≥ $${(DIAG_MIN_LIQ/1000).toFixed(0)}k floor\n` +
-            `✅ Slot cap: ${DIAG_MAX_POSITIONS} · Manual mode: cleared\n` +
-            `✅ Daily loss limit: bypassed\n` +
-            `🛡 Security: ACTIVE — honeypot (≥3 sells), LP lock, holder concentration\n` +
-            `✅ Every closed trade logged to Firestore\n\n` +
-            _sfLine +
-            `⚠️ _Paper trades only — no real funds at risk._\n` +
-            `Send /diagnostic real to switch to live-fund test.\n` +
-            `Send /diagnostic off to stop. /diagreport for snapshot.`
-          );
-
-        } else if (diagArg === 'real') {
-          // ── Enable diagnostic REAL ──────────────────────────────────────────
-          diagnosticMode        = true;
-          diagnosticReal        = true;
-          globalGatesBypass     = true;
-          lpLockBypass          = false; // Nov-25: security checks ACTIVE in diagnostic — RugCheck + holder concentration run normally
-          strategyFiltersActive = false;
-          autoEntryPaused       = false;
-          dayHaltedToday        = false;
-          diagnosticTradeCount  = 0;
-          let _clearedCount2 = 0;
-          try {
-            const _oldSnap2 = await db.collection('diagnostic_trades').get();
-            if (!_oldSnap2.empty) {
-              const _delBatch2 = db.batch();
-              _oldSnap2.docs.forEach(d => _delBatch2.delete(d.ref));
-              await _delBatch2.commit();
-              _clearedCount2 = _oldSnap2.size;
-              invalidateDiagCache();
-            }
-          } catch(_e2) { console.warn('[DIAG] Could not clear diagnostic_trades:', _e2.message); }
-          await saveBypassFlags();
-          await sendTelegram(
-            `🔴 *DIAGNOSTIC REAL — ON (LIVE FUNDS)*\n\n` +
-            (_clearedCount2 > 0 ? `🗑 Previous data cleared (${_clearedCount2} trades wiped)\n\n` : ``) +
-            `⚠️ *REAL SOL WILL BE USED FOR ENTRIES*\n\n` +
-            `✅ All strategy filters bypassed · Liq ≥ $${(DIAG_MIN_LIQ/1000).toFixed(0)}k only\n` +
-            `✅ Slot cap: ${DIAG_MAX_POSITIONS} · Manual mode: cleared\n` +
-            `✅ Daily loss limit: bypassed\n` +
-            `✅ Every closed trade logged to Firestore\n\n` +
-            `Purpose: test the diagnostic 8k-liq signal with real capital.\n` +
-            `Send /diagnostic off to stop at any time. /diagreport for snapshot.`
+            `ℹ️ *Diagnostic mode is disabled.*\n\n` +
+            `The bot now logs *all paper trades* to the trade journal automatically — paper mode IS the diagnostic.\n\n` +
+            `Use /diagreport to view trade analysis, or /diagclear to reset the counter.`
           );
 
         } else {
-          // ── Off ─────────────────────────────────────────────────────────────
+          // ── Off (no-op — diagnostic mode is already always off) ─────────────
           diagnosticMode        = false;
           diagnosticReal        = false;
-          globalGatesBypass     = false;
-          lpLockBypass          = false;
-          strategyFiltersActive = true;
-          await saveBypassFlags();
           await sendTelegram(
-            `🔬 *DIAGNOSTIC MODE — OFF*\n\n` +
-            `All filters and gates restored to normal.\n` +
-            `Trades logged: *${diagnosticTradeCount}/${DIAGNOSTIC_TARGET}*\n\n` +
-            `Send /diagreport to view the data collected so far.`
+            `✅ *Diagnostic mode is OFF* (and permanently so).\n\n` +
+            `All paper trades are logged automatically to the trade journal.\n` +
+            `Use /diagreport for analysis · /diagclear to reset.`
           );
         }
         continue;
@@ -5595,13 +5515,9 @@ async function pollTelegramCommands() {
         continue;
       }
 
-      // ── /diagclear — wipe all diagnostic_trades records and reset counter ────────
-      // Use this to start a fresh measurement period without restarting diagnostic mode.
+      // ── /diagclear — wipe all paper trade journal records and reset counter ────────
+      // Use this to start a fresh measurement period.
       if (text === '/diagclear') {
-        if (!diagnosticMode) {
-          await sendTelegram(`⚠️ Diagnostic mode is not active.\nSend /diagnostic paper or /diagnostic real first.`);
-          continue;
-        }
         let cleared = 0;
         try {
           const snap = await db.collection('diagnostic_trades').get();
@@ -5613,17 +5529,16 @@ async function pollTelegramCommands() {
             invalidateDiagCache(); // force fresh read after wipe
           }
         } catch(e) {
-          await sendTelegram(`❌ Error clearing diagnostic data: ${e.message}`);
+          await sendTelegram(`❌ Error clearing trade journal: ${e.message}`);
           continue;
         }
         diagnosticTradeCount = 0;
         await sendTelegram(
-          `🗑 *DIAGNOSTIC DATA CLEARED*\n\n` +
+          `🗑 *PAPER TRADE JOURNAL CLEARED*\n\n` +
           `${cleared} trade record${cleared !== 1 ? 's' : ''} wiped.\n` +
-          `Counter reset to 0/${DIAGNOSTIC_TARGET}.\n\n` +
-          `Diagnostic mode is still *${diagnosticReal ? '🔴 REAL' : '🔬 PAPER'}* — bot continues running.\n` +
-          `New trades will build a fresh dataset from this point.\n\n` +
-          `Send /diagreport anytime for a snapshot.`
+          `Counter reset to 0.\n\n` +
+          `New paper trades will build a fresh dataset from this point.\n` +
+          `Send /diagreport anytime for a fresh snapshot.`
         );
         continue;
       }
@@ -8665,7 +8580,7 @@ async function scanForEntries() {
         }
       }
 
-      if (result.score >= effectiveThreshold || diagnosticMode) {
+      if (result.score >= effectiveThreshold) {
         if (trendCount > 0) result._trendingPlatforms = trendCount; // attach badge for Telegram
         // Record price snapshot for trend/rebound tracking (also store volume/buys for TA indicators)
         const price = parseFloat(pair.priceUsd || 0);
@@ -8702,6 +8617,15 @@ async function scanForEntries() {
             gateStats.live++;
             continue;
           }
+        }
+
+        // ── PS MINIMUM TA SCORE GATE (Dec-1) ─────────────────────────────────
+        // Pump Spec entries require a minimum TA totalScore of 6 to filter weak signals.
+        // Other strategies use the global canEnter gate only.
+        if (result.strategy.id === 4 && taState.totalScore < 6) {
+          console.log(`[PS-GATE] ❌ ${result.symbol} TA score ${taState.totalScore}/6 required for PS — skipped`);
+          gateStats.hhhl++;
+          continue;
         }
 
         // Track strategy distribution for period stats
@@ -8776,7 +8700,7 @@ async function scanForEntries() {
   // (all last 3 price points dropping). Trending, rebounding, stable, or new coins
   // all pass. High-confidence signals (score ≥ 85) always pass regardless.
   const qualityMatches = lockedMatches.filter(coin => {
-    if (coin.score >= 85 || diagnosticMode) return true; // always pass high-confidence / diagnostic
+    if (coin.score >= 85) return true; // always pass high-confidence signals
     if (isDeclining(coin.addr)) {
       console.log(`[QUALITY] ❌ ${coin.symbol} — ${priceQualityLabel(coin.addr)}, skipped`);
       return false;
@@ -9224,16 +9148,16 @@ async function sendHourlySummary() {
       const dPnl    = diagPaperTrades.reduce((s, t) => s + (t.pnl || 0), 0);
       const dWR     = Math.round(dWins / diagPaperTrades.length * 100);
       const dSign   = dPnl >= 0 ? '+' : '';
-      const openDiag = positions.filter(p => p.isDiagnostic && p.tradingMode !== 'real').length;
+      const openDiag = positions.filter(p => p.tradingMode !== 'real').length;
       diagSection =
         `\n─────────────────────\n` +
-        `🔬 *DIAGNOSTIC PAPER (last 1h)*\n` +
+        `📋 *PAPER TRADES (last 1h)*\n` +
         `Closed: ${diagPaperTrades.length} trades · Open: ${openDiag}\n` +
         `P&L: ${dSign}$${dPnl.toFixed(2)} · Win rate: ${dWR}% (${dWins}W/${dLosses}L)`;
-    } else if (diagnosticMode && !diagnosticReal) {
-      const openDiag = positions.filter(p => p.isDiagnostic).length;
+    } else {
+      const openDiag = positions.filter(p => p.tradingMode !== 'real').length;
       if (openDiag > 0) {
-        diagSection = `\n─────────────────────\n🔬 *DIAGNOSTIC PAPER* — ${openDiag} open, no closes this hour`;
+        diagSection = `\n─────────────────────\n📋 *PAPER TRADES* — ${openDiag} open, no closes this hour`;
       }
     }
   } catch (e) {
@@ -9319,8 +9243,8 @@ async function main() {
   strategyFiltersActive = !(startCfg.stratsSkipped ?? true); // Nov-19: default OFF — only age/mcap guards active
   autoEntryPaused          = !!startCfg.autoEntryPaused;
   slTrailMode              = startCfg.slTrailMode || '30';
-  diagnosticMode           = !!startCfg.diagnosticMode;
-  diagnosticReal           = !!startCfg.diagnosticReal;
+  diagnosticMode           = false; // Dec-1: permanently disabled — paper mode IS the diagnostic
+  diagnosticReal           = false;
   diagnosticTradeCount     = startCfg.diagTradeCount || 0;
   lastAnnouncedPeriodKey   = startCfg.currentPeriod?.key || null; // don't re-announce on restart
   if (startCfg.sessionFilters) sessionFilters = { ...sessionFilters, ...startCfg.sessionFilters };
