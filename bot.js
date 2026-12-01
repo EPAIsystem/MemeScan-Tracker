@@ -2270,6 +2270,10 @@ async function enterPosition(coin, overrides = {}) {
       mcap:       coin.mcap       ?? null,
       score:      coin.score      ?? null,
       strategyId: s.id,
+      // Dec-1: TA scores at entry — enables diagreport to correlate entry quality with outcomes
+      taTotalScore: coinSwingState.get(coin.addr)?.totalScore       ?? null,
+      taDirScore:   coinSwingState.get(coin.addr)?.directionScore   ?? null,
+      taStrScore:   coinSwingState.get(coin.addr)?.strengthScore    ?? null,
     },
   };
   // Nov-20 safety: wrap Firestore write — if it fails after a real swap, sell
@@ -4334,6 +4338,196 @@ function computeTATrendScore(addr, ageMinutes, result) {
     console.log(`[TA-SCORE] Error for ${addr}: ${e.message}`);
     return FAIL('error');
   }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PARABOLIC SAR HELPER (Dec-1)
+// Returns { trend, sar } where trend is 'up'|'down' and sar is the current
+// SAR value. Uses standard Wilder parameters: initial AF=0.02, step=0.02, max=0.20.
+// Requires at least 2 candles (open,high,low,close). Returns null on bad input.
+// ─────────────────────────────────────────────────────────────────────────────
+function computeParabolicSAR(candles) {
+  if (!candles || candles.length < 2) return null;
+  try {
+    const AF_STEP = 0.02;
+    const AF_MAX  = 0.20;
+
+    // Initialise on first candle
+    let trend = candles[1].close > candles[0].close ? 'up' : 'down';
+    let af    = AF_STEP;
+    let ep    = trend === 'up' ? candles[0].high : candles[0].low;
+    let sar   = trend === 'up' ? candles[0].low  : candles[0].high;
+
+    for (let i = 1; i < candles.length; i++) {
+      const c = candles[i];
+
+      // Project SAR for this bar
+      let newSar = sar + af * (ep - sar);
+
+      if (trend === 'up') {
+        // SAR must be below the two prior lows
+        newSar = Math.min(newSar, candles[i - 1].low);
+        if (i >= 2) newSar = Math.min(newSar, candles[i - 2].low);
+
+        if (c.low < newSar) {
+          // Reversal to downtrend
+          trend = 'down';
+          newSar = ep;        // flip SAR to prior extreme
+          ep     = c.low;
+          af     = AF_STEP;
+        } else {
+          if (c.high > ep) {
+            ep = c.high;
+            af = Math.min(af + AF_STEP, AF_MAX);
+          }
+        }
+      } else {
+        // Downtrend: SAR must be above the two prior highs
+        newSar = Math.max(newSar, candles[i - 1].high);
+        if (i >= 2) newSar = Math.max(newSar, candles[i - 2].high);
+
+        if (c.high > newSar) {
+          // Reversal to uptrend
+          trend = 'up';
+          newSar = ep;
+          ep     = c.high;
+          af     = AF_STEP;
+        } else {
+          if (c.low < ep) {
+            ep = c.low;
+            af = Math.min(af + AF_STEP, AF_MAX);
+          }
+        }
+      }
+      sar = newSar;
+    }
+    return { trend, sar };
+  } catch (e) {
+    return null;
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// EXIT PRESSURE SCORE — EPS (Dec-1)
+// Composite 0–5 bearish exit signal. Each indicator contributes 1 point except
+// the correlation defense which adds +2 to ALL positions simultaneously.
+//
+//  Signal 1 — RSI Divergence      (price higher, RSI lower over last 10+ candles)
+//  Signal 2 — RVol Exhaustion     (recent 3-bar vol < 50% of prior 10-bar avg)
+//  Signal 3 — CMF Negative        (Chaikin MF proxy < 0 for 3+ consecutive bars)
+//  Signal 4 — Parabolic SAR flip  (SAR trend is 'down')
+//  Signal 5 — Multi-pos Corr.     (+2 if ≥3 positions entered within same 10-min window)
+//
+// Score interpretation:
+//   0 → Hold; 1 → Soft tighten (SL = max(price×0.97, existing));
+//   2 → Medium tighten (×0.96); 3 → Hard tighten (×0.95);
+//   4 → Ultra tighten (×0.93); 5 → FORCE EXIT
+// ─────────────────────────────────────────────────────────────────────────────
+function computeExitPressureScore(pos, currentPrice, allPositions) {
+  let score = 0;
+  const addr = pos.addr;
+
+  try {
+    // ── Build 5-min candles from priceHistory ─────────────────────────────
+    const CANDLE_MS = 5 * 60 * 1000;
+    const candles   = buildCandlesFromHistory(addr, CANDLE_MS);
+    const n         = candles.length;
+
+    // ── Signal 1: RSI Divergence ──────────────────────────────────────────
+    // Price makes a higher high over last 10 candles, but RSI makes a lower high.
+    // Proxy RSI as a simple 14-bar momentum index using close-to-close changes.
+    if (n >= 12) {
+      const lookback = Math.min(n, 10);
+      const recent   = candles.slice(-lookback);
+      // Compute simple "RSI-like" score: ratio of up-moves to total moves
+      const computeRsiProxy = (cs) => {
+        let gains = 0, losses = 0;
+        for (let i = 1; i < cs.length; i++) {
+          const d = cs[i].close - cs[i-1].close;
+          if (d > 0) gains  += d;
+          else        losses -= d;
+        }
+        const rs = losses === 0 ? 100 : gains / losses;
+        return 100 - 100 / (1 + rs);
+      };
+      const priceNow  = recent[recent.length - 1].high;
+      const pricePrev = recent[0].high;
+      const rsiNow    = computeRsiProxy(recent);
+      const rsiPrev   = computeRsiProxy(candles.slice(-lookback - 4, -lookback + 2));
+      if (priceNow > pricePrev && rsiNow < rsiPrev - 2) {
+        score += 1;
+        // console.log(`[EPS] ${pos.symbol} +1 RSI divergence (rsi ${rsiPrev.toFixed(1)}→${rsiNow.toFixed(1)}, price ↑)`);
+      }
+    }
+
+    // ── Signal 2: RVol Exhaustion ─────────────────────────────────────────
+    // Recent 3 bars' volume < 50% of the prior 10-bar average.
+    // Uses raw priceHistory entries (.vol = m5Vol).
+    const hist = priceHistory.get(addr) || [];
+    if (hist.length >= 13) {
+      const recentVols = hist.slice(-3).map(h => h.vol || 0);
+      const priorVols  = hist.slice(-13, -3).map(h => h.vol || 0);
+      const recentAvg  = recentVols.reduce((a, b) => a + b, 0) / recentVols.length;
+      const priorAvg   = priorVols.reduce((a, b) => a + b, 0)  / priorVols.length;
+      if (priorAvg > 0 && recentAvg < priorAvg * 0.50) {
+        score += 1;
+        // console.log(`[EPS] ${pos.symbol} +1 RVol exhaustion (${recentAvg.toFixed(0)} vs ${priorAvg.toFixed(0)} avg)`);
+      }
+    }
+
+    // ── Signal 3: CMF Negative (price-proxy MFM) ──────────────────────────
+    // Chaikin Money Flow without volume: use Money Flow Multiplier average.
+    // MFM = ((close-low) - (high-close)) / (high-low); range [-1,+1].
+    // Bearish if average of last 5 candles < 0.
+    if (n >= 5) {
+      const cmfCandles = candles.slice(-5);
+      let mfmSum = 0;
+      let valid  = 0;
+      for (const c of cmfCandles) {
+        const range = c.high - c.low;
+        if (range > 0) {
+          mfmSum += ((c.close - c.low) - (c.high - c.close)) / range;
+          valid++;
+        }
+      }
+      if (valid >= 3 && mfmSum / valid < 0) {
+        score += 1;
+        // console.log(`[EPS] ${pos.symbol} +1 CMF negative (mfm avg ${(mfmSum/valid).toFixed(3)})`);
+      }
+    }
+
+    // ── Signal 4: Parabolic SAR flip ─────────────────────────────────────
+    if (n >= 5) {
+      const sarResult = computeParabolicSAR(candles.slice(-20));
+      if (sarResult && sarResult.trend === 'down') {
+        score += 1;
+        // console.log(`[EPS] ${pos.symbol} +1 SAR flip (sar=${sarResult.sar.toFixed(6)}, price=${currentPrice.toFixed(6)})`);
+      }
+    }
+
+    // ── Signal 5: Multi-position correlation defense ──────────────────────
+    // If ≥3 open positions entered within the same 10-minute window, add +2
+    // (macro/correlated dump risk). Applied to ALL positions in that window.
+    if (allPositions && allPositions.length >= 3) {
+      const TEN_MIN = 10 * 60 * 1000;
+      const posEntry = pos.entryTime ? new Date(pos.entryTime).getTime() : 0;
+      if (posEntry > 0) {
+        const correlated = allPositions.filter(p => {
+          if (p.id === pos.id) return false;
+          const t = p.entryTime ? new Date(p.entryTime).getTime() : 0;
+          return t > 0 && Math.abs(t - posEntry) <= TEN_MIN;
+        });
+        if (correlated.length >= 2) {   // pos itself + 2 others = 3 total
+          score += 2;
+          // console.log(`[EPS] ${pos.symbol} +2 correlation defense (${correlated.length+1} positions within 10min)`);
+        }
+      }
+    }
+  } catch (e) {
+    console.log(`[EPS] Error for ${pos.symbol}: ${e.message}`);
+  }
+
+  return Math.min(score, 5);  // cap at 5
 }
 
 // Cache TA bonuses per token address — avoids re-fetching GeckoTerminal within 60 s
@@ -8040,6 +8234,58 @@ async function monitorPositions() {
       }
     }
 
+    // ── EXIT PRESSURE SCORE (EPS) — Dec-1 ────────────────────────────────────
+    // Composite 0–5 bearish exit signal computed after all SL/TP checks.
+    // Score ≥1: progressively tighten trailing SL.
+    // Score  5: force-exit immediately (all 5 signals confirmed reversal).
+    // Skip if position is already being closed this tick.
+    if (!closingNow.has(pos.id)) {
+      try {
+        const epsScore = computeExitPressureScore(pos, price, remaining_positions);
+
+        if (epsScore >= 5) {
+          // ── FORCE EXIT ──────────────────────────────────────────────────
+          console.log(`[EPS] 🚨 ${pos.symbol} score=${epsScore} — FORCE EXIT`);
+          closingNow.add(pos.id);
+          try {
+            const exitFillPrice = price;
+            const fillGain  = (exitFillPrice - pos.entryPrice) / pos.entryPrice;
+            const exitPnl   = fillGain * pos.size * pos.remaining;
+            const pnl       = (pos.pnl || 0) + exitPnl;
+            const _result   = await realClose(pos, exitFillPrice, 'EPS_EXIT', pnl);
+            if (!_result?.ok) { closingNow.delete(pos.id); }
+            else {
+              await updateDailyStats(exitPnl, false, false,
+                calcExitFeeUsd(pos, price, exitFillPrice, pos.remaining, _result.exitImpactPct),
+                pos.strategyId ?? null);
+              const epsMsg = `🚨 *EPS FORCE EXIT* ${pos.symbol}\nAll ${epsScore} reversal signals confirmed.\nP&L: ${exitPnl >= 0 ? '+' : ''}${exitPnl.toFixed(2)} USD`;
+              await sendTelegram(epsMsg);
+            }
+          } catch (epsErr) {
+            console.error(`[EPS] Force-exit error ${pos.symbol}:`, epsErr.message);
+            closingNow.delete(pos.id);
+          }
+          continue;  // skip updatePosition — position is closed
+
+        } else if (epsScore >= 1) {
+          // ── TIGHTEN SL based on score ───────────────────────────────────
+          // Score 1→×0.97, 2→×0.96, 3→×0.95, 4→×0.93
+          const tightPct = epsScore >= 4 ? 0.93
+                         : epsScore === 3 ? 0.95
+                         : epsScore === 2 ? 0.96
+                         :                  0.97;
+          const epsSL = Math.max(price * tightPct, updates.currentSL ?? pos.currentSL ?? 0);
+          if (epsSL > (updates.currentSL ?? pos.currentSL ?? 0) * 1.001) {
+            updates.currentSL      = epsSL;
+            updates.trailingActive = true;
+            console.log(`[EPS] ⚠️ ${pos.symbol} score=${epsScore} SL tightened to ${epsSL.toFixed(6)} (${((1 - tightPct) * 100).toFixed(0)}% below price)`);
+          }
+        }
+      } catch (epsErr) {
+        console.error(`[EPS] ${pos.symbol} error:`, epsErr.message);
+      }
+    }
+
     if (Object.keys(updates).length > 0) await updatePosition(pos.id, updates);
     if (alertMsg) await sendTelegram(alertMsg);
 
@@ -8619,13 +8865,41 @@ async function scanForEntries() {
           }
         }
 
-        // ── PS MINIMUM TA SCORE GATE (Dec-1) ─────────────────────────────────
-        // Pump Spec entries require a minimum TA totalScore of 6 to filter weak signals.
-        // Other strategies use the global canEnter gate only.
+        // ── STRATEGY MINIMUM TA SCORE GATES (Dec-1) ──────────────────────────
+        // PS (Pump Spec, id=4): requires totalScore ≥ 6 — weak trend filter
+        // AM (Active Momentum, id=1): requires totalScore ≥ 7 — raised from 6 after 0/5 WR data
         if (result.strategy.id === 4 && taState.totalScore < 6) {
           console.log(`[PS-GATE] ❌ ${result.symbol} TA score ${taState.totalScore}/6 required for PS — skipped`);
           gateStats.hhhl++;
           continue;
+        }
+        if (result.strategy.id === 1 && taState.totalScore < 7) {
+          console.log(`[AM-GATE] ❌ ${result.symbol} TA score ${taState.totalScore}/7 required for AM — skipped`);
+          gateStats.hhhl++;
+          continue;
+        }
+
+        // ── AGE-WEIGHTED TA SCORE GATE (Dec-1) ───────────────────────────────
+        // Data shows: coins 6-24h → 0% WR, -44.6% avg; coins 1-7d → 11% WR, -16.6% avg.
+        // Require stronger TA confirmation for coins past their initial momentum window.
+        //   <2h: existing canEnter gate sufficient (young/proxy mode handles these)
+        //   2–24h: totalScore ≥ 5 (must show real direction + strength to enter)
+        //   24h+:  totalScore ≥ 6 (older coins need clearly confirmed trend to justify entry)
+        {
+          const _ageMin = result.ageMinutes || 0;
+          if (_ageMin >= 120 && _ageMin < 1440) {         // 2h – 24h band
+            if (taState.totalScore < 5) {
+              console.log(`[AGE-GATE] ❌ ${result.symbol} age ${Math.round(_ageMin/60)}h TA ${taState.totalScore}/5 required (2–24h band) — skipped`);
+              gateStats.hhhl++;
+              continue;
+            }
+          } else if (_ageMin >= 1440) {                    // 24h+ band
+            if (taState.totalScore < 6) {
+              console.log(`[AGE-GATE] ❌ ${result.symbol} age ${Math.round(_ageMin/1440).toFixed(1)}d TA ${taState.totalScore}/6 required (24h+ band) — skipped`);
+              gateStats.hhhl++;
+              continue;
+            }
+          }
         }
 
         // Track strategy distribution for period stats
