@@ -8754,82 +8754,11 @@ async function scanForEntries() {
     return true;
   });
 
-  // ── Periodic heartbeat (every 20 scans ≈ 5 min) ─────────────────────────────
-  // Placed here so lockedMatches and qualityMatches are already declared above.
+  // ── Periodic gate-stat reset (every 20 scans ≈ 5 min) ───────────────────────
+  // Stats are reset periodically to prevent unbounded accumulation.
+  // The Telegram heartbeat has been removed — use /status or /gates for on-demand info.
   if (scanCount % 20 === 0) {
-    const openPositions = await getOpenPositions().catch(() => []);
-    const cfg2 = await getTradingConfig().catch(() => ({}));
-    const mode = (cfg2.tradingMode || 'paper').toUpperCase();
-    const paused = cfg2.running === false ? ' ⏸PAUSED' : '';
-    const halted = dayHaltedToday ? ' 🚨HALTED' : '';
-
-    // ── Build gate diagnostic section ────────────────────────────────────
-    const gp = gatePeriodStats;
-    const lp = lpPeriodStats;
-    const sp = stratPeriodStats;
-    const totalGlobal = gp.total;
-
-    // Top rejections (sorted by count, top 5)
-    const topRej = Object.entries({ dex:gp.dex, mom:gp.mom, dead:gp.dead, young:gp.young,
-      noMatch:gp.noMatch, ratio:gp.ratio, avgT:gp.avgT, noAct:gp.noAct,
-      age:gp.age, live:gp.live, honey:gp.honey, txns:gp.txns, liqFloor:gp.liqFloor })
-      .filter(([,v]) => v > 0).sort(([,a],[,b]) => b-a).slice(0,5)
-      .map(([k,v]) => `${k}:${v}`).join(' ');
-
-    const stratLine = `BB:${sp.bb} AM:${sp.am} SC:${sp.sc} OR:${sp.or} PS:${sp.ps}`;
-
-    const lpLine = lp.checked > 0
-      ? `LP: ${lp.checked} chk→${lp.passed} pass | risk:${lp.failRisk} liq:${lp.failLiq} ratio:${lp.failRatio}${lp.rcFail > 0 ? ` ⚠️rc-fail:${lp.rcFail}` : ''}`
-      : '';
-
-    const gateSection = totalGlobal > 0 || lp.checked > 0
-      ? `\n\n📊 *Gates (${scanCount - 19}–${scanCount})*\n` +
-        (totalGlobal > 0 ? `Global: ${totalGlobal} processed${topRej ? ` | ${topRej}` : ' | no rejections'}\n` : '') +
-        (lpLine ? lpLine + '\n' : '') +
-        `Strats: ${stratLine}`
-      : '';
-
-    // ── Build gate simulation section ─────────────────────────────────────
-    const sim = gateSimStats;
-    const simGlobalTopRej = Object.entries({
-      liqFloor:sim.liqFloor, honey:sim.honey, txns:sim.txns, avgT:sim.avgT, ratio:sim.ratio,
-      youngBuy:sim.youngBuy, youngTxns:sim.youngTxns, dead:sim.dead, noAct:sim.noAct,
-      dex:sim.dex, age:sim.age, mom:sim.mom
-    }).filter(([,v]) => v > 0).sort(([,a],[,b]) => b-a).slice(0,5)
-      .map(([k,v]) => `${k}:${v}`).join(' ');
-    const simStratLines = [
-      `BB: age:${sim.bbAge} ch24:${sim.bbCh24} ch1:${sim.bbCh1} m5:${sim.bbM5Ch} buy:${sim.bbBuy} txns:${sim.bbTxns} liq:${sim.bbLiq}`,
-      `AM: m5:${sim.amM5Ch} buy:${sim.amBuy} txns:${sim.amTxns} liq:${sim.amLiq} ch1:${sim.amCh1}`,
-      `SC: age:${sim.scAge} m5:${sim.scM5Ch} buy:${sim.scBuy} txns:${sim.scTxns} liq:${sim.scLiq} avgT:${sim.scAvgT}`,
-      `OR: age:${sim.orAge} ch24:${sim.orCh24} ch1:${sim.orCh1} buy:${sim.orBuy} liq:${sim.orLiq} b24:${sim.orBuys24}`,
-      `PS: age:${sim.psAge} ch1:${sim.psCh1} m5:${sim.psM5Ch} buy:${sim.psBuy} txns:${sim.psTxns} liq:${sim.psLiq}`,
-    ].join('\n');
-    const simLpLine = `BB:${sim.lpBB} AM:${sim.lpAM} SC:${sim.lpSC} OR:${sim.lpOR} PS:${sim.lpPS} ratio:${sim.lpRatio}`;
-    const simSection = sim.total > 0
-      ? `\n\n🔬 *Sim (${sim.total} coins — bypass-independent)*\n` +
-        `Global: ${simGlobalTopRej || 'no blocks'}\n` +
-        `LP liq: ${simLpLine}\n` +
-        simStratLines
-      : '';
-
-    await sendTelegram(
-      `🔍 *Scan #${scanCount}*${paused}${halted}\n` +
-      `Mode: *${mode}${diagnosticMode ? ' 🔬DIAG' : ''}* · Open: ${openPositions.length}/${diagnosticMode ? DIAG_MAX_POSITIONS : MAX_POSITIONS}${diagnosticMode ? ` (${diagnosticTradeCount}/${DIAGNOSTIC_TARGET} logged)` : ''}\n` +
-      `${candidates.length} cands→${matches.length} scored→${lockedMatches.length} LP OK→${qualityMatches.length} quality\n` +
-      `${nearMissCount} near-misses (score ${MIN_SCORE - 8}-${scoreThreshold - 1})` +
-      gateSection +
-      simSection +
-      (globalGatesBypass || tierGateBypass || lpLockBypass || !strategyFiltersActive
-        ? `\n\n🔓 *OPEN MODE ACTIVE*` +
-          (globalGatesBypass      ? `\n⚠️ Global gates: BYPASSED (/skipgates to restore)`  : '') +
-          (tierGateBypass         ? `\n⚠️ Tier gates: BYPASSED (/skiptiers to restore)`    : '') +
-          (lpLockBypass           ? `\n⚠️ LP/RugCheck: BYPASSED (/skiplp to restore)`       : '') +
-          (!strategyFiltersActive ? `\n⚠️ Strategy filters: OFF (/skipstrats to restore)`   : '') +
-          `\n_/openmode to restore all at once_`
-        : '')
-    ).catch(() => {});
-
-    // Reset period stats after sending heartbeat
+    // Reset period stats
     Object.keys(gatePeriodStats).forEach(k => { gatePeriodStats[k] = 0; });
     Object.keys(lpPeriodStats).forEach(k => { lpPeriodStats[k] = 0; });
     Object.keys(stratPeriodStats).forEach(k => { stratPeriodStats[k] = 0; });
