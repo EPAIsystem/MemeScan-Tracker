@@ -1084,16 +1084,16 @@ const TRADING_PERIODS = [
   {
     key: 'noise', name: 'Noise Period', emoji: '🔴', color: 'red',
     startH: 0,  startM: 0,  endH: 8,  endM: 0,
-    autoMode: false, recommendation: 'Manual',
+    autoMode: true, recommendation: 'Auto',
     description: 'Asia-only hours. Low volume, pump-and-dump micro-caps, bonding curve traps common.',
-    tip: 'Pick your own coins — bot stays alert.',
+    tip: 'TA gate is active — use /manual if you want to pause entries.',
   },
   {
     key: 'moderate', name: 'Moderate Period', emoji: '🟡', color: 'yellow',
     startH: 8,  startM: 0,  endH: 13, endM: 30,
-    autoMode: false, recommendation: 'Manual',
+    autoMode: true, recommendation: 'Auto',
     description: 'EU morning. Moderate activity, inconsistent quality, caution advised.',
-    tip: 'Watch signals closely before entering.',
+    tip: 'TA gate is active — use /manual if you want to pause entries.',
   },
   {
     key: 'quality', name: 'Quality Window', emoji: '🟢', color: 'green',
@@ -1193,6 +1193,22 @@ async function getDiagTrades() {
 
 // Call this after writing/deleting diagnostic_trades to keep cache fresh
 function invalidateDiagCache() { _diagCacheAt = 0; }
+
+// ─── HOURLY STATS (in-memory, resets after each hourly send) ─────────────────
+// Mirrors daily stat increments for real trades only (same guard as daily stats).
+// Covers trades closed/entered since the last hourly send (~1 hour).
+// No Firestore reads — zero quota cost.
+const _HOURLY_ZERO = () => ({
+  grossProfit: 0, grossLoss: 0, fees: 0,
+  trades: 0, wins: 0, losses: 0, capitalDeployed: 0,
+  bb_pnl: 0, bb_trades: 0, bb_wins: 0,
+  am_pnl: 0, am_trades: 0, am_wins: 0,
+  sc_pnl: 0, sc_trades: 0, sc_wins: 0,
+  or_pnl: 0, or_trades: 0, or_wins: 0,
+  ps_pnl: 0, ps_trades: 0, ps_wins: 0,
+});
+let _hourlyStats      = _HOURLY_ZERO();
+let _hourlyStatsStart = Date.now();
 
 // ─── TRADING CONFIG CACHE ─────────────────────────────────────────────────────
 // paper_config/control + paper_config/wallets cached for 30s
@@ -3243,6 +3259,19 @@ async function updateDailyStats(pnl, isWin, isManual = false, exitFeeUsd = 0, st
   }
   await db.collection(stats).doc(today).set(base, { merge: true });
   _statsCache = null; _statsCacheAt = 0; // bust cache so next read gets fresh P&L
+
+  // Mirror into in-memory hourly stats (same guard already applied above)
+  _hourlyStats.grossProfit += pnl > 0 ? pnl : 0;
+  _hourlyStats.grossLoss   += pnl < 0 ? Math.abs(pnl) : 0;
+  _hourlyStats.fees        += exitFeeUsd;
+  _hourlyStats.trades      += 1;
+  _hourlyStats.wins        += isWin ? 1 : 0;
+  _hourlyStats.losses      += isWin ? 0 : 1;
+  if (sk) {
+    _hourlyStats[`${sk}_pnl`]    += pnl;
+    _hourlyStats[`${sk}_trades`] += 1;
+    _hourlyStats[`${sk}_wins`]   += isWin ? 1 : 0;
+  }
 }
 
 async function updateDailyStatsEntry(posSize, entryFeeUsd) {
@@ -3254,6 +3283,9 @@ async function updateDailyStatsEntry(posSize, entryFeeUsd) {
     dailyFees:       FieldValue.increment(entryFeeUsd),
   }, { merge: true });
   _statsCache = null; _statsCacheAt = 0;
+  // Mirror into hourly stats
+  _hourlyStats.capitalDeployed += posSize;
+  _hourlyStats.fees            += entryFeeUsd;
 }
 
 // ─── PRICE FETCHER ────────────────────────────────────────────────────────────
@@ -9113,47 +9145,92 @@ function buildTierBreakdown(stats) {
 }
 
 async function sendHourlySummary() {
+  // ── Capture and reset hourly stats FIRST ──────────────────────────────────
+  const h          = { ..._hourlyStats };       // snapshot of the just-ended hour
+  const hStartTime = _hourlyStatsStart;
+  _hourlyStats      = _HOURLY_ZERO();           // reset for next hour
+  _hourlyStatsStart = Date.now();
+
+  // ── Today's cumulative data ────────────────────────────────────────────────
   const stats     = await getDailyStats();
   const positions = await getOpenPositions();
   const slotCount = {};
   STRATEGIES.forEach(s => slotCount[s.id] = 0);
   positions.forEach(p => { if (p.strategyId != null) slotCount[p.strategyId]++; });
-  const winRate = stats.trades > 0 ? ((stats.wins/stats.trades)*100).toFixed(0) : '—';
 
   const grossProfit = stats.grossProfit    || 0;
   const grossLoss   = stats.grossLoss      || 0;
   const fees        = stats.dailyFees      || 0;
   const netRevenue  = grossProfit - grossLoss - fees;
   const capital     = stats.capitalDeployed || 0;
+  const winRate     = stats.trades > 0 ? ((stats.wins / stats.trades) * 100).toFixed(0) : '—';
 
-  let slotLines = STRATEGIES.map(s =>
-    `  ${s.label}: ${slotCount[s.id]}/${s.maxSlots}`
-  ).join('\n');
+  // ── Time labels (UTC = Ghana time) ─────────────────────────────────────────
+  const now         = new Date();
+  const dateStr     = now.toISOString().slice(0, 10);  // e.g. "Dec 1" formatted below
+  const months      = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  const dateLabel   = `${months[now.getUTCMonth()]} ${now.getUTCDate()}`;
+  const nowHH       = String(now.getUTCHours()).padStart(2,'0');
+  const nowMM       = String(now.getUTCMinutes()).padStart(2,'0');
+  const hStartDate  = new Date(hStartTime);
+  const hStartHH    = String(hStartDate.getUTCHours()).padStart(2,'0');
+  const hStartMM    = String(hStartDate.getUTCMinutes()).padStart(2,'0');
+  const hourWindow  = `${hStartHH}:${hStartMM}–${nowHH}:${nowMM}`;
 
-  const tierBreakdown = buildTierBreakdown(stats);
+  // ── Today's tier breakdown ─────────────────────────────────────────────────
+  const todayTier  = buildTierBreakdown(stats);
 
-  // Nov-23: Build diagnostic PAPER section — real diag trades already in main P&L above
+  // ── Last-hour tier breakdown (from in-memory snapshot) ────────────────────
+  const hourTierRows = [
+    { key: 'bb', label: 'Bottom Bounce' },
+    { key: 'am', label: 'Act. Momentum' },
+    { key: 'sc', label: 'Surge Catch'   },
+    { key: 'or', label: 'Open Range'    },
+    { key: 'ps', label: 'Pump Spec'     },
+  ]
+    .map(t => ({ label: t.label, pnl: h[`${t.key}_pnl`] || 0, trades: h[`${t.key}_trades`] || 0, wins: h[`${t.key}_wins`] || 0 }))
+    .filter(r => r.trades > 0)
+    .sort((a, b) => b.pnl - a.pnl);
+
+  const hourTier = hourTierRows.length > 0
+    ? hourTierRows.map((r, i) => {
+        const wr   = r.trades > 0 ? Math.round(r.wins / r.trades * 100) : 0;
+        const sign = r.pnl >= 0 ? '+' : '';
+        const icon = i === 0 && r.pnl > 0 ? '🥇' : r.pnl >= 0 ? '✅' : '🔴';
+        return `  ${icon} ${r.label.padEnd(14)} ${sign}$${r.pnl.toFixed(2)}  ${r.trades}T  ${wr}%W`;
+      }).join('\n')
+    : '  (no closes this hour)';
+
+  // ── Last-hour summary line ─────────────────────────────────────────────────
+  const hNet     = h.grossProfit - h.grossLoss - h.fees;
+  const hWinRate = h.trades > 0 ? Math.round(h.wins / h.trades * 100) : null;
+  const hWinLine = h.trades > 0
+    ? `📈 Win rate: ${hWinRate}% (${h.wins}W/${h.losses}L) · ${h.trades} trades`
+    : `📈 No closes this hour`;
+
+  // ── Slots ──────────────────────────────────────────────────────────────────
+  const slotLines = STRATEGIES.map(s => `  ${s.label}: ${slotCount[s.id]}/${s.maxSlots}`).join('\n');
+
+  // ── Diagnostic paper section (last 1h actual closes) ──────────────────────
   let diagSection = '';
   try {
-    const oneHourAgo = Date.now() - 3600000;
-    const _allDiagTrades = await getDiagTrades(); // cached 5 min
+    const oneHourAgo     = Date.now() - 3600000;
+    const _allDiagTrades = await getDiagTrades();
     const diagPaperTrades = _allDiagTrades
       .filter(t => (t.tradingMode === 'paper' || !t.tradingMode) && (t.closedAt || 0) >= oneHourAgo);
     if (diagPaperTrades.length > 0) {
-      const dWins    = diagPaperTrades.filter(t => t.pnl > 0).length;
-      const dLosses  = diagPaperTrades.filter(t => t.pnl <= 0).length;
-      const dPnl     = diagPaperTrades.reduce((s, t) => s + (t.pnl || 0), 0);
-      const dWinRate = diagPaperTrades.length > 0 ? Math.round(dWins / diagPaperTrades.length * 100) : 0;
-      const dSign    = dPnl >= 0 ? '+' : '';
-      // Count open diagnostic positions
+      const dWins   = diagPaperTrades.filter(t => t.pnl > 0).length;
+      const dLosses = diagPaperTrades.filter(t => t.pnl <= 0).length;
+      const dPnl    = diagPaperTrades.reduce((s, t) => s + (t.pnl || 0), 0);
+      const dWR     = Math.round(dWins / diagPaperTrades.length * 100);
+      const dSign   = dPnl >= 0 ? '+' : '';
       const openDiag = positions.filter(p => p.isDiagnostic && p.tradingMode !== 'real').length;
       diagSection =
         `\n─────────────────────\n` +
         `🔬 *DIAGNOSTIC PAPER (last 1h)*\n` +
         `Closed: ${diagPaperTrades.length} trades · Open: ${openDiag}\n` +
-        `P&L: ${dSign}$${dPnl.toFixed(2)} · Win rate: ${dWinRate}% (${dWins}W/${dLosses}L)`;
+        `P&L: ${dSign}$${dPnl.toFixed(2)} · Win rate: ${dWR}% (${dWins}W/${dLosses}L)`;
     } else if (diagnosticMode && !diagnosticReal) {
-      // Diagnostic paper is active but no trades closed this hour — show open count
       const openDiag = positions.filter(p => p.isDiagnostic).length;
       if (openDiag > 0) {
         diagSection = `\n─────────────────────\n🔬 *DIAGNOSTIC PAPER* — ${openDiag} open, no closes this hour`;
@@ -9164,16 +9241,29 @@ async function sendHourlySummary() {
   }
 
   await sendTelegram(
-    `📊 *MEMESCAN — HOURLY*\n\n` +
+    `📊 *MEMESCAN — HOURLY*\n` +
+    `📅 ${dateLabel} · ${nowHH}:${nowMM} UTC\n\n` +
+
+    `━━ *TODAY (since 00:00)* ━━\n` +
     `✅ Gross profit:  +$${grossProfit.toFixed(2)}\n` +
     `❌ Gross loss:    -$${grossLoss.toFixed(2)}\n` +
     `💸 Fees paid:     -$${fees.toFixed(2)}\n` +
     `─────────────────────\n` +
-    `🏆 Net revenue:   ${netRevenue>=0?'+':''}$${netRevenue.toFixed(2)}\n` +
-    `💼 Capital used:  $${capital.toFixed(2)}\n\n` +
-    `📈 Win rate: ${winRate}% (${stats.wins}W/${stats.losses}L)\n` +
+    `🏆 Net today:   ${netRevenue>=0?'+':''}$${netRevenue.toFixed(2)}\n` +
+    `📈 Win rate: ${winRate}% (${stats.wins}W/${stats.losses||0}L)\n` +
+    `💼 Capital used: $${capital.toFixed(2)}\n` +
     `🔓 Positions: ${positions.length}/${MAX_POSITIONS}\n\n` +
-    `*Tier P&L (best → worst):*\n${tierBreakdown}\n\n` +
+    `*Tier P&L (today):*\n${todayTier}\n\n` +
+
+    `━━ *LAST HOUR (${hourWindow})* ━━\n` +
+    `✅ Profit:  +$${h.grossProfit.toFixed(2)}\n` +
+    `❌ Loss:    -$${h.grossLoss.toFixed(2)}\n` +
+    `💸 Fees:    -$${h.fees.toFixed(2)}\n` +
+    `─────────────────────\n` +
+    `🏆 Net hour: ${hNet>=0?'+':''}$${hNet.toFixed(2)}\n` +
+    `${hWinLine}\n\n` +
+    `*Tier (last hour):*\n${hourTier}\n\n` +
+
     `*Slots:*\n${slotLines}` +
     diagSection
   );
