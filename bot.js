@@ -2677,6 +2677,11 @@ async function logDiagnosticTrade(pos, exitPrice, exitReason, pnl) {
       // Fee tracking (entry + exit slippage cost in USD)
       entryFeeUsd:  +diagEntryFeeUsd.toFixed(4),
       exitFeeUsd:   +diagExitFeeUsd.toFixed(4),
+      // Dec-1/2: EPS (Exit Pressure Score) activity during position lifetime
+      taTotalScore:      de.taTotalScore       ?? null,  // TA score at entry (from diagEntry)
+      epsTightened:      pos.epsTightened       ?? false, // EPS tightened SL at any point
+      epsGraceActivated: pos.epsGraceActivated  ?? false, // grace period was started
+      epsMaxScore:       pos.epsMaxScore         ?? 0,    // highest EPS score reached
     };
     await db.collection('diagnostic_trades').add(record);
     invalidateDiagCache(); // new trade written — next read gets fresh data
@@ -2949,6 +2954,40 @@ async function generateDiagnosticReport(isFinalReport = false) {
       })
       .join('\n') || '  no data';
 
+    // ── 9b. EPS activity summary ─────────────────────────────────────────────
+    // Shows how often the Exit Pressure Score fired, at what levels, and whether
+    // EPS-influenced positions performed better or worse than uninfluenced ones.
+    const epsHasData = closedOnly.some(t => typeof t.epsMaxScore === 'number');
+    let epsSection = '';
+    if (epsHasData) {
+      const epsNone  = closedOnly.filter(t => !t.epsMaxScore || t.epsMaxScore === 0);
+      const epsLow   = closedOnly.filter(t => t.epsMaxScore >= 1 && t.epsMaxScore <= 2);
+      const epsMid   = closedOnly.filter(t => t.epsMaxScore >= 3 && t.epsMaxScore <= 4);
+      const eps5     = closedOnly.filter(t => t.epsMaxScore === 5);
+      const epsTight = closedOnly.filter(t => t.epsTightened);
+      const epsGrace = closedOnly.filter(t => t.epsGraceActivated);
+      const epsForce = closedOnly.filter(t => t.exitReason === 'EPS_EXIT');
+
+      function epsLine(label, arr) {
+        if (!arr.length) return null;
+        const wins = arr.filter(t => t.gainPct > 5).length;
+        return `  ${label}: *${arr.length}* trades | ${pct(wins, arr.length)} profit | avg ${avg(arr.map(t => t.gainPct))}%`;
+      }
+
+      const epsLines = [
+        ``,
+        `⚡ *EPS (Exit Pressure Score) Activity*`,
+        epsLine('Score 0 — no signal (baseline)', epsNone),
+        epsLine('Score 1–2 — soft/medium tighten', epsLow),
+        epsLine('Score 3–4 — hard/ultra tighten', epsMid),
+        epsLine('Score 5 — force exit triggered', eps5),
+        epsTight.length ? epsLine('SL tightened by EPS (any score)', epsTight) : null,
+        epsGrace.length ? epsLine('Grace period activated', epsGrace) : null,
+        epsForce.length ? epsLine('Force-exited via EPS_EXIT', epsForce) : null,
+      ].filter(Boolean).join('\n');
+      epsSection = epsLines;
+    }
+
     // ── 10. Loss cause analysis — heavy + worthless only ─────────────────────
     // "What caused the worst losses, and what were those coins like at entry?"
     const bigLosses   = closedOnly.filter(t => t.gainPct < -20);  // heavy + worthless
@@ -3130,6 +3169,7 @@ async function generateDiagnosticReport(isFinalReport = false) {
       ``,
       `🚪 *Exit Reason Breakdown*`,
       exitReasonLines,
+      epsSection,
       lossSection,
       multiSection,
       buildDiagReasoning(trades, liqG, mcG, ageG),
@@ -8251,6 +8291,11 @@ async function monitorPositions() {
         const inGrace      = graceStart > 0;
         const graceAge     = inGrace ? Date.now() - graceStart : 0;
 
+        // Track highest EPS score reached for this position (diagnostic reporting)
+        if (epsScore >= 1) {
+          updates.epsMaxScore = Math.max(epsScore, pos.epsMaxScore || 0);
+        }
+
         if (epsScore >= 5) {
           // ── FORCE EXIT — always, even during grace ──────────────────────
           console.log(`[EPS] 🚨 ${pos.symbol} score=${epsScore} — FORCE EXIT${inGrace ? ' (overrides grace)' : ''}`);
@@ -8289,6 +8334,7 @@ async function monitorPositions() {
             if (epsSL > (updates.currentSL ?? pos.currentSL ?? 0) * 1.001) {
               updates.currentSL      = epsSL;
               updates.trailingActive = true;
+              updates.epsTightened   = true;
             }
             console.log(`[EPS-GRACE] ⚠️ ${pos.symbol} EPS=${epsScore} — grace ended (partial recovery), SL tightened ×0.95`);
 
@@ -8299,6 +8345,7 @@ async function monitorPositions() {
             if (epsSL > (updates.currentSL ?? pos.currentSL ?? 0) * 1.001) {
               updates.currentSL      = epsSL;
               updates.trailingActive = true;
+              updates.epsTightened   = true;
             }
             console.log(`[EPS-GRACE] ⏰ ${pos.symbol} 10min grace expired at EPS=${epsScore} — no recovery, ultra tighten ×0.93`);
 
@@ -8311,7 +8358,8 @@ async function monitorPositions() {
         } else if (epsScore === 4 && entryTAScore >= 7) {
           // ── GRACE TRIGGER — EPS=4 but entry TA was strong ──────────────
           // Don't tighten yet; give the position 10 min to show which force wins.
-          updates.epsGraceStart = new Date().toISOString();
+          updates.epsGraceStart     = new Date().toISOString();
+          updates.epsGraceActivated = true;  // permanent flag — never cleared, for diagnostics
           console.log(`[EPS-GRACE] 🕐 ${pos.symbol} EPS=${epsScore} vs strong entry TA=${entryTAScore} — 10min grace started`);
 
         } else if (epsScore >= 1) {
@@ -8325,6 +8373,7 @@ async function monitorPositions() {
           if (epsSL > (updates.currentSL ?? pos.currentSL ?? 0) * 1.001) {
             updates.currentSL      = epsSL;
             updates.trailingActive = true;
+            updates.epsTightened   = true;
             console.log(`[EPS] ⚠️ ${pos.symbol} score=${epsScore} SL tightened to ${epsSL.toFixed(6)} (${((1 - tightPct) * 100).toFixed(0)}% below price)`);
           }
         }
@@ -8912,41 +8961,14 @@ async function scanForEntries() {
           }
         }
 
-        // ── STRATEGY MINIMUM TA SCORE GATES (Dec-1) ──────────────────────────
-        // PS (Pump Spec, id=4): requires totalScore ≥ 6 — weak trend filter
-        // AM (Active Momentum, id=1): requires totalScore ≥ 7 — raised from 6 after 0/5 WR data
+        // ── STRATEGY MINIMUM TA SCORE GATES ──────────────────────────────────
+        // PS (Pump Spec, id=4): requires totalScore ≥ 6 — weak trend filter.
+        // AM gate (was ≥7) and age-weighted gate removed Dec-2 — EPS/TA signals
+        // will govern those entries instead; data collection continues.
         if (result.strategy.id === 4 && taState.totalScore < 6) {
           console.log(`[PS-GATE] ❌ ${result.symbol} TA score ${taState.totalScore}/6 required for PS — skipped`);
           gateStats.hhhl++;
           continue;
-        }
-        if (result.strategy.id === 1 && taState.totalScore < 7) {
-          console.log(`[AM-GATE] ❌ ${result.symbol} TA score ${taState.totalScore}/7 required for AM — skipped`);
-          gateStats.hhhl++;
-          continue;
-        }
-
-        // ── AGE-WEIGHTED TA SCORE GATE (Dec-1) ───────────────────────────────
-        // Data shows: coins 6-24h → 0% WR, -44.6% avg; coins 1-7d → 11% WR, -16.6% avg.
-        // Require stronger TA confirmation for coins past their initial momentum window.
-        //   <2h: existing canEnter gate sufficient (young/proxy mode handles these)
-        //   2–24h: totalScore ≥ 5 (must show real direction + strength to enter)
-        //   24h+:  totalScore ≥ 6 (older coins need clearly confirmed trend to justify entry)
-        {
-          const _ageMin = result.ageMinutes || 0;
-          if (_ageMin >= 120 && _ageMin < 1440) {         // 2h – 24h band
-            if (taState.totalScore < 5) {
-              console.log(`[AGE-GATE] ❌ ${result.symbol} age ${Math.round(_ageMin/60)}h TA ${taState.totalScore}/5 required (2–24h band) — skipped`);
-              gateStats.hhhl++;
-              continue;
-            }
-          } else if (_ageMin >= 1440) {                    // 24h+ band
-            if (taState.totalScore < 6) {
-              console.log(`[AGE-GATE] ❌ ${result.symbol} age ${Math.round(_ageMin/1440).toFixed(1)}d TA ${taState.totalScore}/6 required (24h+ band) — skipped`);
-              gateStats.hhhl++;
-              continue;
-            }
-          }
         }
 
         // ── EPS ENTRY GATE (Dec-1) ────────────────────────────────────────────
