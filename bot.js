@@ -4515,8 +4515,11 @@ function computeExitPressureScore(pos, currentPrice, allPositions) {
   const addr = pos.addr;
 
   try {
-    // ── Build 5-min candles from priceHistory ─────────────────────────────
-    const CANDLE_MS = 5 * 60 * 1000;
+    // ── Build 1-min candles from priceHistory ─────────────────────────────
+    // 1-min candles allow EPS signals to fire in 5–15 min instead of 60+ min.
+    // RSI divergence needs 12 candles → 12 min. CMF/SAR need 5 candles → 5 min.
+    // This is fast enough to act before most meme coin stop-losses hit.
+    const CANDLE_MS = 1 * 60 * 1000;
     const candles   = buildCandlesFromHistory(addr, CANDLE_MS);
     const n         = candles.length;
 
@@ -8349,27 +8352,17 @@ async function monitorPositions() {
     // Skip if position is already being closed this tick.
     if (!closingNow.has(pos.id)) {
       try {
-        const epsScore     = computeExitPressureScore(pos, price, remaining_positions);
-        const EPS_GRACE_MS = 10 * 60 * 1000;  // 10 minutes
-        const entryTAScore = pos.taTotalScoreAtEntry ?? 0;
-        const graceStart   = pos.epsGraceStart ? new Date(pos.epsGraceStart).getTime() : 0;
-        const inGrace      = graceStart > 0;
-        const graceAge     = inGrace ? Date.now() - graceStart : 0;
+        const epsScore = computeExitPressureScore(pos, price, remaining_positions);
 
-        // EPS diagnostic: only log when a signal fires (score > 0)
+        // EPS diagnostic: log when any signal fires, showing candle history depth
         if (epsScore > 0) {
           const _epsHist = priceHistory.get(pos.address) || [];
-          console.log(`[EPS-DBG] ${pos.symbol} score=${epsScore}/5 hist=${_epsHist.length}pts grace=${inGrace}`);
-        }
-
-        // Track highest EPS score reached for this position (diagnostic reporting)
-        if (epsScore >= 1) {
-          updates.epsMaxScore = Math.max(epsScore, pos.epsMaxScore || 0);
+          console.log(`[EPS-DBG] ${pos.symbol} score=${epsScore}/5 hist=${_epsHist.length}pts`);
         }
 
         if (epsScore >= 5) {
-          // ── FORCE EXIT — always, even during grace ──────────────────────
-          console.log(`[EPS] 🚨 ${pos.symbol} score=${epsScore} — FORCE EXIT${inGrace ? ' (overrides grace)' : ''}`);
+          // ── EPS=5: FORCE EXIT — all signals confirmed ───────────────────
+          console.log(`[EPS] 🚨 ${pos.symbol} score=${epsScore}/5 — FORCE EXIT`);
           closingNow.add(pos.id);
           try {
             const exitFillPrice = price;
@@ -8391,62 +8384,29 @@ async function monitorPositions() {
           }
           continue;  // skip updatePosition — position is closed
 
-        } else if (inGrace) {
-          // ── GRACE PERIOD ACTIVE — monitor conflict resolution ───────────
-          if (epsScore <= 2) {
-            // Entry strength is dominating — EPS receded, clear grace and hold
-            updates.epsGraceStart = null;
-            console.log(`[EPS-GRACE] ✅ ${pos.symbol} EPS dropped to ${epsScore} in grace — entry TA winning, hold`);
-
-          } else if (epsScore === 3) {
-            // Partial improvement — clear grace, apply score-3 tighten and monitor normally
-            updates.epsGraceStart = null;
-            const epsSL = Math.max(price * 0.95, updates.currentSL ?? pos.currentSL ?? 0);
-            if (epsSL > (updates.currentSL ?? pos.currentSL ?? 0) * 1.001) {
-              updates.currentSL      = epsSL;
-              updates.trailingActive = true;
-              updates.epsTightened   = true;
-            }
-            console.log(`[EPS-GRACE] ⚠️ ${pos.symbol} EPS=${epsScore} — grace ended (partial recovery), SL tightened ×0.95`);
-
-          } else if (graceAge >= EPS_GRACE_MS) {
-            // Grace expired at EPS=4 — no recovery, apply ultra tighten and exit grace
-            updates.epsGraceStart = null;
-            const epsSL = Math.max(price * 0.93, updates.currentSL ?? pos.currentSL ?? 0);
-            if (epsSL > (updates.currentSL ?? pos.currentSL ?? 0) * 1.001) {
-              updates.currentSL      = epsSL;
-              updates.trailingActive = true;
-              updates.epsTightened   = true;
-            }
-            console.log(`[EPS-GRACE] ⏰ ${pos.symbol} 10min grace expired at EPS=${epsScore} — no recovery, ultra tighten ×0.93`);
-
-          } else {
-            // Still within grace window, EPS=4, holding — log remaining time
-            const minsLeft = Math.ceil((EPS_GRACE_MS - graceAge) / 60000);
-            console.log(`[EPS-GRACE] ⏳ ${pos.symbol} EPS=${epsScore} TA=${entryTAScore} — observing (${minsLeft}min remaining)`);
-          }
-
-        } else if (epsScore === 4 && entryTAScore >= 7) {
-          // ── GRACE TRIGGER — EPS=4 but entry TA was strong ──────────────
-          // Don't tighten yet; give the position 10 min to show which force wins.
-          updates.epsGraceStart     = new Date().toISOString();
-          updates.epsGraceActivated = true;  // permanent flag — never cleared, for diagnostics
-          console.log(`[EPS-GRACE] 🕐 ${pos.symbol} EPS=${epsScore} vs strong entry TA=${entryTAScore} — 10min grace started`);
-
         } else if (epsScore >= 1) {
-          // ── NORMAL EPS TIGHTEN — no grace applicable ────────────────────
-          // Score 1→×0.97, 2→×0.96, 3→×0.95, 4→×0.93 (EPS=4 only reaches here if entryTA<7)
-          const tightPct = epsScore >= 4 ? 0.93
-                         : epsScore === 3 ? 0.95
-                         : epsScore === 2 ? 0.96
-                         :                  0.97;
+          // ── EPS=1–4: GRADIENT SL TIGHTENING ────────────────────────────
+          // Each confirmed 1-min candle signal progressively tightens the SL.
+          // With 1-min candles, signals fire in 5–15 min — well before most SL hits.
+          // Grace period removed: the gradient IS the progressive response.
+          //   EPS 1 → 12% below current price (mild first warning, give room)
+          //   EPS 2 → 8%  below current price
+          //   EPS 3 → 5%  below current price (significant pressure)
+          //   EPS 4 → 3%  below current price (very tight — full reversal confirmed)
+          // Math.max ensures SL only moves up (trailing behaviour).
+          if (pos.epsGraceStart) updates.epsGraceStart = null;  // clear any legacy grace
+          const tightPct = epsScore >= 4 ? 0.97   // 3% below — near-exit tight
+                         : epsScore === 3 ? 0.95   // 5% below
+                         : epsScore === 2 ? 0.92   // 8% below
+                         :                  0.88;  // 12% below — first signal
           const epsSL = Math.max(price * tightPct, updates.currentSL ?? pos.currentSL ?? 0);
           if (epsSL > (updates.currentSL ?? pos.currentSL ?? 0) * 1.001) {
             updates.currentSL      = epsSL;
             updates.trailingActive = true;
             updates.epsTightened   = true;
-            console.log(`[EPS] ⚠️ ${pos.symbol} score=${epsScore} SL tightened to ${epsSL.toFixed(6)} (${((1 - tightPct) * 100).toFixed(0)}% below price)`);
+            console.log(`[EPS] ⚡ ${pos.symbol} score=${epsScore}/5 → SL tightened to ${((1 - tightPct) * 100).toFixed(0)}% below price (${epsSL.toFixed(6)})`);
           }
+          updates.epsMaxScore = Math.max(epsScore, pos.epsMaxScore || 0);
         }
       } catch (epsErr) {
         console.error(`[EPS] ${pos.symbol} error:`, epsErr.message);
