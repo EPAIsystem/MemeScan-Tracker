@@ -3348,13 +3348,17 @@ async function getCurrentPriceAndLiq(address, chain) {
     const r = await httpGet('api.dexscreener.com', `/latest/dex/tokens/${address}`);
     const d = JSON.parse(r.body);
     const pairs = (d.pairs || []).filter(p => p.chainId === chain);
-    if (!pairs.length) return { price: null, liq: null };
+    if (!pairs.length) return { price: null, liq: null, vol: 0, buys: 0, sells: 0 };
     pairs.sort((a,b) => (b.liquidity?.usd||0) - (a.liquidity?.usd||0));
+    const p = pairs[0];
     return {
-      price: parseFloat(pairs[0].priceUsd || 0),
-      liq:   pairs[0].liquidity?.usd ?? null,
+      price: parseFloat(p.priceUsd || 0),
+      liq:   p.liquidity?.usd ?? null,
+      vol:   p.volume?.m5     ?? 0,
+      buys:  p.txns?.m5?.buys  ?? 0,
+      sells: p.txns?.m5?.sells ?? 0,
     };
-  } catch(e) { return { price: null, liq: null }; }
+  } catch(e) { return { price: null, liq: null, vol: 0, buys: 0, sells: 0 }; }
 }
 
 // ─── BATCH PRICE FETCHER ─────────────────────────────────────────────────────
@@ -3364,7 +3368,7 @@ async function getCurrentPriceAndLiq(address, chain) {
 // Falls back to individual getCurrentPriceAndLiq() for any position missing
 // a pairAddress or whose pair was absent from the batch response.
 async function batchFetchPricesForPositions(positions) {
-  const priceMap = new Map(); // token address → { price, liq }
+  const priceMap = new Map(); // token address → { price, liq, vol, buys, sells }
 
   // Group by chain
   const byChain = {};
@@ -3391,6 +3395,9 @@ async function batchFetchPricesForPositions(positions) {
             priceMap.set(pos.address, {
               price: parseFloat(pair.priceUsd || 0),
               liq:   pair.liquidity?.usd ?? null,
+              vol:   pair.volume?.m5     ?? 0,
+              buys:  pair.txns?.m5?.buys  ?? 0,
+              sells: pair.txns?.m5?.sells ?? 0,
             });
           }
         }
@@ -7032,7 +7039,7 @@ async function monitorPositions() {
       continue;
     }
 
-    const { price, liq: currentLiq } = priceCache.get(pos.address) || { price: null, liq: null };
+    const { price, liq: currentLiq, vol: _monVol = 0, buys: _monBuys = 0, sells: _monSells = 0 } = priceCache.get(pos.address) || { price: null, liq: null, vol: 0, buys: 0, sells: 0 };
     if (!price || price <= 0) continue;
 
     // ── LIQUIDITY DRAIN EXIT ──────────────────────────────────────────────────
@@ -7166,6 +7173,15 @@ async function monitorPositions() {
       }
     }
     if (currentLiq !== null) posLastLiq.set(pos.id, currentLiq);
+
+    // ── PRICE HISTORY MAINTENANCE FOR POSITION COINS ──────────────────────────
+    // EPS signals (RSI divergence, CMF, SAR flip, RVol exhaustion) all rely on
+    // priceHistory to build candles. Coins in positions may have dropped out of
+    // the scan loop, so their history stops updating there. We feed a fresh entry
+    // here every monitor tick to keep candle data alive for EPS to work correctly.
+    if (price > 0) {
+      recordPriceHistory(pos.address, price, 0, _monVol, _monBuys, _monSells);
+    }
 
     // ── SC RUG DETECTION ──────────────────────────────────────────────────────
     // Surge Catch only: young coins can rug in seconds — monitor a 15s price window.
@@ -8301,6 +8317,15 @@ async function monitorPositions() {
         const graceStart   = pos.epsGraceStart ? new Date(pos.epsGraceStart).getTime() : 0;
         const inGrace      = graceStart > 0;
         const graceAge     = inGrace ? Date.now() - graceStart : 0;
+
+        // EPS candle-data diagnostic: log score + history depth every tick so
+        // we can confirm EPS is computing correctly after the priceHistory fix.
+        // Remove this log once EPS is confirmed working.
+        {
+          const _epsHist     = priceHistory.get(pos.address) || [];
+          const _epsCandles  = Math.floor(_epsHist.length * 1); // approximate 5m candle count
+          console.log(`[EPS-DBG] ${pos.symbol} score=${epsScore}/5 hist=${_epsHist.length}pts(~${_epsCandles}candles) grace=${inGrace}`);
+        }
 
         // Track highest EPS score reached for this position (diagnostic reporting)
         if (epsScore >= 1) {
