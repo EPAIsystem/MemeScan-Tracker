@@ -2855,55 +2855,70 @@ async function generateDiagnosticReport(isFinalReport = false) {
       `💀 Worthless (<-50%): *${ob.worthless.length}* (${pct(ob.worthless.length,total)})`,
     ].join('\n');
 
+    // ── Shared helper: TA quality line for a bucket of trades ────────────────
+    // Returns a compact "wins TA=X | loss TA=Y | gap=Z" string.
+    // gap = winner avg − loser avg. Large positive gap → raising TA threshold helps.
+    // Small gap → TA cannot distinguish; a different filter is needed.
+    function taBucketLine(bTrades) {
+      const withTA   = bTrades.filter(t => typeof t.taTotalScore === 'number');
+      if (!withTA.length) return '';
+      const winners  = withTA.filter(t => t.gainPct > 5);
+      const losers   = withTA.filter(t => t.gainPct <= 0);
+      const taAvg    = arr => arr.length ? (arr.reduce((s,t)=>s+t.taTotalScore,0)/arr.length).toFixed(1) : '—';
+      const wTA = taAvg(winners);
+      const lTA = taAvg(losers);
+      const gap = (winners.length && losers.length)
+        ? (parseFloat(wTA) - parseFloat(lTA)).toFixed(1)
+        : '—';
+      // flag: gap ≥ 1.5 → tightening helps | gap ≤ 0.5 → TA blind here
+      const flag = gap !== '—'
+        ? (parseFloat(gap) >= 1.5 ? ' 🔼tighten' : parseFloat(gap) <= 0.5 ? ' 🔁other-filter' : '')
+        : '';
+      return ` [TA: win=${wTA} loss=${lTA} gap=${gap}${flag}]`;
+    }
+
     // ── 5. Liq bucket analysis ────────────────────────────────────────────────
-    const liqG   = {};
-    trades.forEach(t => { const b = t.liqBucket || 'unknown'; (liqG[b] = liqG[b] || []).push(t.gainPct); });
+    const liqG      = {};
+    const liqTrades = {};
+    trades.forEach(t => {
+      const b = t.liqBucket || 'unknown';
+      (liqG[b]      = liqG[b]      || []).push(t.gainPct);
+      (liqTrades[b] = liqTrades[b] || []).push(t);
+    });
     const liqOrder = ['5k–10k','10k–25k','25k–50k','50k–100k','100k–250k','250k+'];
     const liqLines = liqOrder.filter(b => liqG[b]?.length)
-      .map(b => `  ${b}: ${liqG[b].length} trades | ${pct(liqG[b].filter(g=>g>5).length,liqG[b].length)} profit | avg ${avg(liqG[b])}%`)
+      .map(b => `  ${b}: ${liqG[b].length} trades | ${pct(liqG[b].filter(g=>g>5).length,liqG[b].length)} profit | avg ${avg(liqG[b])}%${taBucketLine(liqTrades[b]||[])}`)
       .join('\n') || '  no data';
 
     // ── 6. Mcap bucket analysis ───────────────────────────────────────────────
-    const mcG    = {};
-    trades.forEach(t => { const b = t.mcapBucket || 'unknown'; (mcG[b] = mcG[b] || []).push(t.gainPct); });
+    const mcG      = {};
+    const mcTrades = {};
+    trades.forEach(t => {
+      const b = t.mcapBucket || 'unknown';
+      (mcG[b]      = mcG[b]      || []).push(t.gainPct);
+      (mcTrades[b] = mcTrades[b] || []).push(t);
+    });
     const mcapOrder = ['<100k','100k–500k','500k–1M','1M–5M','5M–20M','20M+'];
     const mcapLines = mcapOrder.filter(b => mcG[b]?.length)
-      .map(b => `  ${b}: ${mcG[b].length} trades | ${pct(mcG[b].filter(g=>g>5).length,mcG[b].length)} profit | avg ${avg(mcG[b])}%`)
+      .map(b => `  ${b}: ${mcG[b].length} trades | ${pct(mcG[b].filter(g=>g>5).length,mcG[b].length)} profit | avg ${avg(mcG[b])}%${taBucketLine(mcTrades[b]||[])}`)
       .join('\n') || '  no data';
 
     // ── 7. Age/timeframe analysis (using getAgeBucket for human-readable labels) ──
-    const ageG     = {};
-    const ageTrades = {}; // age bucket → full trade objects (for TA score analysis)
+    const ageG      = {};
+    const ageTrades = {};
     trades.forEach(t => {
       const ageMins = t.ageMinutes ?? null;
       const b = ageMins !== null ? getAgeBucket(ageMins) : (t.activityLevel === 'per_minute' ? '<1h' : t.activityLevel === 'per_5min' ? '<1h' : '1-6h');
-      (ageG[b] = ageG[b] || []).push(t.gainPct);
+      (ageG[b]      = ageG[b]      || []).push(t.gainPct);
       (ageTrades[b] = ageTrades[b] || []).push(t);
     });
     const ageOrder = ['<1h','1-6h','6-24h','1-7d','7-30d','30d+'];
     const ageLines = ageOrder.filter(b => ageG[b]?.length)
-      .map(b => `  ${b}: ${ageG[b].length} trades | ${pct(ageG[b].filter(g=>g>5).length,ageG[b].length)} profit | avg ${avg(ageG[b])}%`)
+      .map(b => `  ${b}: ${ageG[b].length} trades | ${pct(ageG[b].filter(g=>g>5).length,ageG[b].length)} profit | avg ${avg(ageG[b])}%${taBucketLine(ageTrades[b]||[])}`)
       .join('\n') || '  no data';
 
-    // ── 7b. TA Score by age window — do TA indicators endorse bad-age entries? ──
-    // For each age bucket, compare avg TA score of winners vs stop-loss losers.
-    // If losers have HIGH TA scores (≥7), TA is blessing these entries — age gate needed.
-    // If losers have LOW TA scores (≤5), raising the TA threshold may help instead.
-    const taByAgeLines = ageOrder.filter(b => ageTrades[b]?.length >= 3).map(b => {
-      const bTrades  = ageTrades[b];
-      const winners  = bTrades.filter(t => t.gainPct > 5  && typeof t.taTotalScore === 'number');
-      const losers   = bTrades.filter(t => t.gainPct <= 0 && typeof t.taTotalScore === 'number');
-      const slOnly   = bTrades.filter(t => (t.exitReason || '').includes('STOP') && typeof t.taTotalScore === 'number');
-      if (!losers.length && !slOnly.length) return null;
-      const avgWinTA = winners.length ? avg(winners.map(t => t.taTotalScore)).slice(0,-1) : '—';
-      const avgLosTA = losers.length  ? avg(losers.map( t => t.taTotalScore)).slice(0,-1) : '—';
-      const avgSlTA  = slOnly.length  ? avg(slOnly.map(  t => t.taTotalScore)).slice(0,-1) : '—';
-      const slFlag   = slOnly.length && parseFloat(avgSlTA) >= 7 ? ' ⚠️ TA blessed!' : '';
-      return `  ${b}: wins TA=${avgWinTA} | losses TA=${avgLosTA} | stop-losses TA=${avgSlTA}${slFlag} (n=${bTrades.length})`;
-    }).filter(Boolean).join('\n');
-    const taByAgeSection = taByAgeLines
-      ? `\n📐 *TA Score by Age Window*\n_(High TA on stop-losses = TA endorsed bad entries — age gate needed)_\n${taByAgeLines}`
-      : '';
+    // taByAgeSection removed — TA scores now inline in every section above.
+    const taByAgeSection = '';
 
     // ── 8. Per-strategy breakdown ─────────────────────────────────────────────
     const stratLabels = { 0:'📉 BB', 1:'⚡ AM', 2:'🚀 SC', 3:'📈 OR', 4:'🎯 PS' };
@@ -2936,7 +2951,7 @@ async function generateDiagnosticReport(isFinalReport = false) {
       const liqSorted = bestBucket(liqGS, liqOrder);
       const bestLiq = liqSorted[0];
       const lines = [
-        `  *${stratLabels[id] || id}* — ${sts.length} trades | ${winRate} win | avg ${avgGn}%`,
+        `  *${stratLabels[id] || id}* — ${sts.length} trades | ${winRate} win | avg ${avgGn}%${taBucketLine(sts)}`,
       ];
       if (bestAge)  lines.push(`    Age: best ${bestAge.b} (${pct(bestAge.wins,bestAge.n)}, n=${bestAge.n})` +
         (worstAge && worstAge.b !== bestAge.b ? ` · worst ${worstAge.b} (${pct(worstAge.wins,worstAge.n)}, n=${worstAge.n})` : ''));
