@@ -2873,15 +2873,37 @@ async function generateDiagnosticReport(isFinalReport = false) {
 
     // ── 7. Age/timeframe analysis (using getAgeBucket for human-readable labels) ──
     const ageG     = {};
+    const ageTrades = {}; // age bucket → full trade objects (for TA score analysis)
     trades.forEach(t => {
       const ageMins = t.ageMinutes ?? null;
       const b = ageMins !== null ? getAgeBucket(ageMins) : (t.activityLevel === 'per_minute' ? '<1h' : t.activityLevel === 'per_5min' ? '<1h' : '1-6h');
       (ageG[b] = ageG[b] || []).push(t.gainPct);
+      (ageTrades[b] = ageTrades[b] || []).push(t);
     });
     const ageOrder = ['<1h','1-6h','6-24h','1-7d','7-30d','30d+'];
     const ageLines = ageOrder.filter(b => ageG[b]?.length)
       .map(b => `  ${b}: ${ageG[b].length} trades | ${pct(ageG[b].filter(g=>g>5).length,ageG[b].length)} profit | avg ${avg(ageG[b])}%`)
       .join('\n') || '  no data';
+
+    // ── 7b. TA Score by age window — do TA indicators endorse bad-age entries? ──
+    // For each age bucket, compare avg TA score of winners vs stop-loss losers.
+    // If losers have HIGH TA scores (≥7), TA is blessing these entries — age gate needed.
+    // If losers have LOW TA scores (≤5), raising the TA threshold may help instead.
+    const taByAgeLines = ageOrder.filter(b => ageTrades[b]?.length >= 3).map(b => {
+      const bTrades  = ageTrades[b];
+      const winners  = bTrades.filter(t => t.gainPct > 5  && typeof t.taTotalScore === 'number');
+      const losers   = bTrades.filter(t => t.gainPct <= 0 && typeof t.taTotalScore === 'number');
+      const slOnly   = bTrades.filter(t => (t.exitReason || '').includes('STOP') && typeof t.taTotalScore === 'number');
+      if (!losers.length && !slOnly.length) return null;
+      const avgWinTA = winners.length ? avg(winners.map(t => t.taTotalScore)).slice(0,-1) : '—';
+      const avgLosTA = losers.length  ? avg(losers.map( t => t.taTotalScore)).slice(0,-1) : '—';
+      const avgSlTA  = slOnly.length  ? avg(slOnly.map(  t => t.taTotalScore)).slice(0,-1) : '—';
+      const slFlag   = slOnly.length && parseFloat(avgSlTA) >= 7 ? ' ⚠️ TA blessed!' : '';
+      return `  ${b}: wins TA=${avgWinTA} | losses TA=${avgLosTA} | stop-losses TA=${avgSlTA}${slFlag} (n=${bTrades.length})`;
+    }).filter(Boolean).join('\n');
+    const taByAgeSection = taByAgeLines
+      ? `\n📐 *TA Score by Age Window*\n_(High TA on stop-losses = TA endorsed bad entries — age gate needed)_\n${taByAgeLines}`
+      : '';
 
     // ── 8. Per-strategy breakdown ─────────────────────────────────────────────
     const stratLabels = { 0:'📉 BB', 1:'⚡ AM', 2:'🚀 SC', 3:'📈 OR', 4:'🎯 PS' };
@@ -3167,6 +3189,7 @@ async function generateDiagnosticReport(isFinalReport = false) {
       ``,
       `⏱ *Age / Timeframe Performance*`,
       ageLines,
+      taByAgeSection,
       stratSection,
       ``,
       `🚪 *Exit Reason Breakdown*`,
