@@ -8318,13 +8318,10 @@ async function monitorPositions() {
         const inGrace      = graceStart > 0;
         const graceAge     = inGrace ? Date.now() - graceStart : 0;
 
-        // EPS candle-data diagnostic: log score + history depth every tick so
-        // we can confirm EPS is computing correctly after the priceHistory fix.
-        // Remove this log once EPS is confirmed working.
-        {
-          const _epsHist     = priceHistory.get(pos.address) || [];
-          const _epsCandles  = Math.floor(_epsHist.length * 1); // approximate 5m candle count
-          console.log(`[EPS-DBG] ${pos.symbol} score=${epsScore}/5 hist=${_epsHist.length}pts(~${_epsCandles}candles) grace=${inGrace}`);
+        // EPS diagnostic: only log when a signal fires (score > 0)
+        if (epsScore > 0) {
+          const _epsHist = priceHistory.get(pos.address) || [];
+          console.log(`[EPS-DBG] ${pos.symbol} score=${epsScore}/5 hist=${_epsHist.length}pts grace=${inGrace}`);
         }
 
         // Track highest EPS score reached for this position (diagnostic reporting)
