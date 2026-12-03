@@ -54,7 +54,7 @@ let diagnosticMode       = false;
 let diagnosticReal       = false;  // Nov-23: true = diagnostic mode uses real funds
 let diagnosticTradeCount = 0;
 const DIAGNOSTIC_TARGET  = 1000;
-const DIAG_MIN_LIQ       = 3000;  // Nov-30: 5k→3k — matches absolute liq floor; HH/HL+RSI own quality control
+const DIAG_MIN_LIQ       = 5000;  // Dec-3: raised to $5k — matches new absolute liq floor (rug-pull shakeout)
 const DIAG_MAX_POSITIONS = 100;
 
 // ─── SESSION FILTERS ─────────────────────────────────────────────────────────
@@ -665,7 +665,7 @@ function detectStrategy(pair, openStrategies) {
     gateSimStats.total++;
 
     // — Global gate (independent checks — mirrors real gate logic) —
-    if (liq < 500)                                                   gateSimStats.liqFloor++;
+    if (liq < 5000)                                                  gateSimStats.liqFloor++; // mirrors $5k absolute floor
     if (sells24 === 0 && buys24 > 10)                                gateSimStats.honey++;
     if (m5Txns > ANTI_MANIP_M5_TXNS_MAX)                            gateSimStats.txns++;
     if (avgTrade !== null && avgTrade < ANTI_MANIP_AVG_TRADE_FLOOR)  gateSimStats.avgT++;
@@ -744,7 +744,7 @@ function detectStrategy(pair, openStrategies) {
   }
 
   if (!globalGatesBypass) {
-    if (liq < 3000) return rej('liqFloor'); // $3,000 absolute floor — below this, any position faces severe slippage (restored Nov-14)
+    if (liq < 5000) return rej('liqFloor'); // $5,000 absolute floor — Dec-3: raised from $3k; shakes off rug-pull thin-pool coins
   }
   if ((diagnosticMode || globalGatesBypass) && liq < DIAG_MIN_LIQ) return rej('liqFloor'); // Nov-19: when gates bypassed, still enforce $8k floor
   if (price <= 0)  return rej('price');  // always keep — zero price breaks arithmetic
@@ -9729,10 +9729,10 @@ async function main() {
 
   // ── Restore persisted bypass flags (Nov-12) ────────────────────────────────
   // Flags are now saved to Firestore so they survive restarts.
-  globalGatesBypass     = startCfg.gatesOpen ?? false;
-  tierGateBypass        = startCfg.tierGateOpen ?? false; // default false = tier gate ON
-  lpLockBypass          = !!startCfg.lpOpen;
-  strategyFiltersActive = !(startCfg.stratsSkipped ?? true); // Nov-19: default OFF — only age/mcap guards active
+  globalGatesBypass     = startCfg.gatesOpen ?? true;          // Dec-3: default OPEN — TA gate owns quality control
+  tierGateBypass        = startCfg.tierGateOpen ?? false;       // tier gate stays ON by default
+  lpLockBypass          = startCfg.lpOpen ?? true;              // Dec-3: default OPEN — bypass LP lock by default
+  strategyFiltersActive = !(startCfg.stratsSkipped ?? true);    // default OFF — age/mcap guards only
   autoEntryPaused          = !!startCfg.autoEntryPaused;
   slTrailMode              = startCfg.slTrailMode || '30';
   diagnosticMode           = false; // Dec-1: permanently disabled — paper mode IS the diagnostic
