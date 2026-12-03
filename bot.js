@@ -7170,7 +7170,20 @@ async function detectAndRecoverOrphans(force = false) {
   }
 }
 
+let _monitorRunning = false;
 async function monitorPositions() {
+  // Overlap guard: 500ms interval is faster than a full monitor cycle with
+  // Firestore reads + DexScreener. Without this, concurrent executions pile up,
+  // exhaust connections, and cause the bot to freeze under load.
+  if (_monitorRunning) return;
+  _monitorRunning = true;
+  try {
+    await _monitorPositionsInner();
+  } finally {
+    _monitorRunning = false;
+  }
+}
+async function _monitorPositionsInner() {
   if (!(await isBotRunning())) return;
 
   // Check for day-restart, period transitions, and add-funds requests
@@ -9824,8 +9837,8 @@ async function main() {
 
   if (firebaseError) {
     await sendTelegram(`🔴 *FIREBASE ERROR — bot cannot trade*\n\`${firebaseError}\`\n\nFix secrets then restart.`);
-    // Keep process alive so Fly.io doesn't roll back — poll Telegram every 30s
-    setInterval(() => pollTelegramCommands().catch(() => {}), 30000);
+    // Keep process alive so Fly.io doesn't roll back — poll Telegram every 3s
+    setInterval(() => pollTelegramCommands().catch(() => {}), 3000);
     return; // exits main() but setInterval keeps Node.js alive
   }
 
@@ -9836,8 +9849,8 @@ async function main() {
     wallets   = await getWallets();
   } catch(e) {
     await sendTelegram(`🔴 *FIRESTORE ERROR*\n\`${e.message}\`\n\nBot cannot start — check Firebase project permissions.`);
-    // Keep process alive so Fly.io doesn't roll back — poll Telegram every 30s
-    setInterval(() => pollTelegramCommands().catch(() => {}), 30000);
+    // Keep process alive so Fly.io doesn't roll back — poll Telegram every 3s
+    setInterval(() => pollTelegramCommands().catch(() => {}), 3000);
     return; // exits main() but setInterval keeps Node.js alive
   }
 
@@ -9945,10 +9958,11 @@ async function main() {
     }
   }, 60000);
 
-  // Poll for /restart and /status Telegram commands every 30 s
+  // Poll for Telegram commands every 3 s (was 30 s — reduced so commands don't
+  // feel frozen; timeout=5 long-poll means each call returns within 5 s max)
   setInterval(async () => {
     try { await pollTelegramCommands(); } catch(e) {}
-  }, 30000);
+  }, 3000);
 }
 
 main().catch(e => {
