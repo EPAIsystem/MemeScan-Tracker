@@ -43,6 +43,7 @@ const DAILY_LOSS_LIMIT= -0.30;
 const graduationGrace = new Map(); // pos.id → grace-expires timestamp (ms)
 const posLastLiq      = new Map(); // pos.id → liquidity seen on the previous monitor tick
 const posPeakLiq      = new Map(); // pos.id → highest liquidity seen since entry (for trailing liq exit)
+const posPeakPrice    = new Map(); // pos.id → highest price seen since entry (for maxGainPct at close)
 
 // ─── DIAGNOSTIC MODE ──────────────────────────────────────────────────────────
 // When on: bypasses all filters (except DIAG_MIN_LIQ), raises slot cap to 100,
@@ -285,8 +286,10 @@ const ALLOWED_DEXES = new Set([
 const PUMPSWAP_DEXES = new Set(['pumpswap','pump_amm','pump-amm','pump_swap','pump-swap']);
 // ─── DIAGNOSTIC GATE COUNTERS ────────────────────────────────────────────────
 // gateStats: per-scan (console only); gatePeriodStats: 20-scan window (sent to Telegram on heartbeat)
-const gateStats       = { total:0, chain:0, liqFloor:0, price:0, honey:0, txns:0, avgT:0, ratio:0, young:0, dead:0, noAct:0, dex:0, age:0, mom:0, live:0, noMatch:0, hhhl:0, rsi:0 };
-const gatePeriodStats = { total:0, chain:0, liqFloor:0, price:0, honey:0, txns:0, avgT:0, ratio:0, young:0, dead:0, noAct:0, dex:0, age:0, mom:0, live:0, noMatch:0, hhhl:0, rsi:0 };
+const gateStats        = { total:0, chain:0, liqFloor:0, price:0, honey:0, txns:0, avgT:0, ratio:0, young:0, dead:0, noAct:0, dex:0, age:0, mom:0, live:0, noMatch:0, hhhl:0, rsi:0 };
+const gatePeriodStats  = { total:0, chain:0, liqFloor:0, price:0, honey:0, txns:0, avgT:0, ratio:0, young:0, dead:0, noAct:0, dex:0, age:0, mom:0, live:0, noMatch:0, hhhl:0, rsi:0 };
+// gateSessionStats: session-cumulative (never resets) — used by /diagreport to show entry funnel
+const gateSessionStats = { total:0, chain:0, liqFloor:0, price:0, honey:0, txns:0, avgT:0, ratio:0, young:0, dead:0, noAct:0, dex:0, age:0, mom:0, live:0, noMatch:0, hhhl:0, rsi:0 };
 // LP gate stats — per 20-scan period
 const lpPeriodStats   = { checked:0, passed:0, failRisk:0, failLiq:0, failRatio:0, rcFail:0 };
 // Strategy distribution — how many matched each strategy per period
@@ -647,7 +650,8 @@ function detectStrategy(pair, openStrategies) {
   const isSolana = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(addr);
   const isEVM    = /^0x[0-9a-fA-F]{40}$/.test(addr);
   gateStats.total++;
-  const rej = gate => { gateStats[gate]++; return null; };
+  gateSessionStats.total++;
+  const rej = gate => { gateStats[gate]++; gateSessionStats[gate]++; return null; };
   if (!isSolana && !isEVM) return rej('chain');
 
   // ── GATE SIMULATION ACCUMULATOR ──────────────────────────────────────────────
@@ -2583,6 +2587,7 @@ async function realClose(pos, exitPrice, exitReason, pnl, extraData = {}) {
   graduationGrace.delete(pos.id);
   posLastLiq.delete(pos.id);
   posPeakLiq.delete(pos.id);
+  posPeakPrice.delete(pos.id);
   // HH/HL: blacklist coin after exhaustion exit — no re-entry until new HH/HL forms
   if (pos.hhhlExhausted) {
     hhhlBlacklist.set(pos.address, { blacklistedAt: Date.now(), lastLH: exitPrice });
@@ -2684,6 +2689,13 @@ async function logDiagnosticTrade(pos, exitPrice, exitReason, pnl) {
       epsTightened:      pos.epsTightened       ?? false, // EPS tightened SL at any point
       epsGraceActivated: pos.epsGraceActivated  ?? false, // grace period was started
       epsMaxScore:       pos.epsMaxScore         ?? 0,    // highest EPS score reached
+      // Dec-3: Trade trajectory fields — distinguish fast dumps, slow bleeds, reversal dumps
+      msToExit:   Date.now() - (pos.enteredAt || Date.now()),  // ms from entry to exit
+      maxGainPct: (() => {
+        const peakPx = posPeakPrice.get(pos.id);
+        if (!peakPx || !pos.entryPrice || pos.entryPrice <= 0) return null;
+        return ((peakPx - pos.entryPrice) / pos.entryPrice) * 100;
+      })(),
     };
     await db.collection('diagnostic_trades').add(record);
     invalidateDiagCache(); // new trade written — next read gets fresh data
@@ -3075,6 +3087,75 @@ async function generateDiagnosticReport(isFinalReport = false) {
       lossProfile(modLosses,  '📉 Moderate Loss (-5–20%)'),
     ].join('\n');
 
+    // ── 11a. SL Speed Analysis ───────────────────────────────────────────────────
+    // Requires msToExit + maxGainPct (added Dec-3). Shows whether losses are fast
+    // dumps, slow bleeds, or reversal dumps — each type needs a different fix.
+    const slTrades = closedOnly.filter(t => typeof t.msToExit === 'number' && t.gainPct < -5);
+    let slSpeedSection = '';
+    if (slTrades.length >= 3) {
+      const fastDumps   = slTrades.filter(t => t.msToExit < 10 * 60 * 1000);                              // <10 min
+      const slowBleeds  = slTrades.filter(t => t.msToExit >= 10 * 60 * 1000 && t.msToExit < 60 * 60 * 1000); // 10–60 min
+      const extBleeds   = slTrades.filter(t => t.msToExit >= 60 * 60 * 1000);                             // >60 min
+      const reversals   = slTrades.filter(t => typeof t.maxGainPct === 'number' && t.maxGainPct > 5);     // went up >5% then dumped
+
+      function slLine(label, arr, fix) {
+        if (!arr.length) return null;
+        const avgGn  = avg(arr.map(t => t.gainPct));
+        const avgMin = (arr.reduce((s, t) => s + t.msToExit, 0) / arr.length / 60000).toFixed(0);
+        return `  ${label}: *${arr.length}* (${pct(arr.length, slTrades.length)}) | avg ${avgGn}% | avg hold ${avgMin}min\n    → ${fix}`;
+      }
+
+      const slLines = [
+        ``,
+        `⏱ *Stop-Loss Speed Analysis* (${slTrades.length} losing trades with timing data)`,
+        slLine('⚡ Fast dumps (<10min)',      fastDumps,  'Entry gate / tighter initial SL — EPS won\'t help'),
+        slLine('🩸 Slow bleeds (10–60min)',   slowBleeds, 'EPS with 1-min candles should catch these'),
+        slLine('🐢 Extended bleeds (>60min)', extBleeds,  'Trailing stop / time exit — position lingering'),
+        slLine('🔄 Reversal dumps (+5% first)', reversals, 'Trailing liq floor / lock-in profit earlier'),
+      ].filter(Boolean).join('\n');
+      slSpeedSection = slLines;
+    } else if (slTrades.length > 0) {
+      slSpeedSection = `\n⏱ *Stop-Loss Speed Analysis* — ${slTrades.length} loss(es) with timing data (need more data for breakdown)`;
+    }
+
+    // ── 11b. Entry Gate Funnel ──────────────────────────────────────────────────
+    // Shows session-cumulative gate rejection counts from gateSessionStats.
+    // The "live" counter = coins that passed all gates (potential entries).
+    const gs = gateSessionStats;
+    let gateSection = '';
+    if (gs.total > 0) {
+      const gateRows = [
+        ['chain',    'Non-Solana/EVM'],
+        ['liqFloor', 'Liq floor (<$3k)'],
+        ['honey',    'Honeypot'],
+        ['txns',     'Low txns'],
+        ['avgT',     'Low avg trade size'],
+        ['ratio',    'Buy ratio'],
+        ['young',    'Too young (new coin filter)'],
+        ['dead',     'Dead (no activity)'],
+        ['noAct',    'No recent activity'],
+        ['dex',      'Unsupported DEX'],
+        ['age',      'Age gate'],
+        ['mom',      'No momentum'],
+        ['hhhl',     'HH/HL pattern fail'],
+        ['rsi',      'RSI gate'],
+        ['noMatch',  'No strategy match'],
+      ];
+      const passed = gs.live || (gs.total - Object.entries(gs).filter(([k]) => k !== 'total' && k !== 'live').reduce((s, [, v]) => s + v, 0));
+      const gateLineItems = gateRows
+        .filter(([k]) => gs[k] > 0)
+        .sort((a, b) => gs[b[0]] - gs[a[0]])
+        .map(([k, label]) => `  ${label}: *${gs[k]}* (${pct(gs[k], gs.total)})`)
+        .join('\n');
+      gateSection = [
+        ``,
+        `🚦 *Entry Gate Funnel* (session total: ${gs.total.toLocaleString()} coins scanned)`,
+        gateLineItems || '  no rejections recorded',
+        `  ─────────────────────`,
+        `  Reached strategy check: *${(gs.live || 0)}* (${pct(gs.live || 0, gs.total)}) → actual entries: *${total}*`,
+      ].join('\n');
+    }
+
     const allGains = trades.map(t => t.gainPct);
     const headerLine = totalOpen > 0
       ? `📊 *DIAGNOSTIC REPORT — ${total} Total* _(${totalClosed} closed + ${totalOpen} open/unrealized)_`
@@ -3210,7 +3291,9 @@ async function generateDiagnosticReport(isFinalReport = false) {
       `🚪 *Exit Reason Breakdown*`,
       exitReasonLines,
       epsSection,
+      slSpeedSection,
       lossSection,
+      gateSection,
       multiSection,
       buildDiagReasoning(trades, liqG, mcG, ageG),
       ``,
@@ -7093,6 +7176,11 @@ async function monitorPositions() {
       const _prevPeak = posPeakLiq.get(pos.id) ?? currentLiq;
       const _newPeak  = Math.max(_prevPeak, currentLiq);
       posPeakLiq.set(pos.id, _newPeak);
+    }
+    // Track highest price seen since entry — used at close to compute maxGainPct
+    if (price > 0) {
+      const _prevPeakPx = posPeakPrice.get(pos.id) ?? price;
+      posPeakPrice.set(pos.id, Math.max(_prevPeakPx, price));
     }
     const _peakLiq       = posPeakLiq.get(pos.id) ?? currentLiq ?? 0;
     const _liqExitFloor  = Math.max(2500, _peakLiq * 0.30);
