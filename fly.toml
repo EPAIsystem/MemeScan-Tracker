@@ -1,6 +1,9 @@
 app = "memescan-railway-bot"
 primary_region = "lhr"
 
+[deploy]
+  strategy = "immediate"
+
 [build]
 
 [env]
