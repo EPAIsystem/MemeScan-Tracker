@@ -5479,16 +5479,21 @@ async function pollTelegramCommands() {
         await sendTelegram(`📏 *Current position size:* $${size.toFixed(2)}\nUse \`/setsize 10\` to change.`);
       }
       if (text.startsWith('/setsize ')) {
-        const parts   = text.split(' ');
-        const newSize = parseFloat(parts[1]);
-        if (!newSize || newSize < 1) {
-          await sendTelegram('❌ Usage: `/setsize 10` (minimum $1)');
-        } else {
-          await db.collection('paper_config').doc('control').set(
-            { positionSize: newSize }, { merge: true }
-          );
-          _tradingCfg = null; // bust cache so new size is picked up immediately
-          await sendTelegram(`✅ *Position size set to $${newSize.toFixed(2)}*\n_New trades will use this size. Existing positions are unchanged._`);
+        try {
+          const parts   = text.split(' ');
+          const newSize = parseFloat(parts[1]);
+          if (!newSize || newSize < 1) {
+            await sendTelegram('❌ Usage: `/setsize 10` (minimum $1)');
+          } else {
+            await db.collection('paper_config').doc('control').set(
+              { positionSize: newSize }, { merge: true }
+            );
+            _tradingCfg = null; // bust cache so new size is picked up immediately
+            await sendTelegram(`✅ Position size set to $${newSize.toFixed(2)} — new trades will use this size.`);
+          }
+        } catch(sizeErr) {
+          console.error('[SETSIZE] Error:', sizeErr.message);
+          await sendTelegram(`❌ setsize error: ${sizeErr.message}`).catch(() => {});
         }
       }
 
