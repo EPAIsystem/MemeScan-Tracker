@@ -5417,27 +5417,39 @@ async function pollTelegramCommands() {
 
       // ── /clearall — force-close every open position ───────────────────────────
       if (text === '/clearall') {
-        const allPos = await getOpenPositions();
-        if (!allPos.length) {
-          await sendTelegram('✅ No open positions to clear.');
-        } else {
-          await sendTelegram(`🧹 *CLEARING ALL POSITIONS* (${allPos.length} open)…`);
-          let cleared = 0;
-          for (const pos of allPos) {
-            try {
-              const price   = await getCurrentPrice(pos.address, pos.chain) || pos.entryPrice;
-              const exitPnl = (price - pos.entryPrice) / pos.entryPrice * (pos.size || POSITION_SIZE) * (pos.remaining || 1);
-              const pnl     = (pos.pnl || 0) + exitPnl;
-              const _result = await realClose(pos, price, 'MANUAL_CLEARALL', pnl);
-              if (!_result?.ok) continue;
-              await updateDailyStats(exitPnl, exitPnl > 0, !!pos.isManual, 0, pos.strategyId ?? null);
-              enteredToday.delete(pos.address);
-              cleared++;
-            } catch(e) {
-              console.error(`[CLEARALL] Failed to close ${pos.symbol} (${pos.id}):`, e.message);
+        try {
+          const allPos = await getOpenPositions();
+          if (!allPos.length) {
+            await sendTelegram('✅ No open positions to clear.');
+          } else {
+            await sendTelegram(`🧹 *CLEARING ALL POSITIONS* (${allPos.length} open)…`);
+            let cleared = 0;
+            for (const pos of allPos) {
+              try {
+                // Use last-known monitor price first — avoids 20 DexScreener calls
+                // that slow clearall to 2+ min and can return null for dead coins.
+                const price = pos.currentPrice || pos.entryPrice || 0;
+                // Guard against NaN: Firestore rejects NaN values on update.
+                const entryPrice = pos.entryPrice || price || 1;
+                const remaining  = typeof pos.remaining === 'number' ? pos.remaining : 1;
+                const exitPnl    = price > 0 && entryPrice > 0
+                  ? (price - entryPrice) / entryPrice * (pos.size || POSITION_SIZE) * remaining
+                  : 0;
+                const pnl        = (pos.pnl || 0) + exitPnl;
+                const _result    = await realClose(pos, price, 'MANUAL_CLEARALL', pnl);
+                if (!_result?.ok) continue;
+                await updateDailyStats(exitPnl, exitPnl > 0, !!pos.isManual, 0, pos.strategyId ?? null);
+                enteredToday.delete(pos.address);
+                cleared++;
+              } catch(e) {
+                console.error(`[CLEARALL] Failed to close ${pos.symbol} (${pos.id}):`, e.message);
+              }
             }
+            await sendTelegram(`✅ *Cleared ${cleared}/${allPos.length} positions.*`);
           }
-          await sendTelegram(`✅ *Cleared ${cleared}/${allPos.length} positions.*`);
+        } catch(clearErr) {
+          console.error('[CLEARALL] Outer error:', clearErr.message);
+          await sendTelegram(`❌ Clear error: ${clearErr.message}`).catch(() => {});
         }
       }
 
