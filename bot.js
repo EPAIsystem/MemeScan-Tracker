@@ -2696,11 +2696,12 @@ async function logDiagnosticTrade(pos, exitPrice, exitReason, pnl) {
         if (!peakPx || !pos.entryPrice || pos.entryPrice <= 0) return null;
         return ((peakPx - pos.entryPrice) / pos.entryPrice) * 100;
       })(),
-      // Dec-3: EPS score at the moment of exit — key for loss analysis
-      // epsLastScore = last computed tick score; epsMaxScore = highest ever seen
-      // If epsAtExit is 0 and trade was a big loss → EPS failed to detect reversal
-      // If epsAtExit is 3–5 and trade was a loss → EPS caught it, check SL tightening thresholds
-      epsAtExit: pos.epsLastScore ?? pos.epsMaxScore ?? 0,
+      // Dec-3: EPS score and per-signal breakdown at the moment of exit
+      // epsAtExit=0 + big loss → EPS blind; epsAtExit≥3 + loss → EPS caught it, review thresholds
+      epsAtExit:        pos.epsLastScore   ?? pos.epsMaxScore ?? 0,
+      // Which of the 5 signals fired last tick before close (rsiDiv/rvolEx/cmf/sar/corr)
+      // Null if position closed before EPS ever scored ≥1 (EPS was never tracking it)
+      epsSignalsAtExit: pos.epsLastSignals ?? null,
     };
     await db.collection('diagnostic_trades').add(record);
     invalidateDiagCache(); // new trade written — next read gets fresh data
@@ -3053,6 +3054,28 @@ async function generateDiagnosticReport(isFinalReport = false) {
         epsExitLossLines = '\n' + lossLines;
       }
 
+      // Per-signal frequency on losing trades — which signals dominate?
+      // Shows what % of losing trades each signal fired on (from epsSignalsAtExit field)
+      const losersWithSigData = closedOnly.filter(t => t.gainPct < -5 && t.epsSignalsAtExit);
+      let sigFreqLines = '';
+      if (losersWithSigData.length >= 3) {
+        const sigDefs = [
+          ['rsiDiv', 'RSI Divergence'],
+          ['rvolEx', 'RVol Exhaustion'],
+          ['cmf',    'CMF Negative'],
+          ['sar',    'SAR Flip'],
+          ['corr',   'Corr. Defense'],
+        ];
+        const sigRows = sigDefs.map(([key, label]) => {
+          const count = losersWithSigData.filter(t => t.epsSignalsAtExit[key]).length;
+          if (!count) return null;
+          return `    ${label}: *${count}* (${pct(count, losersWithSigData.length)}) of losing trades`;
+        }).filter(Boolean);
+        if (sigRows.length) {
+          sigFreqLines = `\n  🔬 Signal frequency on losses (${losersWithSigData.length} with breakdown):\n` + sigRows.join('\n');
+        }
+      }
+
       const epsLines = [
         ``,
         `⚡ *EPS (Exit Pressure Score) Activity*`,
@@ -3064,6 +3087,7 @@ async function generateDiagnosticReport(isFinalReport = false) {
         epsGrace.length ? epsLine('Grace period activated', epsGrace) : null,
         epsForce.length ? epsLine('Force-exited via EPS_EXIT', epsForce) : null,
         epsExitLossLines || null,
+        sigFreqLines || null,
       ].filter(Boolean).join('\n');
       epsSection = epsLines;
     }
@@ -4626,6 +4650,10 @@ function computeExitPressureScore(pos, currentPrice, allPositions) {
   let score = 0;
   const addr = pos.address || pos.addr;  // pos.address is the live-monitoring key; pos.addr is a fallback
 
+  // Per-signal tracking: fired = true/false; val = human-readable measurement
+  const signals = { rsiDiv: false, rvolEx: false, cmf: false, sar: false, corr: false };
+  const vals    = { rsiDiv: '?', rvolEx: '?', cmf: '?', sar: '?', corr: '—' };
+
   try {
     // ── Build 1-min candles from priceHistory ─────────────────────────────
     // 1-min candles allow EPS signals to fire in 5–15 min instead of 60+ min.
@@ -4641,7 +4669,6 @@ function computeExitPressureScore(pos, currentPrice, allPositions) {
     if (n >= 12) {
       const lookback = Math.min(n, 10);
       const recent   = candles.slice(-lookback);
-      // Compute simple "RSI-like" score: ratio of up-moves to total moves
       const computeRsiProxy = (cs) => {
         let gains = 0, losses = 0;
         for (let i = 1; i < cs.length; i++) {
@@ -4658,27 +4685,38 @@ function computeExitPressureScore(pos, currentPrice, allPositions) {
       const rsiPrev   = computeRsiProxy(candles.slice(-lookback - 4, -lookback + 2));
       if (priceNow > pricePrev && rsiNow < rsiPrev - 2) {
         score += 1;
-        // console.log(`[EPS] ${pos.symbol} +1 RSI divergence (rsi ${rsiPrev.toFixed(1)}→${rsiNow.toFixed(1)}, price ↑)`);
+        signals.rsiDiv = true;
+        vals.rsiDiv = `${rsiPrev.toFixed(1)}→${rsiNow.toFixed(1)} price↑`;  // diverging
+      } else {
+        vals.rsiDiv = priceNow > pricePrev
+          ? `${rsiPrev.toFixed(1)}→${rsiNow.toFixed(1)} (no div)`  // price up, RSI not diverging
+          : `price flat/dn`;
       }
+    } else {
+      vals.rsiDiv = `${n}c<12`;  // not enough candles yet
     }
 
     // ── Signal 2: RVol Exhaustion ─────────────────────────────────────────
     // Recent 3 bars' volume < 50% of the prior 10-bar average.
-    // Uses raw priceHistory entries (.vol = m5Vol).
     const hist = priceHistory.get(addr) || [];
     if (hist.length >= 13) {
       const recentVols = hist.slice(-3).map(h => h.vol || 0);
       const priorVols  = hist.slice(-13, -3).map(h => h.vol || 0);
       const recentAvg  = recentVols.reduce((a, b) => a + b, 0) / recentVols.length;
       const priorAvg   = priorVols.reduce((a, b) => a + b, 0)  / priorVols.length;
+      const ratio      = priorAvg > 0 ? (recentAvg / priorAvg * 100).toFixed(0) : null;
       if (priorAvg > 0 && recentAvg < priorAvg * 0.50) {
         score += 1;
-        // console.log(`[EPS] ${pos.symbol} +1 RVol exhaustion (${recentAvg.toFixed(0)} vs ${priorAvg.toFixed(0)} avg)`);
+        signals.rvolEx = true;
+        vals.rvolEx = `${ratio}% of avg`;  // below 50% threshold → exhaustion
+      } else {
+        vals.rvolEx = ratio != null ? `${ratio}% of avg` : 'noVol';
       }
+    } else {
+      vals.rvolEx = `${hist.length}pts<13`;
     }
 
     // ── Signal 3: CMF Negative (price-proxy MFM) ──────────────────────────
-    // Chaikin Money Flow without volume: use Money Flow Multiplier average.
     // MFM = ((close-low) - (high-close)) / (high-low); range [-1,+1].
     // Bearish if average of last 5 candles < 0.
     if (n >= 5) {
@@ -4694,8 +4732,13 @@ function computeExitPressureScore(pos, currentPrice, allPositions) {
       }
       if (valid >= 3 && mfmSum / valid < 0) {
         score += 1;
-        // console.log(`[EPS] ${pos.symbol} +1 CMF negative (mfm avg ${(mfmSum/valid).toFixed(3)})`);
+        signals.cmf = true;
+        vals.cmf = `${(mfmSum / valid).toFixed(3)}`;  // negative → money flowing out
+      } else {
+        vals.cmf = valid >= 3 ? `+${(mfmSum / valid).toFixed(3)}` : `${valid}v<3`;
       }
+    } else {
+      vals.cmf = `${n}c<5`;
     }
 
     // ── Signal 4: Parabolic SAR flip ─────────────────────────────────────
@@ -4703,13 +4746,17 @@ function computeExitPressureScore(pos, currentPrice, allPositions) {
       const sarResult = computeParabolicSAR(candles.slice(-20));
       if (sarResult && sarResult.trend === 'down') {
         score += 1;
-        // console.log(`[EPS] ${pos.symbol} +1 SAR flip (sar=${sarResult.sar.toFixed(6)}, price=${currentPrice.toFixed(6)})`);
+        signals.sar = true;
+        vals.sar = `down(sar=${sarResult.sar.toFixed(6)})`;
+      } else {
+        vals.sar = sarResult ? sarResult.trend : 'nodata';
       }
+    } else {
+      vals.sar = `${n}c<5`;
     }
 
     // ── Signal 5: Multi-position correlation defense ──────────────────────
-    // If ≥3 open positions entered within the same 10-minute window, add +2
-    // (macro/correlated dump risk). Applied to ALL positions in that window.
+    // If ≥3 open positions entered within the same 10-minute window, add +2.
     if (allPositions && allPositions.length >= 3) {
       const TEN_MIN = 10 * 60 * 1000;
       const posEntry = pos.entryTime ? new Date(pos.entryTime).getTime() : 0;
@@ -4719,17 +4766,39 @@ function computeExitPressureScore(pos, currentPrice, allPositions) {
           const t = p.entryTime ? new Date(p.entryTime).getTime() : 0;
           return t > 0 && Math.abs(t - posEntry) <= TEN_MIN;
         });
-        if (correlated.length >= 2) {   // pos itself + 2 others = 3 total
+        const total = correlated.length + 1;
+        if (correlated.length >= 2) {
           score += 2;
-          // console.log(`[EPS] ${pos.symbol} +2 correlation defense (${correlated.length+1} positions within 10min)`);
+          signals.corr = true;
+          vals.corr = `${total}pos/10min`;
+        } else {
+          vals.corr = `${total}pos`;
         }
       }
     }
+
+    // ── Unified signal log — fires whenever score >= 1 ───────────────────
+    // Shows each signal: ✅ fired | ❌ not fired, with the measurement value.
+    // Controlled exit = EPS score ≥ 3 (hard tighten or above).
+    // Uncontrolled    = EPS score 0 (no detection at all).
+    const finalScore = Math.min(score, 5);
+    if (finalScore >= 1) {
+      const ctrl = finalScore >= 3 ? '🔒controlled' : '⚠️partial';
+      const sigStr = [
+        `RSI:${signals.rsiDiv  ? '✅' : '❌'}(${vals.rsiDiv})`,
+        `RVol:${signals.rvolEx ? '✅' : '❌'}(${vals.rvolEx})`,
+        `CMF:${signals.cmf     ? '✅' : '❌'}(${vals.cmf})`,
+        `SAR:${signals.sar     ? '✅' : '❌'}(${vals.sar})`,
+        `Corr:${signals.corr   ? '✅' : '❌'}(${vals.corr})`,
+      ].join(' | ');
+      console.log(`[EPS] ${pos.symbol} score=${finalScore}/5 ${ctrl} | ${sigStr}`);
+    }
+
   } catch (e) {
     console.log(`[EPS] Error for ${pos.symbol}: ${e.message}`);
   }
 
-  return Math.min(score, 5);  // cap at 5
+  return { score: Math.min(score, 5), signals };  // signals used by callers to store per-signal breakdown
 }
 
 // Cache TA bonuses per token address — avoids re-fetching GeckoTerminal within 60 s
@@ -8469,13 +8538,7 @@ async function monitorPositions() {
     // Skip if position is already being closed this tick.
     if (!closingNow.has(pos.id)) {
       try {
-        const epsScore = computeExitPressureScore(pos, price, remaining_positions);
-
-        // EPS diagnostic: log when any signal fires, showing candle history depth
-        if (epsScore > 0) {
-          const _epsHist = priceHistory.get(pos.address) || [];
-          console.log(`[EPS-DBG] ${pos.symbol} score=${epsScore}/5 hist=${_epsHist.length}pts`);
-        }
+        const { score: epsScore, signals: epsSignals } = computeExitPressureScore(pos, price, remaining_positions);
 
         if (epsScore >= 5) {
           // ── EPS=5: FORCE EXIT — all signals confirmed ───────────────────
@@ -8523,8 +8586,9 @@ async function monitorPositions() {
             updates.epsTightened   = true;
             console.log(`[EPS] ⚡ ${pos.symbol} score=${epsScore}/5 → SL tightened to ${((1 - tightPct) * 100).toFixed(0)}% below price (${epsSL.toFixed(6)})`);
           }
-          updates.epsMaxScore  = Math.max(epsScore, pos.epsMaxScore || 0);
-          updates.epsLastScore = epsScore;  // current tick score — read at close for epsAtExit
+          updates.epsMaxScore    = Math.max(epsScore, pos.epsMaxScore || 0);
+          updates.epsLastScore   = epsScore;    // current tick score — read at close for epsAtExit
+          updates.epsLastSignals = epsSignals;  // per-signal breakdown — read at close for epsSignalsAtExit
         }
       } catch (epsErr) {
         console.error(`[EPS] ${pos.symbol} error:`, epsErr.message);
@@ -9141,7 +9205,7 @@ async function scanForEntries() {
         // We pass an empty array for allPositions to skip that signal naturally.
         {
           const _epsEntryStub  = { addr: result.addr, symbol: result.symbol, entryTime: null };
-          const _epsEntryScore = computeExitPressureScore(_epsEntryStub, result.price || 0, []);
+          const { score: _epsEntryScore } = computeExitPressureScore(_epsEntryStub, result.price || 0, []);
           if (_epsEntryScore >= 3) {
             console.log(`[EPS-GATE] ❌ ${result.symbol} EPS=${_epsEntryScore}/4 bearish signals at entry — exhaustion/reversal, skipped`);
             gateStats.hhhl++;
