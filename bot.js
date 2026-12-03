@@ -3126,7 +3126,7 @@ async function generateDiagnosticReport(isFinalReport = false) {
     if (gs.total > 0) {
       const gateRows = [
         ['chain',    'Non-Solana/EVM'],
-        ['liqFloor', 'Liq floor (<$3k)'],
+        ['liqFloor', 'Liq floor (<$5k)'],
         ['honey',    'Honeypot'],
         ['txns',     'Low txns'],
         ['avgT',     'Low avg trade size'],
@@ -4595,7 +4595,7 @@ function computeParabolicSAR(candles) {
 // ─────────────────────────────────────────────────────────────────────────────
 function computeExitPressureScore(pos, currentPrice, allPositions) {
   let score = 0;
-  const addr = pos.addr;
+  const addr = pos.address || pos.addr;  // pos.address is the live-monitoring key; pos.addr is a fallback
 
   try {
     // ── Build 1-min candles from priceHistory ─────────────────────────────
@@ -9009,6 +9009,7 @@ async function scanForEntries() {
         console.log(`[REENTRY] ⛔ ${addr.slice(0, 8)} blocked (${_rblk.reason}) for ${minsLeft}min more`);
       }
       gateStats.live++;
+      gateSessionStats.live++;
       continue;
     }
     // Expired non-pending blocks: delete; expired loss_sl_pending: handled by cleanup above
@@ -9076,6 +9077,7 @@ async function scanForEntries() {
             const _minsLeft = Math.ceil((_pendingBlk.unblockAt - nowTs) / 60000);
             console.log(`[REENTRY] ⏳ ${result.symbol} 15min gate: score ${taState.totalScore}/${_pendingBlk.requiredTAScore} needed (${_minsLeft}min left)`);
             gateStats.live++;
+            gateSessionStats.live++;
             continue;
           }
         }
@@ -9729,11 +9731,21 @@ async function main() {
 
   // ── Restore persisted bypass flags (Nov-12) ────────────────────────────────
   // Flags are now saved to Firestore so they survive restarts.
-  globalGatesBypass     = startCfg.gatesOpen ?? true;          // Dec-3: default OPEN — TA gate owns quality control
-  tierGateBypass        = startCfg.tierGateOpen ?? false;       // tier gate stays ON by default
-  lpLockBypass          = startCfg.lpOpen ?? true;              // Dec-3: default OPEN — bypass LP lock by default
+  globalGatesBypass     = startCfg.gatesOpen ?? false;
+  tierGateBypass        = startCfg.tierGateOpen ?? false;
+  lpLockBypass          = startCfg.lpOpen ?? false;
   strategyFiltersActive = !(startCfg.stratsSkipped ?? true);    // default OFF — age/mcap guards only
   autoEntryPaused          = !!startCfg.autoEntryPaused;
+
+  // Dec-3: One-time gate restore — opened this morning for diagnostic, closing back now.
+  // If Firestore still has gatesOpen=true from the diagnostic session, force-close and re-save.
+  // After this save, /openmode controls them normally via Firestore persistence.
+  if (globalGatesBypass || lpLockBypass) {
+    globalGatesBypass = false;
+    lpLockBypass      = false;
+    saveBypassFlags().catch(e => console.warn('[BOT] Could not save restored gate state:', e.message));
+    console.log('[BOT] ✅ Gates restored: closed after Dec-3 open-mode diagnostic session');
+  }
   slTrailMode              = startCfg.slTrailMode || '30';
   diagnosticMode           = false; // Dec-1: permanently disabled — paper mode IS the diagnostic
   diagnosticReal           = false;
