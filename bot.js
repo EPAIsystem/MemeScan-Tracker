@@ -4572,8 +4572,8 @@ function computeTATrendScore(addr, ageMinutes, result) {
 function computeParabolicSAR(candles) {
   if (!candles || candles.length < 2) return null;
   try {
-    const AF_STEP = 0.02;
-    const AF_MAX  = 0.20;
+    const AF_STEP = 0.04;  // MEME: 2× faster than traditional 0.02 — flips trend sooner on sharp reversals
+    const AF_MAX  = 0.30;  // MEME: higher cap (vs traditional 0.20) — stays responsive on sustained dumps
 
     // Initialise on first candle
     let trend = candles[1].close > candles[0].close ? 'up' : 'down';
@@ -4635,16 +4635,16 @@ function computeParabolicSAR(candles) {
 // Composite 0–5 bearish exit signal. Each indicator contributes 1 point except
 // the correlation defense which adds +2 to ALL positions simultaneously.
 //
-//  Signal 1 — RSI Divergence      (price higher, RSI lower over last 10+ candles)
+//  Signal 1 — RSI Sharp Drop      (RSI drops ≥8 pts in last 5 candles — MEME redesign Dec-3)
 //  Signal 2 — RVol Exhaustion     (recent 3-bar vol < 50% of prior 10-bar avg)
-//  Signal 3 — CMF Negative        (Chaikin MF proxy < 0 for 3+ consecutive bars)
+//  Signal 3 — CMF Negative        (Chaikin MF proxy < 0 over last 3 candles — MEME: was 5)
 //  Signal 4 — Parabolic SAR flip  (SAR trend is 'down')
 //  Signal 5 — Multi-pos Corr.     (+2 if ≥3 positions entered within same 10-min window)
 //
 // Score interpretation:
-//   0 → Hold; 1 → Soft tighten (SL = max(price×0.97, existing));
-//   2 → Medium tighten (×0.96); 3 → Hard tighten (×0.95);
-//   4 → Ultra tighten (×0.93); 5 → FORCE EXIT
+//   0 → Hold; 1 → Soft tighten (SL = max(price×0.94, existing));
+//   2 → Medium tighten (×0.96); 3 → Hard tighten (×0.975);
+//   4 → Ultra tighten (×0.985); 5 → FORCE EXIT
 // ─────────────────────────────────────────────────────────────────────────────
 function computeExitPressureScore(pos, currentPrice, allPositions) {
   let score = 0;
@@ -4663,12 +4663,13 @@ function computeExitPressureScore(pos, currentPrice, allPositions) {
     const candles   = buildCandlesFromHistory(addr, CANDLE_MS);
     const n         = candles.length;
 
-    // ── Signal 1: RSI Divergence ──────────────────────────────────────────
-    // Price makes a higher high over last 10 candles, but RSI makes a lower high.
-    // Proxy RSI as a simple 14-bar momentum index using close-to-close changes.
-    if (n >= 12) {
-      const lookback = Math.min(n, 10);
-      const recent   = candles.slice(-lookback);
+    // ── Signal 1: RSI Sharp Drop (MEME — Dec-3 redesign) ─────────────────
+    // MEME coins dump straight down without first making a higher high, so the
+    // classic "price HH + RSI LH" divergence almost never fires. Replaced with:
+    // RSI dropped ≥ 8 points over the last 5 candles — catches momentum collapse
+    // on straight dumps regardless of price direction.
+    // Proxy RSI as a simple momentum ratio using close-to-close changes.
+    if (n >= 6) {
       const computeRsiProxy = (cs) => {
         let gains = 0, losses = 0;
         for (let i = 1; i < cs.length; i++) {
@@ -4679,21 +4680,20 @@ function computeExitPressureScore(pos, currentPrice, allPositions) {
         const rs = losses === 0 ? 100 : gains / losses;
         return 100 - 100 / (1 + rs);
       };
-      const priceNow  = recent[recent.length - 1].high;
-      const pricePrev = recent[0].high;
-      const rsiNow    = computeRsiProxy(recent);
-      const rsiPrev   = computeRsiProxy(candles.slice(-lookback - 4, -lookback + 2));
-      if (priceNow > pricePrev && rsiNow < rsiPrev - 2) {
+      const rsiNow  = computeRsiProxy(candles.slice(-5));       // last 5 candles
+      const rsiPrev = computeRsiProxy(candles.slice(-6, -1));   // 5 candles ending 1 bar ago
+      const rsiDrop = rsiPrev - rsiNow;
+      if (rsiDrop >= 8) {
         score += 1;
         signals.rsiDiv = true;
-        vals.rsiDiv = `${rsiPrev.toFixed(1)}→${rsiNow.toFixed(1)} price↑`;  // diverging
+        vals.rsiDiv = `${rsiPrev.toFixed(1)}→${rsiNow.toFixed(1)} drop=${rsiDrop.toFixed(1)}`;
       } else {
-        vals.rsiDiv = priceNow > pricePrev
-          ? `${rsiPrev.toFixed(1)}→${rsiNow.toFixed(1)} (no div)`  // price up, RSI not diverging
-          : `price flat/dn`;
+        vals.rsiDiv = rsiDrop > 0
+          ? `${rsiPrev.toFixed(1)}→${rsiNow.toFixed(1)} drop=${rsiDrop.toFixed(1)}<8`
+          : `${rsiPrev.toFixed(1)}→${rsiNow.toFixed(1)} rising`;
       }
     } else {
-      vals.rsiDiv = `${n}c<12`;  // not enough candles yet
+      vals.rsiDiv = `${n}c<6`;  // need 6 candles (5 + prior 5 overlapping window)
     }
 
     // ── Signal 2: RVol Exhaustion ─────────────────────────────────────────
@@ -4716,11 +4716,12 @@ function computeExitPressureScore(pos, currentPrice, allPositions) {
       vals.rvolEx = `${hist.length}pts<13`;
     }
 
-    // ── Signal 3: CMF Negative (price-proxy MFM) ──────────────────────────
+    // ── Signal 3: CMF Negative (price-proxy MFM, MEME — Dec-3) ──────────────
     // MFM = ((close-low) - (high-close)) / (high-low); range [-1,+1].
-    // Bearish if average of last 5 candles < 0.
-    if (n >= 5) {
-      const cmfCandles = candles.slice(-5);
+    // MEME: 3-candle window (down from 5) — meme coins flip selling pressure in
+    // 3 minutes, a 5-candle lag misses the early exit signal entirely.
+    if (n >= 3) {
+      const cmfCandles = candles.slice(-3);
       let mfmSum = 0;
       let valid  = 0;
       for (const c of cmfCandles) {
@@ -4730,15 +4731,15 @@ function computeExitPressureScore(pos, currentPrice, allPositions) {
           valid++;
         }
       }
-      if (valid >= 3 && mfmSum / valid < 0) {
+      if (valid >= 2 && mfmSum / valid < 0) {
         score += 1;
         signals.cmf = true;
         vals.cmf = `${(mfmSum / valid).toFixed(3)}`;  // negative → money flowing out
       } else {
-        vals.cmf = valid >= 3 ? `+${(mfmSum / valid).toFixed(3)}` : `${valid}v<3`;
+        vals.cmf = valid >= 2 ? `+${(mfmSum / valid).toFixed(3)}` : `${valid}v<2`;
       }
     } else {
-      vals.cmf = `${n}c<5`;
+      vals.cmf = `${n}c<3`;
     }
 
     // ── Signal 4: Parabolic SAR flip ─────────────────────────────────────
@@ -8575,10 +8576,10 @@ async function monitorPositions() {
           //   EPS 4 → 3%  below current price (very tight — full reversal confirmed)
           // Math.max ensures SL only moves up (trailing behaviour).
           if (pos.epsGraceStart) updates.epsGraceStart = null;  // clear any legacy grace
-          const tightPct = epsScore >= 4 ? 0.97   // 3% below — near-exit tight
-                         : epsScore === 3 ? 0.95   // 5% below
-                         : epsScore === 2 ? 0.92   // 8% below
-                         :                  0.88;  // 12% below — first signal
+          const tightPct = epsScore >= 4 ? 0.985  // 1.5% below — near-exit (Dec-3: tightened from 3%)
+                         : epsScore === 3 ? 0.975  // 2.5% below (Dec-3: tightened from 5%)
+                         : epsScore === 2 ? 0.96   // 4% below   (Dec-3: tightened from 8%)
+                         :                  0.94;  // 6% below   (Dec-3: tightened from 12%)
           const epsSL = Math.max(price * tightPct, updates.currentSL ?? pos.currentSL ?? 0);
           if (epsSL > (updates.currentSL ?? pos.currentSL ?? 0) * 1.001) {
             updates.currentSL      = epsSL;
