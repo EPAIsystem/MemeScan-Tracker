@@ -2696,6 +2696,11 @@ async function logDiagnosticTrade(pos, exitPrice, exitReason, pnl) {
         if (!peakPx || !pos.entryPrice || pos.entryPrice <= 0) return null;
         return ((peakPx - pos.entryPrice) / pos.entryPrice) * 100;
       })(),
+      // Dec-3: EPS score at the moment of exit — key for loss analysis
+      // epsLastScore = last computed tick score; epsMaxScore = highest ever seen
+      // If epsAtExit is 0 and trade was a big loss → EPS failed to detect reversal
+      // If epsAtExit is 3–5 and trade was a loss → EPS caught it, check SL tightening thresholds
+      epsAtExit: pos.epsLastScore ?? pos.epsMaxScore ?? 0,
     };
     await db.collection('diagnostic_trades').add(record);
     invalidateDiagCache(); // new trade written — next read gets fresh data
@@ -3008,6 +3013,8 @@ async function generateDiagnosticReport(isFinalReport = false) {
     // ── 9b. EPS activity summary ─────────────────────────────────────────────
     // Shows how often the Exit Pressure Score fired, at what levels, and whether
     // EPS-influenced positions performed better or worse than uninfluenced ones.
+    // epsAtExit = score at the moment of exit (new Dec-3 field)
+    // epsMaxScore = highest score ever seen during position lifetime
     const epsHasData = closedOnly.some(t => typeof t.epsMaxScore === 'number');
     let epsSection = '';
     if (epsHasData) {
@@ -3025,6 +3032,27 @@ async function generateDiagnosticReport(isFinalReport = false) {
         return `  ${label}: *${arr.length}* trades | ${pct(wins, arr.length)} profit | avg ${avg(arr.map(t => t.gainPct))}%`;
       }
 
+      // epsAtExit loss breakdown: for losing trades, was EPS firing at exit?
+      // If epsAtExit=0 on a big loss → EPS blind, signals need tuning
+      // If epsAtExit≥3 on a big loss → EPS caught it, SL tighten thresholds may need work
+      const losersWithEpsAtExit = closedOnly.filter(t => t.gainPct < -5 && typeof t.epsAtExit === 'number');
+      let epsExitLossLines = '';
+      if (losersWithEpsAtExit.length >= 3) {
+        const lossEpsMiss  = losersWithEpsAtExit.filter(t => t.epsAtExit === 0);
+        const lossEpsWeak  = losersWithEpsAtExit.filter(t => t.epsAtExit >= 1 && t.epsAtExit <= 2);
+        const lossEpsCaught= losersWithEpsAtExit.filter(t => t.epsAtExit >= 3);
+        const missAvg  = lossEpsMiss.length   ? avg(lossEpsMiss.map(t => t.gainPct))   : null;
+        const weakAvg  = lossEpsWeak.length   ? avg(lossEpsWeak.map(t => t.gainPct))   : null;
+        const caughtAvg= lossEpsCaught.length ? avg(lossEpsCaught.map(t => t.gainPct)) : null;
+        const lossLines = [
+          `  📊 EPS-at-exit on losing trades (${losersWithEpsAtExit.length} with data):`,
+          lossEpsMiss.length   ? `    🔴 EPS=0 at exit — *${lossEpsMiss.length}* losses avg ${missAvg}% → EPS blind, signals need tuning` : null,
+          lossEpsWeak.length   ? `    🟡 EPS=1–2 at exit — *${lossEpsWeak.length}* losses avg ${weakAvg}% → partial signal, SL tighten not tight enough` : null,
+          lossEpsCaught.length ? `    🟢 EPS≥3 at exit — *${lossEpsCaught.length}* losses avg ${caughtAvg}% → EPS fired, review tighten/force thresholds` : null,
+        ].filter(Boolean).join('\n');
+        epsExitLossLines = '\n' + lossLines;
+      }
+
       const epsLines = [
         ``,
         `⚡ *EPS (Exit Pressure Score) Activity*`,
@@ -3035,6 +3063,7 @@ async function generateDiagnosticReport(isFinalReport = false) {
         epsTight.length ? epsLine('SL tightened by EPS (any score)', epsTight) : null,
         epsGrace.length ? epsLine('Grace period activated', epsGrace) : null,
         epsForce.length ? epsLine('Force-exited via EPS_EXIT', epsForce) : null,
+        epsExitLossLines || null,
       ].filter(Boolean).join('\n');
       epsSection = epsLines;
     }
@@ -3137,7 +3166,7 @@ async function generateDiagnosticReport(isFinalReport = false) {
         ['dex',      'Unsupported DEX'],
         ['age',      'Age gate'],
         ['mom',      'No momentum'],
-        ['hhhl',     'HH/HL pattern fail'],
+        ['hhhl',     'TA/EPS gate'],
         ['rsi',      'RSI gate'],
         ['noMatch',  'No strategy match'],
       ];
@@ -8494,7 +8523,8 @@ async function monitorPositions() {
             updates.epsTightened   = true;
             console.log(`[EPS] ⚡ ${pos.symbol} score=${epsScore}/5 → SL tightened to ${((1 - tightPct) * 100).toFixed(0)}% below price (${epsSL.toFixed(6)})`);
           }
-          updates.epsMaxScore = Math.max(epsScore, pos.epsMaxScore || 0);
+          updates.epsMaxScore  = Math.max(epsScore, pos.epsMaxScore || 0);
+          updates.epsLastScore = epsScore;  // current tick score — read at close for epsAtExit
         }
       } catch (epsErr) {
         console.error(`[EPS] ${pos.symbol} error:`, epsErr.message);
