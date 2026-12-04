@@ -7303,6 +7303,7 @@ async function _monitorPositionsInner() {
         const _gain90 = (_p90 - pos.entryPrice) / pos.entryPrice;
         if (_gain90 < 0.05) {
           closingNow.add(pos.id);
+          let _timeExitDone = false;
           try {
             const exitFill90 = pos.tradingMode === 'paper'
               ? simulateFillPrice(_p90, pos.size * pos.remaining, pos.liquidityAtEntry || 0, false)
@@ -7331,12 +7332,15 @@ async function _monitorPositionsInner() {
                 `${_result90.txHash ? `\n📡 [Tx](https://solscan.io/tx/${_result90.txHash})` : ''}`
               );
               console.log(`[TIME_EXIT] ${pos.symbol} held ${_holdStr90} at ${(_gain90 * 100).toFixed(1)}% — slot freed`);
+              _timeExitDone = true;
             }
           } catch (teErr) {
             console.error(`[TIME_EXIT] ${pos.symbol}:`, teErr.message);
             closingNow.delete(pos.id);
           }
-          continue;
+          // Only skip SL/TP checks if TIME_EXIT succeeded — on failure fall through
+          // so the SL can still fire as a safety net for the same tick.
+          if (_timeExitDone) continue;
         }
       }
     }
