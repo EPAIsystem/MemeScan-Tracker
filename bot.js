@@ -7292,6 +7292,55 @@ async function _monitorPositionsInner() {
       continue;
     }
 
+    // ── 90-MIN TIME EXIT — bleed protection (Dec-4) ───────────────────────────
+    // A position lingering > 90min below +5% blocks a slot a better coin could use.
+    // Dec-4 diagreport showed extended losers averaging -44% at 60+ minutes.
+    // Principle: free the slot; don't babysit a coin that hasn't moved in 90 min.
+    if (!closingNow.has(pos.id)) {
+      const _holdMs  = Date.now() - (pos.enteredAt || 0);
+      if (_holdMs > 90 * 60 * 1000) {
+        const _p90    = (priceCache.get(pos.address)?.price) || pos.entryPrice;
+        const _gain90 = (_p90 - pos.entryPrice) / pos.entryPrice;
+        if (_gain90 < 0.05) {
+          closingNow.add(pos.id);
+          try {
+            const exitFill90 = pos.tradingMode === 'paper'
+              ? simulateFillPrice(_p90, pos.size * pos.remaining, pos.liquidityAtEntry || 0, false)
+              : _p90;
+            const exitPnl90 = (exitFill90 - pos.entryPrice) / pos.entryPrice * pos.size * pos.remaining;
+            const pnl90     = (pos.pnl || 0) + exitPnl90;
+            const _result90 = await realClose(pos, exitFill90, 'TIME_EXIT', pnl90);
+            if (!_result90?.ok) { closingNow.delete(pos.id); }
+            else {
+              await updateDailyStats(exitPnl90, exitPnl90 > 0, isManual,
+                calcExitFeeUsd(pos, _p90, exitFill90, pos.remaining, _result90.exitImpactPct),
+                pos.strategyId ?? null);
+              enteredToday.delete(pos.address);
+              const _holdMin90 = Math.round(_holdMs / 60000);
+              const _holdStr90 = _holdMin90 >= 60
+                ? `${Math.floor(_holdMin90 / 60)}h ${_holdMin90 % 60}m`
+                : `${_holdMin90}m`;
+              await sendTelegram(
+                `⏰ *TIME EXIT — ${pos.symbol}*\n\n` +
+                `*${pos.strategyLabel}*\n` +
+                `🕐 Held ${_holdStr90} — still below +5%\n` +
+                `📥 Entry $${fmtPrice(pos.entryPrice)} → Exit $${fmtPrice(exitFill90)}\n` +
+                `📊 Gain: ${(_gain90 * 100).toFixed(1)}%\n` +
+                `${fmtTradeResult(pos.size, pnl90)}\n` +
+                `🔗 [Chart](${pos.dexUrl})` +
+                `${_result90.txHash ? `\n📡 [Tx](https://solscan.io/tx/${_result90.txHash})` : ''}`
+              );
+              console.log(`[TIME_EXIT] ${pos.symbol} held ${_holdStr90} at ${(_gain90 * 100).toFixed(1)}% — slot freed`);
+            }
+          } catch (teErr) {
+            console.error(`[TIME_EXIT] ${pos.symbol}:`, teErr.message);
+            closingNow.delete(pos.id);
+          }
+          continue;
+        }
+      }
+    }
+
     const { price, liq: currentLiq, vol: _monVol = 0, buys: _monBuys = 0, sells: _monSells = 0 } = priceCache.get(pos.address) || { price: null, liq: null, vol: 0, buys: 0, sells: 0 };
     if (!price || price <= 0) continue;
 
@@ -8596,30 +8645,68 @@ async function _monitorPositionsInner() {
           continue;  // skip updatePosition — position is closed
 
         } else if (epsScore >= 1) {
-          // ── EPS=1–4: GRADIENT SL TIGHTENING ────────────────────────────
-          // Each confirmed 1-min candle signal progressively tightens the SL.
-          // With 1-min candles, signals fire in 5–15 min — well before most SL hits.
-          // Grace period removed: the gradient IS the progressive response.
-          //   EPS 1 → 12% below current price (mild first warning, give room)
-          //   EPS 2 → 8%  below current price
-          //   EPS 3 → 5%  below current price (significant pressure)
-          //   EPS 4 → 3%  below current price (very tight — full reversal confirmed)
-          // Math.max ensures SL only moves up (trailing behaviour).
-          if (pos.epsGraceStart) updates.epsGraceStart = null;  // clear any legacy grace
-          const tightPct = epsScore >= 4 ? 0.985  // 1.5% below — near-exit (Dec-3: tightened from 3%)
-                         : epsScore === 3 ? 0.975  // 2.5% below (Dec-3: tightened from 5%)
-                         : epsScore === 2 ? 0.96   // 4% below   (Dec-3: tightened from 8%)
-                         :                  0.94;  // 6% below   (Dec-3: tightened from 12%)
-          const epsSL = Math.max(price * tightPct, updates.currentSL ?? pos.currentSL ?? 0);
-          if (epsSL > (updates.currentSL ?? pos.currentSL ?? 0) * 1.001) {
-            updates.currentSL      = epsSL;
-            updates.trailingActive = true;
-            updates.epsTightened   = true;
-            console.log(`[EPS] ⚡ ${pos.symbol} score=${epsScore}/5 → SL tightened to ${((1 - tightPct) * 100).toFixed(0)}% below price (${epsSL.toFixed(6)})`);
-          }
+          // ── EPS=1–4 + TA weighting: tighten, grace, or hold (Dec-4) ────
+          // TA > 3  → position has momentum, hold + keep EPS/SL monitoring
+          // TA 2-3  → moderate TA: 1-cycle (60s) grace before tightening
+          // TA 0-1  → no momentum, tighten SL immediately (gradient by EPS score)
+          // EPS score gradients (tightPct applied only when _tightenNow = true):
+          //   EPS 4 → 1.5% below price (near-exit, full reversal confirmed)
+          //   EPS 3 → 2.5% below price
+          //   EPS 2 → 4%   below price
+          //   EPS 1 → 6%   below price (mild first warning)
+          const _taPosStub = {
+            addr: pos.address, symbol: pos.symbol,
+            strategy: { id: pos.strategyId },
+            ageMinutes: (Date.now() - (pos.enteredAt || 0)) / 60000,
+            pairAddress: pos.pairAddress || '',
+            chain: pos.chain || 'solana',
+          };
+          const _taExit = await computeTAScore(_taPosStub).catch(() => 0);
+
           updates.epsMaxScore    = Math.max(epsScore, pos.epsMaxScore || 0);
-          updates.epsLastScore   = epsScore;    // current tick score — read at close for epsAtExit
-          updates.epsLastSignals = epsSignals;  // per-signal breakdown — read at close for epsSignalsAtExit
+          updates.epsLastScore   = epsScore;
+          updates.epsLastSignals = epsSignals;
+
+          let _tightenNow = false;
+
+          if (_taExit > 3) {
+            // Strong TA momentum — position has strength, hold + EPS monitoring only
+            if (pos.epsGraceStart) updates.epsGraceStart = null;
+            console.log(`[EPS] ✋ ${pos.symbol} EPS=${epsScore} TA=${_taExit} strong — position held, monitoring`);
+          } else if (_taExit >= 2) {
+            // Moderate TA (2-3) — 1-cycle grace, then tighten if EPS still active
+            if (!pos.epsGraceStart) {
+              updates.epsGraceStart = new Date().toISOString();
+              console.log(`[EPS] ⏳ ${pos.symbol} EPS=${epsScore} TA=${_taExit} — grace period started`);
+            } else {
+              const _graceMs = Date.now() - new Date(pos.epsGraceStart).getTime();
+              if (_graceMs >= 60 * 1000) {
+                updates.epsGraceStart = null;
+                console.log(`[EPS] ⚡ ${pos.symbol} EPS=${epsScore} TA=${_taExit} grace expired — tightening`);
+                _tightenNow = true;
+              } else {
+                console.log(`[EPS] ⏳ ${pos.symbol} EPS=${epsScore} TA=${_taExit} grace ${Math.round(_graceMs/1000)}s — holding`);
+              }
+            }
+          } else {
+            // Weak/no TA (0-1) — no momentum to defend, tighten immediately
+            if (pos.epsGraceStart) updates.epsGraceStart = null;
+            _tightenNow = true;
+          }
+
+          if (_tightenNow) {
+            const tightPct = epsScore >= 4 ? 0.985
+                           : epsScore === 3 ? 0.975
+                           : epsScore === 2 ? 0.96
+                           :                  0.94;
+            const epsSL = Math.max(price * tightPct, updates.currentSL ?? pos.currentSL ?? 0);
+            if (epsSL > (updates.currentSL ?? pos.currentSL ?? 0) * 1.001) {
+              updates.currentSL      = epsSL;
+              updates.trailingActive = true;
+              updates.epsTightened   = true;
+              console.log(`[EPS] ⚡ ${pos.symbol} EPS=${epsScore} TA=${_taExit} → SL ${((1 - tightPct) * 100).toFixed(0)}% below price (${epsSL.toFixed(6)})`);
+            }
+          }
         }
       } catch (epsErr) {
         console.error(`[EPS] ${pos.symbol} error:`, epsErr.message);
@@ -9229,21 +9316,32 @@ async function scanForEntries() {
           continue;
         }
 
-        // Even with a strong TA score, if the coin already shows ≥3 bearish
-        // exhaustion signals (RSI divergence, RVol exhaustion, CMF negative,
-        // SAR flip), entering now means buying into an already-reversing move.
-        // Correlation defense is excluded at entry (no position exists yet).
-        // We pass an empty array for allPositions to skip that signal naturally.
+        // ── EPS at entry: ANY bearish signal = no entry (Dec-4: lowered from ≥3 to ≥1) ──
+        // For re-entries (coins in priceHistory): full 5-signal EPS fires.
+        // For new coins: EPS=0 by default (no history yet) → scan-data check below.
+        // Principle: never buy into a coin showing ANY sign of weakness.
         {
           const _epsEntryStub  = { addr: result.addr, symbol: result.symbol, entryTime: null };
           const { score: _epsEntryScore } = computeExitPressureScore(_epsEntryStub, result.price || 0, []);
-          if (_epsEntryScore >= 3) {
-            console.log(`[EPS-GATE] ❌ ${result.symbol} EPS=${_epsEntryScore}/4 bearish signals at entry — exhaustion/reversal, skipped`);
+          if (_epsEntryScore >= 1) {
+            console.log(`[EPS-GATE] ❌ ${result.symbol} EPS=${_epsEntryScore}/5 bearish signal at entry — skipped`);
             gateStats.hhhl++;
             continue;
           }
-          if (_epsEntryScore >= 1) {
-            console.log(`[EPS-GATE] ⚠️ ${result.symbol} EPS=${_epsEntryScore}/4 at entry — proceeding with caution`);
+          // ── Scan-data momentum check for new coins without price history ──
+          // EPS returns 0 for brand-new coins (no priceHistory yet).
+          // Use DexScreener priceChange fields from the scan result as a proxy gate.
+          const _entryM5 = result.m5Ch  ?? 0;
+          const _entryH1 = result.ch1   ?? 0;
+          if (_entryM5 < -3) {
+            console.log(`[MOM-GATE] ❌ ${result.symbol} m5=${_entryM5.toFixed(1)}% — price falling at entry, skipped`);
+            gateStats.hhhl++;
+            continue;
+          }
+          if (_entryH1 < -15 && _entryM5 < 0) {
+            console.log(`[MOM-GATE] ❌ ${result.symbol} h1=${_entryH1.toFixed(1)}% m5=${_entryM5.toFixed(1)}% — hourly decline + falling, skipped`);
+            gateStats.hhhl++;
+            continue;
           }
         }
 
