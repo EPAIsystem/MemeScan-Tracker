@@ -285,6 +285,7 @@ header {
 .cat-badge.bounce  { color: #66bb6a; background: rgba(102,187,106,0.15); }
 .cat-badge.recovery{ color: #ba68c8; background: rgba(186,104,200,0.15); }
 .cat-badge.zn      { color: #ffd700; background: rgba(255,215,0,0.15); }  /* Dec-5: ZN Zone */
+.cat-badge.w1      { color: #a0cfff; background: rgba(160,207,255,0.15); } /* Dec-5: W1 Wide-1 */
 .cat-badge.manual  { color: var(--fg2); background: var(--bg3); }
 .pos-score { font-family: var(--mono); font-size: 10px; color: var(--fg3); margin-top: 4px; }
 .pos-age   { font-size: 11px; color: var(--yellow); font-weight: 600; margin-top: 3px; letter-spacing: 0.02em; }
@@ -961,6 +962,7 @@ function getBadgeClass(strategyId) {
     case 2:  return 'surge';
     case 3:  return 'recovery';
     case 5:  return 'zn';    // Dec-5: ZN Zone
+    case 6:  return 'w1';    // Dec-5: W1 Wide-1
     default: return 'manual';
   }
 }

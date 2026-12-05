@@ -293,7 +293,7 @@ const gateSessionStats = { total:0, chain:0, liqFloor:0, price:0, honey:0, txns:
 // LP gate stats — per 20-scan period
 const lpPeriodStats   = { checked:0, passed:0, failRisk:0, failLiq:0, failRatio:0, rcFail:0 };
 // Strategy distribution — how many matched each strategy per period
-const stratPeriodStats = { bb:0, am:0, sc:0, or:0, ps:0, zn:0 };
+const stratPeriodStats = { bb:0, am:0, sc:0, or:0, ps:0, zn:0, w1:0 };
 // Gate simulation accumulator — per-filter independent rejection counts.
 // Runs on ALL coins regardless of bypass flags (pure diagnostic — no early return).
 const gateSimStats = {
@@ -547,6 +547,22 @@ const STRATEGIES = [
     tp2x: 2.00,
     tp3x: 4.00,
     slx: 0.90,   // fallback slx if ATR unavailable; ATR path is primary
+    initialTrailPct: 18,
+    usePartialProfit: true,
+  },
+  {
+    // ── W1: Wide-1 (Dec-5) — data collection leg ─────────────────────────
+    // No liq or age bounds — loose EPS/TA gates — catches overflow from ZN zone.
+    // Name: placeholder only — rename to locked strategy after diagnostic report.
+    // All TP/SL/trail identical to ZN for clean comparison.
+    id: 6,
+    label: '🔭 W1',
+    maxSlots: 20,
+    desc: 'W1 Wide-1 — no liq/age bounds — loose EPS/TA — data collection',
+    tp1x: 1.50,
+    tp2x: 2.00,
+    tp3x: 4.00,
+    slx: 0.90,
     initialTrailPct: 18,
     usePartialProfit: true,
   },
@@ -839,25 +855,43 @@ function detectStrategy(pair, openStrategies) {
   };
 
   // ── ZN ZONE STRATEGY (Dec-5) ─────────────────────────────────────────────
-  // Single precision entry: liq 10k–25k AND age <2h.
-  // Scores on momentum quality; all pre-entry quality gates remain active upstream.
+  // Single precision entry: liq 10k–25k AND age <2h. LOCKED — zone enforced here.
+  // Coins outside ZN's zone fall through to W1 (id=6) for data collection.
   const ZN = STRATEGIES.find(s => s.id === 5);
-  if (!ZN) return rej('noMatch');
-  if (!openStrategies.some(s => s.id === 5)) return rej('noMatch');
-  if (liq < 10000 || liq > 25000) return rej('noMatch');
-  if (ageMinutes >= 120) return rej('noMatch');
+  if (ZN && openStrategies.some(s => s.id === 5) &&
+      liq >= 10000 && liq <= 25000 && ageMinutes < 120) {
+    let znScore = 50;
+    znScore += Math.min(15, m5Txns);                              // activity (up to +15)
+    if (m5Ch > 5)        znScore += 15; else if (m5Ch > 2) znScore += 8;   // m5 momentum
+    if (buyPct > 65)     znScore += 15; else if (buyPct > 55) znScore += 8; // buyer dominance
+    if (ch1 !== null) { if (ch1 > 10) znScore += 10; else if (ch1 > 3) znScore += 5; } // h1 trend
+    if (ageMinutes < 60) znScore += 10;                           // very fresh bonus
+    if (mcSweetSpot)     znScore += 8;                            // mcap sweet spot
+    if (volMcap > 1)     znScore += 8; else if (volMcap > 0.4) znScore += 4; // vol/mcap ratio
+    znScore = Math.max(0, Math.min(100, Math.round(znScore)));
+    return { ...base, strategy: ZN, score: znScore };
+  }
 
-  let znScore = 50;
-  znScore += Math.min(15, m5Txns);                              // activity (up to +15)
-  if (m5Ch > 5)        znScore += 15; else if (m5Ch > 2) znScore += 8;   // m5 momentum
-  if (buyPct > 65)     znScore += 15; else if (buyPct > 55) znScore += 8; // buyer dominance
-  if (ch1 !== null) { if (ch1 > 10) znScore += 10; else if (ch1 > 3) znScore += 5; } // h1 trend
-  if (ageMinutes < 60) znScore += 10;                           // very fresh bonus
-  if (mcSweetSpot)     znScore += 8;                            // mcap sweet spot
-  if (volMcap > 1)     znScore += 8; else if (volMcap > 0.4) znScore += 4; // vol/mcap ratio
-  znScore = Math.max(0, Math.min(100, Math.round(znScore)));
+  // ── W1 WIDE-1 STRATEGY (Dec-5) — data collection ─────────────────────────
+  // No liq or age bounds. Catches everything outside ZN's zone.
+  // Loose gates (EPS<2, TA≥4 std / TA≥2 young) enforced upstream in scan loop.
+  // Name locked after diagnostic report; TP/SL identical to ZN for clean compare.
+  const W1 = STRATEGIES.find(s => s.id === 6);
+  if (!W1) return rej('noMatch');
+  if (!openStrategies.some(s => s.id === 6)) return rej('noMatch');
 
-  return { ...base, strategy: ZN, score: znScore };
+  let w1Score = 50;
+  w1Score += Math.min(15, m5Txns);                              // activity (up to +15)
+  if (m5Ch > 5)        w1Score += 15; else if (m5Ch > 2) w1Score += 8;   // m5 momentum
+  if (buyPct > 65)     w1Score += 15; else if (buyPct > 55) w1Score += 8; // buyer dominance
+  if (ch1 !== null) { if (ch1 > 10) w1Score += 10; else if (ch1 > 3) w1Score += 5; } // h1 trend
+  if (mcSweetSpot)     w1Score += 8;                            // mcap sweet spot
+  if (volMcap > 1)     w1Score += 8; else if (volMcap > 0.4) w1Score += 4; // vol/mcap ratio
+  // Age bonus: wider range than ZN since no age bound
+  if (ageMinutes < 60)       w1Score += 10;
+  else if (ageMinutes < 120) w1Score += 5;
+  w1Score = Math.max(0, Math.min(100, Math.round(w1Score)));
+  return { ...base, strategy: W1, score: w1Score };
 
   // ── LEGACY STRATEGY LOOP (disabled Dec-5 — replaced by ZN Zone) ───────────
   // Kept below for reference; never reached.
@@ -2981,7 +3015,7 @@ async function generateDiagnosticReport(isFinalReport = false) {
     const taByAgeSection = '';
 
     // ── 8. Per-strategy breakdown ─────────────────────────────────────────────
-    const stratLabels = { 0:'📉 BB', 1:'⚡ AM', 2:'🚀 SC', 3:'📈 OR', 4:'🎯 PS', 5:'🎯 ZN' };
+    const stratLabels = { 0:'📉 BB', 1:'⚡ AM', 2:'🚀 SC', 3:'📈 OR', 4:'🎯 PS', 5:'🎯 ZN', 6:'🔭 W1' };
     const stratG = {};
     trades.forEach(t => {
       const id = t.strategyId ?? 'unknown';
@@ -4585,13 +4619,15 @@ function computeTATrendScore(addr, ageMinutes, result) {
     let entryMode  = 'blocked';
 
     if (n <= 4) {
-      // Young: total ≥ 3, dir ≥ 2, str ≥ 1
-      if (totalScore >= 3 && directionScore >= 2 && strengthScore >= 1) {
+      // Young: Dec-5: total ≥ 2 (was 3), dir ≥ 1 (was 2), str ≥ 1 — 20% looser for W1
+      // ZN strict gate (totalScore ≥ 3, dir ≥ 2) enforced per-strategy in scan loop.
+      if (totalScore >= 2 && directionScore >= 1 && strengthScore >= 1) {
         canEnter = true; entryMode = 'young';
       }
     } else {
-      // Standard / Full: total ≥ 5, dir ≥ 2, str ≥ 2
-      if (totalScore >= 5 && directionScore >= 2 && strengthScore >= 2) {
+      // Standard / Full: Dec-5: total ≥ 4 (was 5), str ≥ 1 (was 2) — 20% looser for W1
+      // ZN strict gate (totalScore ≥ 5, str ≥ 2) enforced per-strategy in scan loop.
+      if (totalScore >= 4 && directionScore >= 2 && strengthScore >= 1) {
         canEnter = true; entryMode = n >= 15 ? 'full' : 'standard';
       }
     }
@@ -9249,6 +9285,21 @@ async function scanForEntries() {
         console.log(`[TA-GATE] ✅ ${result.symbol} dir:${taState.directionScore}/str:${taState.strengthScore}=${taState.totalScore} [${taState.entryMode}] atr:${taState.atr?.toFixed(8) ?? 'n/a'} | ema:${taState.details.ema} macd:${taState.details.macd} slope:${taState.details.linSlope} obv:${taState.details.obv} rsi:${taState.details.rsi}`);
         coinSwingState.set(result.addr, { ...taState, updatedAt: Date.now() });
 
+        // ── ZN STRICT TA GATE (Dec-5) ─────────────────────────────────────────
+        // Global TA gate lowered 20% for W1 (id=6). ZN stays locked at original
+        // thresholds: standard total≥5 str≥2, young total≥3 dir≥2.
+        if (result.strategy.id === 5) {
+          const _znYoung = taState.entryMode === 'young';
+          const _znMinTotal = _znYoung ? 3 : 5;
+          const _znMinStr   = _znYoung ? 1 : 2;
+          const _znMinDir   = 2; // unchanged
+          if (taState.totalScore < _znMinTotal || taState.strengthScore < _znMinStr || taState.directionScore < _znMinDir) {
+            console.log(`[ZN-TA] ❌ ${result.symbol} TA ${taState.totalScore}(dir:${taState.directionScore}/str:${taState.strengthScore}) < ZN minimum ${_znMinTotal}(dir:${_znMinDir}/str:${_znMinStr}) — skipped`);
+            gateStats.hhhl++;
+            continue;
+          }
+        }
+
         // ── 15-MIN RE-ENTRY WINDOW: elevated TA score check ──────────────────
         // Coins with an active loss_sl_pending block must rescore at originalScore+1.
         // Coins that pass are cleared and allowed to re-enter; those that fail stay
@@ -9289,15 +9340,21 @@ async function scanForEntries() {
           continue;
         }
 
-        // ── EPS at entry: ANY bearish signal = no entry (Dec-4: lowered from ≥3 to ≥1) ──
-        // For re-entries (coins in priceHistory): full 5-signal EPS fires.
-        // For new coins: EPS=0 by default (no history yet) → scan-data check below.
-        // Principle: never buy into a coin showing ANY sign of weakness.
+        // ── EPS at entry (Dec-5: global gate raised to ≥2 — EPS=1 flows to W1) ──
+        // ZN stays strict (EPS=0 required) — enforced below after global gate.
+        // W1 (id=6) accepts EPS=0 and EPS=1; both are blocked at ≥2.
+        // For new coins: EPS=0 by default (no priceHistory yet) → scan-data check below.
         {
           const _epsEntryStub  = { addr: result.addr, symbol: result.symbol, entryTime: null };
           const { score: _epsEntryScore } = computeExitPressureScore(_epsEntryStub, result.price || 0, []);
-          if (_epsEntryScore >= 1) {
+          if (_epsEntryScore >= 2) {
             console.log(`[EPS-GATE] ❌ ${result.symbol} EPS=${_epsEntryScore}/5 bearish signal at entry — skipped`);
+            gateStats.hhhl++;
+            continue;
+          }
+          // ZN strict: EPS must be 0 (global gate lowered to ≥2 for W1 — Dec-5)
+          if (result.strategy.id === 5 && _epsEntryScore >= 1) {
+            console.log(`[ZN-EPS] ❌ ${result.symbol} EPS=${_epsEntryScore} — ZN requires EPS=0 — skipped`);
             gateStats.hhhl++;
             continue;
           }
@@ -9319,7 +9376,7 @@ async function scanForEntries() {
         }
 
         // Track strategy distribution for period stats
-        const _stratKeys = ['bb','am','sc','or','ps','zn'];  // Dec-5: added zn at index 5
+        const _stratKeys = ['bb','am','sc','or','ps','zn','w1'];  // Dec-5: zn idx5, w1 idx6
         const _sk = _stratKeys[result.strategy.id];
         if (_sk !== undefined) stratPeriodStats[_sk]++;
         matches.push(result);
