@@ -7574,7 +7574,7 @@ async function _monitorPositionsInner() {
     // Only write when price moved ≥ 0.5% to limit Firestore writes.
     // Nov-19: skip in diagnostic mode — no dashboard watching, and 100 slots × every scan burns quota fast.
     const lastStored = pos.currentPrice || 0;
-    if (!diagnosticMode && (!lastStored || Math.abs(price - lastStored) / lastStored > 0.005)) {
+    if (!diagnosticMode && (!lastStored || Math.abs(price - lastStored) / lastStored > 0.02)) { // Dec-5: 0.5%→2% — reduce Firestore writes
       pos.currentPrice = price; // patch cache immediately
       await updatePosition(pos.id, { currentPrice: price, priceUpdatedAt: Date.now() });
     }
@@ -8014,9 +8014,13 @@ async function _monitorPositionsInner() {
           const trailFloor = Math.max(0, (peakPx * 0.95 - pos.entryPrice) / pos.entryPrice * pos.size);
           if (trailFloor > (activeFloor || 0)) {
             const wasInactive      = !pos.preTrailActive;
+            const floorIncrease    = trailFloor - (activeFloor || 0);
             activeFloor            = trailFloor;
-            updates.activeFloor    = trailFloor;
-            pos.activeFloor        = trailFloor;
+            pos.activeFloor        = trailFloor; // always update in-memory for exit check
+            // Only write to Firestore on first activation OR ≥1% posSize increment — Dec-5 write throttle
+            if (wasInactive || floorIncrease >= pos.size * 0.01) {
+              updates.activeFloor  = trailFloor;
+            }
             if (wasInactive) {
               updates.preTrailActive = true;
               pos.preTrailActive     = true;
@@ -8628,9 +8632,13 @@ async function _monitorPositionsInner() {
           };
           const _taExit = await computeTAScore(_taPosStub).catch(() => 0);
 
-          updates.epsMaxScore    = Math.max(epsScore, pos.epsMaxScore || 0);
-          updates.epsLastScore   = epsScore;
-          updates.epsLastSignals = epsSignals;
+          // Dec-5: only write EPS to Firestore when score changes — prevents writes every 500ms
+          const _newEpsMax = Math.max(epsScore, pos.epsMaxScore || 0);
+          if (_newEpsMax !== pos.epsMaxScore) updates.epsMaxScore = _newEpsMax;
+          if (epsScore !== pos.epsLastScore) {
+            updates.epsLastScore   = epsScore;
+            updates.epsLastSignals = epsSignals;
+          }
 
           let _tightenNow = false;
 
