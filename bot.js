@@ -293,7 +293,7 @@ const gateSessionStats = { total:0, chain:0, liqFloor:0, price:0, honey:0, txns:
 // LP gate stats — per 20-scan period
 const lpPeriodStats   = { checked:0, passed:0, failRisk:0, failLiq:0, failRatio:0, rcFail:0 };
 // Strategy distribution — how many matched each strategy per period
-const stratPeriodStats = { bb:0, am:0, sc:0, or:0, ps:0 };
+const stratPeriodStats = { bb:0, am:0, sc:0, or:0, ps:0, zn:0 };
 // Gate simulation accumulator — per-filter independent rejection counts.
 // Runs on ALL coins regardless of bypass flags (pure diagnostic — no early return).
 const gateSimStats = {
@@ -531,6 +531,25 @@ const STRATEGIES = [
     //   at 4× (300% gain): profit halving — sell 50% of remaining
     initialTrailPct: 40,  // used for display only; actual trail managed in monitor
   },
+  {
+    // ── ZN ZONE — Dec-5 ──────────────────────────────────────────────────────
+    // Single precision entry: liq 10k–25k AND age <2h.
+    // All quality gates (EPS, TA, honeypot, anti-manip, DEX, activity, dead-coin,
+    // young-coin) are inherited from the global pre-entry pipeline — nothing removed.
+    // SL tightened vs prior strategies: ATR 1.5×/1.0×, entrySLPct 10%.
+    id: 5,
+    label: '🎯 ZN',
+    maxSlots: 20,
+    desc: 'ZN Zone — liq $10k–$25k AND age <2h — all quality gates active',
+    // Entry bounds enforced in detectStrategy(); no per-field checks needed here.
+    // ── TP / SL ──
+    tp1x: 1.50,  // TP1 at +50% (entrySLPct / tp1GainPct used from getTierConfig)
+    tp2x: 2.00,
+    tp3x: 4.00,
+    slx: 0.90,   // fallback slx if ATR unavailable; ATR path is primary
+    initialTrailPct: 18,
+    usePartialProfit: true,
+  },
 ];
 
 // ── UNIVERSAL PROGRESSIVE TRAILING SL ────────────────────────────────────────
@@ -579,7 +598,7 @@ function getMoonBagSL(gainFromEntry) {
 function getTierConfig(tier) {
   const cfgs = {
     1: { // Micro: $20–$50
-      entrySLPct: 15, tp1GainPct: 50, tp2GainPct: 200,  // Nov-26: 50→20% SL | Nov-28: 20→15% (RSI/MACD gate earns tighter SL)
+      entrySLPct: 10, tp1GainPct: 50, tp2GainPct: 200,  // Nov-26: 50→20% SL | Nov-28: 20→15% | Dec-5: 15→10% (ZN tighter SL)
       milestones: [
         { gainPct: 0.50, trailPct: 0.30 }, // TP1 trigger  → floor = 35% of posSize
         { gainPct: 0.80, trailPct: 0.25 }, //              → floor = 60% of posSize
@@ -589,7 +608,7 @@ function getTierConfig(tier) {
       ],
     },
     2: { // Small: $50–$200
-      entrySLPct: 15, tp1GainPct: 40, tp2GainPct: 150,  // Nov-26: 40→20% SL | Nov-28: 20→15%
+      entrySLPct: 10, tp1GainPct: 40, tp2GainPct: 150,  // Nov-26: 40→20% SL | Nov-28: 20→15% | Dec-5: 15→10%
       milestones: [
         { gainPct: 0.40, trailPct: 0.30 }, // TP1 trigger  → floor = 28% of posSize
         { gainPct: 0.65, trailPct: 0.25 }, //              → floor = 48.75% of posSize
@@ -819,8 +838,31 @@ function detectStrategy(pair, openStrategies) {
     pairAddress: pair.pairAddress || '', // pair/pool address — used by GeckoTerminal OHLCV fetch
   };
 
+  // ── ZN ZONE STRATEGY (Dec-5) ─────────────────────────────────────────────
+  // Single precision entry: liq 10k–25k AND age <2h.
+  // Scores on momentum quality; all pre-entry quality gates remain active upstream.
+  const ZN = STRATEGIES.find(s => s.id === 5);
+  if (!ZN) return rej('noMatch');
+  if (!openStrategies.some(s => s.id === 5)) return rej('noMatch');
+  if (liq < 10000 || liq > 25000) return rej('noMatch');
+  if (ageMinutes >= 120) return rej('noMatch');
+
+  let znScore = 50;
+  znScore += Math.min(15, m5Txns);                              // activity (up to +15)
+  if (m5Ch > 5)        znScore += 15; else if (m5Ch > 2) znScore += 8;   // m5 momentum
+  if (buyPct > 65)     znScore += 15; else if (buyPct > 55) znScore += 8; // buyer dominance
+  if (ch1 !== null) { if (ch1 > 10) znScore += 10; else if (ch1 > 3) znScore += 5; } // h1 trend
+  if (ageMinutes < 60) znScore += 10;                           // very fresh bonus
+  if (mcSweetSpot)     znScore += 8;                            // mcap sweet spot
+  if (volMcap > 1)     znScore += 8; else if (volMcap > 0.4) znScore += 4; // vol/mcap ratio
+  znScore = Math.max(0, Math.min(100, Math.round(znScore)));
+
+  return { ...base, strategy: ZN, score: znScore };
+
+  // ── LEGACY STRATEGY LOOP (disabled Dec-5 — replaced by ZN Zone) ───────────
+  // Kept below for reference; never reached.
   // Try each open strategy, return first match with highest confidence
-  const matches = [];
+  const matches = []; // eslint-disable-line no-unreachable
 
   for (const s of openStrategies) {
     if (s.disabled) continue; // Nov-18: skip strategies disabled in STRATEGIES definition
@@ -2151,7 +2193,7 @@ async function enterPosition(coin, overrides = {}) {
     const _taSwing  = coinSwingState.get(coin.addr);
     const _atrEntry = _taSwing?.atr;
     if (_atrEntry && _atrEntry > 0) {
-      const _mult  = (_taSwing.totalScore >= 7) ? 2.0 : 1.5;
+      const _mult  = (_taSwing.totalScore >= 7) ? 1.5 : 1.0;  // Dec-5: tightened 2.0/1.5→1.5/1.0 for ZN SL
       const _atrSL = effectiveEntry - _mult * _atrEntry;
       if (_atrSL > 0 && _atrSL > fixedFloor) {
         swingSL = _atrSL;
@@ -2939,7 +2981,7 @@ async function generateDiagnosticReport(isFinalReport = false) {
     const taByAgeSection = '';
 
     // ── 8. Per-strategy breakdown ─────────────────────────────────────────────
-    const stratLabels = { 0:'📉 BB', 1:'⚡ AM', 2:'🚀 SC', 3:'📈 OR', 4:'🎯 PS' };
+    const stratLabels = { 0:'📉 BB', 1:'⚡ AM', 2:'🚀 SC', 3:'📈 OR', 4:'🎯 PS', 5:'🎯 ZN' };
     const stratG = {};
     trades.forEach(t => {
       const id = t.strategyId ?? 'unknown';
@@ -7353,7 +7395,7 @@ async function _monitorPositionsInner() {
     // 30% of peak liq). Once peak is set it only goes up — acts like a trailing stop
     // loss but for liquidity. High-liq coins get a proportionally higher safety floor,
     // protecting against slippage that grows as pool depth shrinks.
-    // PumpSwap coins keep the 4-min graduation grace window (migration, not rug).
+    // Dec-5: grace window removed — all DEXes exit immediately on liq drain.
     if (currentLiq !== null) {
       const _prevPeak = posPeakLiq.get(pos.id) ?? currentLiq;
       const _newPeak  = Math.max(_prevPeak, currentLiq);
@@ -7367,59 +7409,10 @@ async function _monitorPositionsInner() {
     const _peakLiq       = posPeakLiq.get(pos.id) ?? currentLiq ?? 0;
     const _liqExitFloor  = Math.max(2500, _peakLiq * 0.30);
     if (currentLiq !== null && currentLiq < _liqExitFloor && !closingNow.has(pos.id)) {
-      if (pos.isUngraduated) {
-        // ── PumpSwap: apply graduation grace window ──────────────────────────
-        const _now     = Date.now();
-        const _prevLiq = posLastLiq.get(pos.id) ?? currentLiq;
-        if (!graduationGrace.has(pos.id) && _prevLiq >= 2500) {
-          // Sudden drop from healthy liq — may be a graduation migration, not a rug
-          const _expiresAt = _now + 4 * 60 * 1000;
-          graduationGrace.set(pos.id, _expiresAt);
-          console.log(`[GRAD] ${pos.symbol}: liq collapsed $${_prevLiq.toFixed(0)}→$${currentLiq < 1 ? '<1' : currentLiq.toFixed(0)} (floor=$${_liqExitFloor.toFixed(0)}) — 4-min grace started`);
-          const _suspGainPct = ((price - pos.entryPrice) / pos.entryPrice * 100).toFixed(1);
-          const _suspSign    = parseFloat(_suspGainPct) >= 0 ? '+' : '';
-          await sendTelegram(
-            `⏳ *GRADUATION SUSPECTED — ${pos.symbol}*\n\n` +
-            `💧 Liq collapsed to $${currentLiq < 1 ? '<1' : currentLiq.toFixed(0)} (peak: $${_peakLiq.toFixed(0)}, floor: $${_liqExitFloor.toFixed(0)}) — PumpSwap→Raydium migration possible\n` +
-            `📊 Position now: *${_suspSign}${_suspGainPct}%*\n` +
-            `⏱️ Holding 4-min grace window\n` +
-            `🔗 [Chart](${pos.dexUrl})`
-          ).catch(() => {});
-          // Fall through — normal SL/TP processing continues during grace
-        } else if (graduationGrace.has(pos.id) && _now < graduationGrace.get(pos.id)) {
-          // Grace active, not expired — keep watching; fall through to normal processing
-        } else {
-          // Grace expired and liq still < $2,500 — real rug confirmed, exit now
-          graduationGrace.delete(pos.id);
-          closingNow.add(pos.id);
-          try {
-            const exitFillPrice = pos.tradingMode === 'paper'
-              ? simulateFillPrice(price, pos.size * pos.remaining, currentLiq, false)
-              : price;
-            const exitPnL = (exitFillPrice - pos.entryPrice) / pos.entryPrice * pos.size * pos.remaining;
-            const pnl     = (pos.pnl || 0) + exitPnL;
-            const _result = await realClose(pos, exitFillPrice, 'LIQ_DRAINED', pnl);
-            if (!_result?.ok) continue;
-            await updateDailyStats(exitPnL, exitPnL > 0, !!pos.isManual, calcExitFeeUsd(pos, price, exitFillPrice, pos.remaining, _result.exitImpactPct), pos.strategyId ?? null);
-            await sendTelegram(
-              `⚠️ *LIQ DRAINED — EMERGENCY EXIT*\n\n` +
-              `*${pos.symbol}* ${pos.strategyLabel}\n` +
-              `💧 Liq $${currentLiq < 1 ? '<1' : currentLiq.toFixed(0)} hit trailing floor $${_liqExitFloor.toFixed(0)} (peak: $${_peakLiq.toFixed(0)}) — rug pull confirmed\n` +
-              `⏱️ 4-min grace window expired — not a graduation\n` +
-              `📥 Entry: $${fmtPrice(pos.entryPrice)} → Exit: $${fmtPrice(exitFillPrice)}\n` +
-              `${fmtTradeResult(pos.size, pnl)}\n🔗 [Chart](${pos.dexUrl})` +
-              `${_result.txHash ? `\n📡 [Tx](https://solscan.io/tx/${_result.txHash})` : ''}`
-            );
-            enteredToday.delete(pos.address);
-            console.log(`[BOT] LIQ_DRAINED(post-grace) ${pos.symbol}: liq=$${currentLiq?.toFixed(0)}`);
-          } catch(e) {
-            console.error(`[BOT] LIQ_DRAINED close failed for ${pos.symbol}:`, e);
-            closingNow.delete(pos.id);
-          }
-          continue;
-        }
-      } else {
-        // ── Raydium / Meteora / Orca: fully settled — exit immediately ───────
+      {
+        // ── Dec-5: ALL DEXes exit immediately on liq drain ───────────────────
+        // Grace window removed — PumpSwap treated same as Raydium.
+        // If a real graduation happens the coin re-enters on the next scan.
         closingNow.add(pos.id);
         try {
           const exitFillPrice = pos.tradingMode === 'paper'
@@ -7447,42 +7440,7 @@ async function _monitorPositionsInner() {
         continue;
       }
     }
-    // Nov-24: Graduation confirmed when liq recovers during grace window.
-    // Exit at the new Raydium price with GRADUATED label (Option 1 — don't follow to Raydium).
-    if (graduationGrace.has(pos.id) && currentLiq !== null && currentLiq >= 2500) {
-      graduationGrace.delete(pos.id);
-      console.log(`[GRAD] ${pos.symbol}: liq recovered to $${currentLiq.toFixed(0)} — graduation confirmed, closing`);
-      if (!closingNow.has(pos.id)) {
-        closingNow.add(pos.id);
-        try {
-          const gradFill = pos.tradingMode === 'paper'
-            ? simulateFillPrice(price, pos.size * pos.remaining, currentLiq, false)
-            : price;
-          const gradPnl  = (gradFill - pos.entryPrice) / pos.entryPrice * pos.size * pos.remaining;
-          const pnl      = (pos.pnl || 0) + gradPnl;
-          const _result  = await realClose(pos, gradFill, 'GRADUATED', pnl);
-          if (_result?.ok) {
-            await updateDailyStats(gradPnl, gradPnl > 0, false, calcExitFeeUsd(pos, price, gradFill, pos.remaining, _result.exitImpactPct), pos.strategyId ?? null);
-            const gradGainPct = ((gradFill - pos.entryPrice) / pos.entryPrice * 100).toFixed(1);
-            const gradSign    = parseFloat(gradGainPct) >= 0 ? '+' : '';
-            await sendTelegram(
-              `🎓 *GRADUATED — POSITION CLOSED*\n\n` +
-              `*${pos.symbol}* ${pos.strategyLabel}\n` +
-              `✅ Bonding curve complete — migrated to Raydium\n` +
-              `📥 Entry: $${fmtPrice(pos.entryPrice)} → Exit: $${fmtPrice(gradFill)}\n` +
-              `💰 P&L: *${gradSign}${gradGainPct}%*\n` +
-              `${fmtTradeResult(pos.size, pnl)}\n🔗 [Chart](${pos.dexUrl})` +
-              `${_result.txHash ? `\n📡 [Tx](https://solscan.io/tx/${_result.txHash})` : ''}`
-            );
-            enteredToday.delete(pos.address);
-          }
-        } catch(e) {
-          console.error(`[GRAD] Exit failed for ${pos.symbol}:`, e);
-          closingNow.delete(pos.id);
-        }
-        continue;
-      }
-    }
+    // Dec-5: graduation grace + GRADUATED exit path removed.
     if (currentLiq !== null) posLastLiq.set(pos.id, currentLiq);
 
     // ── PRICE HISTORY MAINTENANCE FOR POSITION COINS ──────────────────────────
@@ -8050,7 +8008,10 @@ async function _monitorPositionsInner() {
         const preTrailPct       = (pos.tp1GainPct || 50) / 100 * 0.50; // 50% of TP1 (Nov-29: lowered from 80%)
         const preTrailThreshold = preTrailPct * pos.size;               // dollar threshold
         if (notionalGain >= preTrailThreshold) {
-          const trailFloor = notionalGain * 0.80; // 80% of current gain (Nov-29: lowered from 90%)
+          // Dec-5: floor = 5% below ATH price (locks in gains closer to peak)
+          // e.g. peak +40% → floor at +33%; peak +25% → floor at +18.75%
+          const peakPx     = posPeakPrice.get(pos.id) ?? price;
+          const trailFloor = Math.max(0, (peakPx * 0.95 - pos.entryPrice) / pos.entryPrice * pos.size);
           if (trailFloor > (activeFloor || 0)) {
             const wasInactive      = !pos.preTrailActive;
             activeFloor            = trailFloor;
@@ -9350,7 +9311,7 @@ async function scanForEntries() {
         }
 
         // Track strategy distribution for period stats
-        const _stratKeys = ['bb','am','sc','or','ps'];
+        const _stratKeys = ['bb','am','sc','or','ps','zn'];  // Dec-5: added zn at index 5
         const _sk = _stratKeys[result.strategy.id];
         if (_sk !== undefined) stratPeriodStats[_sk]++;
         matches.push(result);
