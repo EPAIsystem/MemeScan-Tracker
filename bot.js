@@ -1158,6 +1158,13 @@ const MANUAL_MAX_ALERTS = 3;               // max alerts within that window
 // Block re-entry for 6h after SL or rug — prevents the triple-entry bug
 // (address → timestamp of SL/rug close)
 const recentSLCoins = new Map();
+// Dec-6: permanent session block — any coin that closed at a loss (gainPct ≤ 0)
+// is never re-entered for the rest of the session, regardless of exit reason.
+const noReentryCoins = new Set();
+// Dec-6: 15-min cooldown after ANY exit (profit or loss) — prevents immediate re-entry.
+// (address → timestamp of most recent close)
+const recentExitCooldown = new Map();
+const EXIT_COOLDOWN_MS = 15 * 60 * 1000; // 15 minutes
 // Jupiter quote failure cooldown — after 2 consecutive scan-level failures, skip token 30 min
 // Prevents retrying tokens Jupiter persistently can't route (empty-body 500s)
 const quoteFailCooldown      = new Map(); // addr → { count: number, until: number }
@@ -2706,6 +2713,15 @@ async function realClose(pos, exitPrice, exitReason, pnl, extraData = {}) {
   if (pos.hhhlExhausted) {
     hhhlBlacklist.set(pos.address, { blacklistedAt: Date.now(), lastLH: exitPrice });
     console.log(`[HHHL] ${pos.symbol} blacklisted after exhaustion exit`);
+  }
+  // Dec-6: re-entry rules applied on every close
+  const _closeGainPct = pos.entryPrice > 0 ? (exitPrice - pos.entryPrice) / pos.entryPrice : 0;
+  // Rule 1: 15-min cooldown after ANY exit (profit or loss)
+  recentExitCooldown.set(pos.address, Date.now());
+  // Rule 2: permanent session block if exit was not profitable (gainPct ≤ 0)
+  if (_closeGainPct <= 0) {
+    noReentryCoins.add(pos.address);
+    console.log(`[NO-REENTRY] ${pos.symbol} closed at ${(_closeGainPct * 100).toFixed(2)}% — blocked from re-entry this session`);
   }
   return { ok: true, txHash, exitImpactPct };
 }
@@ -9291,6 +9307,10 @@ async function scanForEntries() {
   for (const [addr, ts] of recentSLCoins) {
     if (nowTs - ts > SL_BLOCK_MS) recentSLCoins.delete(addr);
   }
+  // Dec-6: clean up 15-min exit cooldown (noReentryCoins is permanent — no cleanup)
+  for (const [addr, ts] of recentExitCooldown) {
+    if (nowTs - ts > EXIT_COOLDOWN_MS) recentExitCooldown.delete(addr);
+  }
   // Clean up / upgrade expired re-entry blocks
   for (const [addr, blk] of reentryBlock) {
     if (nowTs >= blk.unblockAt) {
@@ -9317,7 +9337,10 @@ async function scanForEntries() {
   for (const pair of candidates) {
     const addr = pair.baseToken?.address || '';
     // Dec-6: pendingEntries checked synchronously — blocks duplicate before Firestore write completes
-    if (openAddrs.has(addr) || enteredToday.has(addr) || recentSLCoins.has(addr) || pendingEntries.has(addr)) continue;
+    if (openAddrs.has(addr) || enteredToday.has(addr) || recentSLCoins.has(addr) || pendingEntries.has(addr)
+        || noReentryCoins.has(addr)        // Dec-6: permanent block — closed at a loss
+        || recentExitCooldown.has(addr)    // Dec-6: 15-min cooldown after any exit
+    ) continue;
     // Re-entry block gate: skip coins recently exited (profit_trail/planned_tp/loss_sl_6h)
     // loss_sl_pending gets a pass here — it goes through to the TA gate for elevated-score eval.
     const _rblk = reentryBlock.get(addr);
