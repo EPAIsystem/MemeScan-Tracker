@@ -2273,7 +2273,10 @@ async function enterPosition(coin, overrides = {}) {
     }
   }
 
-  const slFloor        = swingSL ?? fixedFloor;
+  // Dec-6: enforce strategy's hard SL floor — slx=0.95 = max 5% loss from entry.
+  // ATR or swing SL may be tighter (higher price) which is fine — but can never be wider.
+  const _stratSLFloor  = effectiveEntry * s.slx;  // e.g., entry×0.95 = 5% max loss
+  const slFloor        = Math.max(swingSL ?? fixedFloor, _stratSLFloor);
   const initialSLPrice = slFloor;
 
   const pos = {
