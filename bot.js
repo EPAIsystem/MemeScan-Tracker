@@ -549,11 +549,11 @@ const STRATEGIES = [
   {
     // ── GZ: Growth Zone (Dec-6 updated) ──────────────────────────────────
     // Zone: liq $35k–$250k AND age >1h to 24h. Non-overlapping with ZN.
-    // Gates: EPS=0 (all strategies now EPS=0), TA≥4 — enforced in scan loop.
+    // Gates: EPS=1 exactly (not 0 — ZN owns that; not ≥2 — too bearish), TA≥4 — enforced in scan loop.
     id: 6,
     label: '🌱 GZ',
     maxSlots: 20,
-    desc: 'GZ Growth Zone — liq $35k–$250k, age >1h–24h — EPS=0, TA≥4 — LOCKED',
+    desc: 'GZ Growth Zone — liq $35k–$250k, age >1h–24h — EPS=1, TA≥4 — LOCKED',
     tp1x: 1.50,
     tp2x: 2.00,
     tp3x: 4.00,
@@ -564,12 +564,13 @@ const STRATEGIES = [
   {
     // ── FZ: Flash Zone (Dec-6) — replaces W2 data leg ────────────────────
     // Ultra-fresh coins: liq $5k–$10k AND age 5–25min.
-    // Gates: EPS=0 (any exit signal = too risky at this age), TA≥3 — enforced in scan loop.
-    // 5% SL — micro-cap volatility is highest; any weakness exits fast.
+    // Gates: EPS≤2 (0,1,2 all allowed — noise tolerance for ultra-young coins), TA≥3.
+    // Exit EPS progressive: EPS=1→tighten SL, EPS=2→tighter, EPS=3→exit.
+    // 5% SL — tight exit on any confirmed weakness.
     id: 7,
     label: '⚡ FZ',
     maxSlots: 20,
-    desc: 'FZ Flash Zone — liq $5k–$10k, age 5–25min — EPS=0, TA≥3 — LOCKED',
+    desc: 'FZ Flash Zone — liq $5k–$10k, age 5–25min — EPS≤2, TA≥3 — LOCKED',
     tp1x: 1.50,
     tp2x: 2.00,
     tp3x: 4.00,
@@ -902,7 +903,7 @@ function detectStrategy(pair, openStrategies) {
 
   // ── GZ GROWTH ZONE (Dec-6 updated) ───────────────────────────────────────
   // Zone: liq $35k–$250k AND age >1h to 24h. Non-overlapping with ZN.
-  // EPS=0 (unified across all strategies) and TA≥4 enforced in scan loop.
+  // EPS=1 exactly (not 0 — ZN owns that; not ≥2 — too bearish) and TA≥4 enforced in scan loop.
   const GZ = STRATEGIES.find(s => s.id === 6);
   const _inGZZone = liq >= 35000 && liq <= 250000 && ageMinutes > 60 && ageMinutes <= 1440;
   if (GZ && openStrategies.some(s => s.id === 6) && _inGZZone) {
@@ -9434,20 +9435,34 @@ async function scanForEntries() {
           continue;
         }
 
-        // ── EPS at entry (Dec-6 updated: EPS=0 for all three strategies) ───────
-        // FZ/ZN/GZ: EPS=0 strictly — data-confirmed as best entry quality.
-        // Any exit pressure signal at entry = skip. First sign of weakness triggers
-        // the tightened 5% SL anyway, so clean entry is non-negotiable.
+        // ── EPS at entry (per-strategy gates) ────────────────────────────────────
+        // ZN: EPS=0 strictly (cleanest entry only).
+        // GZ: EPS=1 exactly (not 0 — ZN owns that; not ≥2 — too bearish).
+        // FZ: EPS≤2 (0,1,2 allowed — ultra-fresh coins tolerate more noise; tight 5% SL compensates).
+        // Global hard block: EPS≥3 blocked for all (strong bearish signal).
+        // Exit EPS: progressive SL tightening during hold — EPS=1→tighten, EPS=2→tighter, EPS=3→tightest.
         {
           const _epsEntryStub  = { addr: result.addr, symbol: result.symbol, entryTime: null };
           const { score: _epsEntryScore } = computeExitPressureScore(_epsEntryStub, result.price || 0, []);
-          // All active strategies (FZ=7, ZN=5, GZ=6) require EPS=0
-          if ([5, 6, 7].includes(result.strategy.id) && _epsEntryScore !== 0) {
-            const _stratLabel = result.strategy.label || `S${result.strategy.id}`;
-            console.log(`[EPS-GATE] ❌ ${result.symbol} EPS=${_epsEntryScore} — ${_stratLabel} requires EPS=0 — skipped`);
+          // Global block: EPS≥3 — too bearish for any strategy
+          if (_epsEntryScore >= 3) {
+            console.log(`[EPS-GATE] ❌ ${result.symbol} EPS=${_epsEntryScore}/5 strong bearish at entry — skipped`);
             gateStats.hhhl++;
             continue;
           }
+          // ZN: EPS=0 strictly
+          if (result.strategy.id === 5 && _epsEntryScore !== 0) {
+            console.log(`[ZN-EPS] ❌ ${result.symbol} EPS=${_epsEntryScore} — ZN requires EPS=0 — skipped`);
+            gateStats.hhhl++;
+            continue;
+          }
+          // GZ: EPS=1 exactly (not 0, not ≥2)
+          if (result.strategy.id === 6 && _epsEntryScore !== 1) {
+            console.log(`[GZ-EPS] ❌ ${result.symbol} EPS=${_epsEntryScore} — GZ requires EPS=1 exactly — skipped`);
+            gateStats.hhhl++;
+            continue;
+          }
+          // FZ: EPS≤2 — EPS≥3 already blocked above; no additional check needed
           // ── Scan-data momentum check for new coins without price history ──
           // EPS returns 0 for brand-new coins (no priceHistory yet).
           // Use DexScreener priceChange fields from the scan result as a proxy gate.
