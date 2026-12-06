@@ -293,7 +293,7 @@ const gateSessionStats = { total:0, chain:0, liqFloor:0, price:0, honey:0, txns:
 // LP gate stats — per 20-scan period
 const lpPeriodStats   = { checked:0, passed:0, failRisk:0, failLiq:0, failRatio:0, rcFail:0 };
 // Strategy distribution — how many matched each strategy per period
-const stratPeriodStats = { bb:0, am:0, sc:0, or:0, ps:0, zn:0, w1:0 };
+const stratPeriodStats = { bb:0, am:0, sc:0, or:0, ps:0, zn:0, gz:0, w2:0 }; // Dec-6: w1→gz, added w2
 // Gate simulation accumulator — per-filter independent rejection counts.
 // Runs on ALL coins regardless of bypass flags (pure diagnostic — no early return).
 const gateSimStats = {
@@ -532,15 +532,14 @@ const STRATEGIES = [
     initialTrailPct: 40,  // used for display only; actual trail managed in monitor
   },
   {
-    // ── ZN ZONE — Dec-5 ──────────────────────────────────────────────────────
-    // Single precision entry: liq 10k–25k AND age <2h.
-    // All quality gates (EPS, TA, honeypot, anti-manip, DEX, activity, dead-coin,
-    // young-coin) are inherited from the global pre-entry pipeline — nothing removed.
-    // SL tightened vs prior strategies: ATR 1.5×/1.0×, entrySLPct 10%.
+    // ── ZN ZONE — Dec-6 ──────────────────────────────────────────────────────
+    // Precision entry: liq $10k–$35k AND age ≤90min. LOCKED.
+    // Gates: EPS=0 (strict), TA≥5 std / TA≥3 young (strict, enforced in scan loop).
+    // All quality gates inherited from global pipeline — nothing removed.
     id: 5,
     label: '🎯 ZN',
     maxSlots: 20,
-    desc: 'ZN Zone — liq $10k–$25k AND age <2h — all quality gates active',
+    desc: 'ZN Zone — liq $10k–$35k AND age ≤90min — EPS=0, TA≥5 — LOCKED',
     // Entry bounds enforced in detectStrategy(); no per-field checks needed here.
     // ── TP / SL ──
     tp1x: 1.50,  // TP1 at +50% (entrySLPct / tp1GainPct used from getTierConfig)
@@ -551,14 +550,30 @@ const STRATEGIES = [
     usePartialProfit: true,
   },
   {
-    // ── W1: Wide-1 (Dec-5) — data collection leg ─────────────────────────
-    // No liq or age bounds — loose EPS/TA gates — catches overflow from ZN zone.
-    // Name: placeholder only — rename to locked strategy after diagnostic report.
-    // All TP/SL/trail identical to ZN for clean comparison.
+    // ── GZ: Growth Zone (Dec-6) — locked from W1 data ────────────────────
+    // Zone: liq $35k–$250k AND age >90min to 24h. Non-overlapping with ZN.
+    // Gates: EPS=1 exactly (not 0, not ≥2), TA≥4 std / TA≥2 young — enforced in scan loop.
+    // EPS=0 coins in this zone fall to W2 for data separation.
     id: 6,
-    label: '🔭 W1',
+    label: '🌱 GZ',
     maxSlots: 20,
-    desc: 'W1 Wide-1 — no liq/age bounds — loose EPS/TA — data collection',
+    desc: 'GZ Growth Zone — liq $35k–$250k, age >90min–24h — EPS=1, TA≥4 — LOCKED',
+    tp1x: 1.50,
+    tp2x: 2.00,
+    tp3x: 4.00,
+    slx: 0.90,
+    initialTrailPct: 18,
+    usePartialProfit: true,
+  },
+  {
+    // ── W2: Wide-2 (Dec-6) — data collection leg ─────────────────────────
+    // No liq or age bounds — catches everything ZN and GZ don't claim.
+    // Gates: EPS<3 (EPS=0,1,2), TA≥3 std / TA≥2 young — loose for breadth.
+    // Name locked after W2 diagnostic report; TP/SL identical for clean compare.
+    id: 7,
+    label: '🔭 W2',
+    maxSlots: 20,
+    desc: 'W2 Wide-2 — no bounds — EPS<3, TA≥3 — data collection',
     tp1x: 1.50,
     tp2x: 2.00,
     tp3x: 4.00,
@@ -854,44 +869,68 @@ function detectStrategy(pair, openStrategies) {
     pairAddress: pair.pairAddress || '', // pair/pool address — used by GeckoTerminal OHLCV fetch
   };
 
-  // ── ZN ZONE STRATEGY (Dec-5) ─────────────────────────────────────────────
-  // Single precision entry: liq 10k–25k AND age <2h. LOCKED — zone enforced here.
-  // Coins outside ZN's zone fall through to W1 (id=6) for data collection.
+  // ── ZN ZONE STRATEGY (Dec-6) ─────────────────────────────────────────────
+  // Precision entry: liq $10k–$35k AND age ≤90min. LOCKED.
+  // EPS=0 and TA≥5 strict gates enforced in scan loop AFTER global TA gate.
+  // Coins outside ZN's zone fall through to GZ or W2.
   const ZN = STRATEGIES.find(s => s.id === 5);
   if (ZN && openStrategies.some(s => s.id === 5) &&
-      liq >= 10000 && liq <= 25000 && ageMinutes < 120) {
+      liq >= 10000 && liq <= 35000 && ageMinutes <= 90) {
     let znScore = 50;
-    znScore += Math.min(15, m5Txns);                              // activity (up to +15)
-    if (m5Ch > 5)        znScore += 15; else if (m5Ch > 2) znScore += 8;   // m5 momentum
-    if (buyPct > 65)     znScore += 15; else if (buyPct > 55) znScore += 8; // buyer dominance
-    if (ch1 !== null) { if (ch1 > 10) znScore += 10; else if (ch1 > 3) znScore += 5; } // h1 trend
-    if (ageMinutes < 60) znScore += 10;                           // very fresh bonus
-    if (mcSweetSpot)     znScore += 8;                            // mcap sweet spot
-    if (volMcap > 1)     znScore += 8; else if (volMcap > 0.4) znScore += 4; // vol/mcap ratio
+    znScore += Math.min(15, m5Txns);
+    if (m5Ch > 5)        znScore += 15; else if (m5Ch > 2) znScore += 8;
+    if (buyPct > 65)     znScore += 15; else if (buyPct > 55) znScore += 8;
+    if (ch1 !== null) { if (ch1 > 10) znScore += 10; else if (ch1 > 3) znScore += 5; }
+    if (ageMinutes < 60) znScore += 10;
+    if (mcSweetSpot)     znScore += 8;
+    if (volMcap > 1)     znScore += 8; else if (volMcap > 0.4) znScore += 4;
     znScore = Math.max(0, Math.min(100, Math.round(znScore)));
     return { ...base, strategy: ZN, score: znScore };
   }
 
-  // ── W1 WIDE-1 STRATEGY (Dec-5) — data collection ─────────────────────────
-  // No liq or age bounds. Catches everything outside ZN's zone.
-  // Loose gates (EPS<2, TA≥4 std / TA≥2 young) enforced upstream in scan loop.
-  // Name locked after diagnostic report; TP/SL identical to ZN for clean compare.
-  const W1 = STRATEGIES.find(s => s.id === 6);
-  if (!W1) return rej('noMatch');
-  if (!openStrategies.some(s => s.id === 6)) return rej('noMatch');
+  // ── GZ GROWTH ZONE (Dec-6) — locked from W1 data ─────────────────────────
+  // Zone: liq $35k–$250k AND age >90min to 24h. Explicitly non-overlapping with ZN.
+  // EPS=1 exactly (not 0, not ≥2) and TA≥4 enforced in scan loop.
+  // EPS=0 coins here fall to W2 for clean data separation.
+  const GZ = STRATEGIES.find(s => s.id === 6);
+  const _inGZZone = liq >= 35000 && liq <= 250000 && ageMinutes > 90 && ageMinutes <= 1440;
+  if (GZ && openStrategies.some(s => s.id === 6) && _inGZZone) {
+    let gzScore = 50;
+    gzScore += Math.min(15, m5Txns);
+    if (m5Ch > 5)        gzScore += 15; else if (m5Ch > 2) gzScore += 8;
+    if (buyPct > 65)     gzScore += 15; else if (buyPct > 55) gzScore += 8;
+    if (ch1 !== null) { if (ch1 > 10) gzScore += 10; else if (ch1 > 3) gzScore += 5; }
+    if (mcSweetSpot)     gzScore += 8;
+    if (volMcap > 1)     gzScore += 8; else if (volMcap > 0.4) gzScore += 4;
+    // Age bonus within GZ's window
+    if (ageMinutes <= 360)  gzScore += 8;   // 1.5h–6h sweet spot
+    else if (ageMinutes <= 720) gzScore += 4; // 6h–12h decent
+    gzScore = Math.max(0, Math.min(100, Math.round(gzScore)));
+    return { ...base, strategy: GZ, score: gzScore };
+  }
 
-  let w1Score = 50;
-  w1Score += Math.min(15, m5Txns);                              // activity (up to +15)
-  if (m5Ch > 5)        w1Score += 15; else if (m5Ch > 2) w1Score += 8;   // m5 momentum
-  if (buyPct > 65)     w1Score += 15; else if (buyPct > 55) w1Score += 8; // buyer dominance
-  if (ch1 !== null) { if (ch1 > 10) w1Score += 10; else if (ch1 > 3) w1Score += 5; } // h1 trend
-  if (mcSweetSpot)     w1Score += 8;                            // mcap sweet spot
-  if (volMcap > 1)     w1Score += 8; else if (volMcap > 0.4) w1Score += 4; // vol/mcap ratio
-  // Age bonus: wider range than ZN since no age bound
-  if (ageMinutes < 60)       w1Score += 10;
-  else if (ageMinutes < 120) w1Score += 5;
-  w1Score = Math.max(0, Math.min(100, Math.round(w1Score)));
-  return { ...base, strategy: W1, score: w1Score };
+  // ── W2 WIDE-2 (Dec-6) — data collection ───────────────────────────────────
+  // No zone bounds. Catches everything ZN and GZ don't claim:
+  //   • ZN liq range (10k–35k) but age >90min
+  //   • GZ liq range (35k–250k) but age ≤90min
+  //   • EPS=0 coins in GZ's zone (data separation)
+  //   • All liq/age outside ZN+GZ ranges
+  // Loose gates (EPS<3, TA≥3 std) enforced in scan loop.
+  const W2 = STRATEGIES.find(s => s.id === 7);
+  if (!W2) return rej('noMatch');
+  if (!openStrategies.some(s => s.id === 7)) return rej('noMatch');
+
+  let w2Score = 50;
+  w2Score += Math.min(15, m5Txns);
+  if (m5Ch > 5)        w2Score += 15; else if (m5Ch > 2) w2Score += 8;
+  if (buyPct > 65)     w2Score += 15; else if (buyPct > 55) w2Score += 8;
+  if (ch1 !== null) { if (ch1 > 10) w2Score += 10; else if (ch1 > 3) w2Score += 5; }
+  if (mcSweetSpot)     w2Score += 8;
+  if (volMcap > 1)     w2Score += 8; else if (volMcap > 0.4) w2Score += 4;
+  if (ageMinutes < 60)        w2Score += 10;
+  else if (ageMinutes < 360)  w2Score += 5;
+  w2Score = Math.max(0, Math.min(100, Math.round(w2Score)));
+  return { ...base, strategy: W2, score: w2Score };
 
   // ── LEGACY STRATEGY LOOP (disabled Dec-5 — replaced by ZN Zone) ───────────
   // Kept below for reference; never reached.
@@ -1113,6 +1152,10 @@ function detectStrategy(pair, openStrategies) {
 
 // ─── STATE ────────────────────────────────────────────────────────────────────
 const enteredToday       = new Set();
+// Dec-6 MOTES fix: in-memory set claimed synchronously before Firestore write completes.
+// Prevents duplicate entry when two scan cycles fire before the first position is written.
+// Cleared when enterPosition returns null or on successful close.
+const pendingEntries     = new Set();
 const alertCooldown      = new Map(); // set only on actual entry — guards the 30-min re-entry window
 const pausedAlertCooldown = new Map(); // set on pause-mode signals — separate so it never blocks auto-entry
 // Manual-mode alert windows: addr → { count, windowStart, coin, s, skipped }
@@ -3015,7 +3058,7 @@ async function generateDiagnosticReport(isFinalReport = false) {
     const taByAgeSection = '';
 
     // ── 8. Per-strategy breakdown ─────────────────────────────────────────────
-    const stratLabels = { 0:'📉 BB', 1:'⚡ AM', 2:'🚀 SC', 3:'📈 OR', 4:'🎯 PS', 5:'🎯 ZN', 6:'🔭 W1' };
+    const stratLabels = { 0:'📉 BB', 1:'⚡ AM', 2:'🚀 SC', 3:'📈 OR', 4:'🎯 PS', 5:'🎯 ZN', 6:'🌱 GZ', 7:'🔭 W2' }; // Dec-6
     const stratG = {};
     trades.forEach(t => {
       const id = t.strategyId ?? 'unknown';
@@ -4619,14 +4662,14 @@ function computeTATrendScore(addr, ageMinutes, result) {
     let entryMode  = 'blocked';
 
     if (n <= 4) {
-      // Young: Dec-5: total ≥ 2 (was 3), dir ≥ 1 (was 2), str ≥ 1 — 20% looser for W1
-      // ZN strict gate (totalScore ≥ 3, dir ≥ 2) enforced per-strategy in scan loop.
+      // Young: global gate — total ≥ 2, dir ≥ 1, str ≥ 1 (loose for W2 breadth).
+      // ZN strict gate (total ≥ 3, dir ≥ 2) enforced per-strategy in scan loop.
       if (totalScore >= 2 && directionScore >= 1 && strengthScore >= 1) {
         canEnter = true; entryMode = 'young';
       }
     } else {
-      // Standard / Full: Dec-5: total ≥ 4 (was 5), str ≥ 1 (was 2) — 20% looser for W1
-      // ZN strict gate (totalScore ≥ 5, str ≥ 2) enforced per-strategy in scan loop.
+      // Standard / Full: global gate — total ≥ 4, dir ≥ 2, str ≥ 1 (loose for W2 breadth).
+      // ZN strict gate (total ≥ 5, str ≥ 2) enforced per-strategy in scan loop.
       if (totalScore >= 4 && directionScore >= 2 && strengthScore >= 1) {
         canEnter = true; entryMode = n >= 15 ? 'full' : 'standard';
       }
@@ -7372,11 +7415,11 @@ async function _monitorPositionsInner() {
 
     // ── 90-MIN TIME EXIT — bleed protection (Dec-4) ───────────────────────────
     // A position lingering > 90min below +5% blocks a slot a better coin could use.
-    // Dec-4 diagreport showed extended losers averaging -44% at 60+ minutes.
-    // Principle: free the slot; don't babysit a coin that hasn't moved in 90 min.
+    // Dec-6: cut from 90min to 60min — TIME EXIT 0% win rate across all reports.
+    // Principle: free the slot; don't babysit a coin that hasn't moved in 1 hour.
     if (!closingNow.has(pos.id)) {
       const _holdMs  = Date.now() - (pos.enteredAt || 0);
-      if (_holdMs > 90 * 60 * 1000) {
+      if (_holdMs > 60 * 60 * 1000) {
         const _p90    = (priceCache.get(pos.address)?.price) || pos.entryPrice;
         const _gain90 = (_p90 - pos.entryPrice) / pos.entryPrice;
         if (_gain90 < 0.05) {
@@ -7419,6 +7462,64 @@ async function _monitorPositionsInner() {
           // Only skip SL/TP checks if TIME_EXIT succeeded — on failure fall through
           // so the SL can still fire as a safety net for the same tick.
           if (_timeExitDone) continue;
+        }
+      }
+    }
+
+    // ── 30-MIN QUICK-PROFIT EXIT (Dec-6) ─────────────────────────────────────
+    // If a coin previously touched +5% and falls back to ≤+5% with EPS≥1 (weakness),
+    // close immediately to lock in the gain rather than let it reverse to a loss.
+    // Reversal dump report: 8/24 losers (33%) went +5% first then averaged -35.5%.
+    // Condition: held ≥30min, peakGain ≥5%, currentGain fell back to ≤5%, EPS≥1.
+    if (!closingNow.has(pos.id)) {
+      const _qpHoldMs  = Date.now() - (pos.enteredAt || 0);
+      const _qpPeakG   = posPeakPrice.has(pos.id)
+        ? (posPeakPrice.get(pos.id) - pos.entryPrice) / pos.entryPrice
+        : 0;
+      if (_qpHoldMs >= 30 * 60 * 1000 && _qpPeakG >= 0.05) {
+        const _qpPriceNow = (priceCache.get(pos.address)?.price) || pos.entryPrice;
+        const _qpGainNow  = (_qpPriceNow - pos.entryPrice) / pos.entryPrice;
+        if (_qpGainNow <= 0.05 && _qpGainNow > -0.02) { // fell back to ≤+5%, still above -2%
+          const _qpStub  = { addr: pos.address, symbol: pos.symbol, entryTime: pos.enteredAt };
+          const { score: _qpEPS } = computeExitPressureScore(_qpStub, _qpPriceNow, []);
+          if (_qpEPS >= 1) {
+            closingNow.add(pos.id);
+            let _qpDone = false;
+            try {
+              const _qpFill = pos.tradingMode === 'paper'
+                ? simulateFillPrice(_qpPriceNow, pos.size * pos.remaining, pos.liquidityAtEntry || 0, false)
+                : _qpPriceNow;
+              const _qpExitPnl = (_qpFill - pos.entryPrice) / pos.entryPrice * pos.size * pos.remaining;
+              const _qpTotalPnl = (pos.pnl || 0) + _qpExitPnl;
+              const _qpResult  = await realClose(pos, _qpFill, 'QUICK_PROFIT', _qpTotalPnl);
+              if (!_qpResult?.ok) { closingNow.delete(pos.id); }
+              else {
+                await updateDailyStats(_qpExitPnl, _qpExitPnl > 0, isManual,
+                  calcExitFeeUsd(pos, _qpPriceNow, _qpFill, pos.remaining, _qpResult.exitImpactPct),
+                  pos.strategyId ?? null);
+                enteredToday.delete(pos.address);
+                const _qpHoldMin = Math.round(_qpHoldMs / 60000);
+                const _qpHoldStr = _qpHoldMin >= 60 ? `${Math.floor(_qpHoldMin/60)}h ${_qpHoldMin%60}m` : `${_qpHoldMin}m`;
+                await sendTelegram(
+                  `💨 *QUICK PROFIT — ${pos.symbol}*\n\n` +
+                  `*${pos.strategyLabel}*\n` +
+                  `🔄 Peak +${(_qpPeakG*100).toFixed(1)}% → fell back to ${(_qpGainNow*100).toFixed(1)}% with EPS=${_qpEPS} weakness\n` +
+                  `🕐 Held ${_qpHoldStr}\n` +
+                  `📥 Entry $${fmtPrice(pos.entryPrice)} → Exit $${fmtPrice(_qpFill)}\n` +
+                  `📊 Gain: ${(_qpGainNow*100).toFixed(1)}%\n` +
+                  `${fmtTradeResult(pos.size, _qpTotalPnl)}\n` +
+                  `🔗 [Chart](${pos.dexUrl})` +
+                  `${_qpResult.txHash ? `\n📡 [Tx](https://solscan.io/tx/${_qpResult.txHash})` : ''}`
+                );
+                console.log(`[QUICK_PROFIT] ${pos.symbol} held ${_qpHoldStr} peak +${(_qpPeakG*100).toFixed(1)}% → back to ${(_qpGainNow*100).toFixed(1)}% EPS=${_qpEPS} — locked profit`);
+                _qpDone = true;
+              }
+            } catch (qpErr) {
+              console.error(`[QUICK_PROFIT] ${pos.symbol}:`, qpErr.message);
+              closingNow.delete(pos.id);
+            }
+            if (_qpDone) continue;
+          }
         }
       }
     }
@@ -9220,7 +9321,8 @@ async function scanForEntries() {
 
   for (const pair of candidates) {
     const addr = pair.baseToken?.address || '';
-    if (openAddrs.has(addr) || enteredToday.has(addr) || recentSLCoins.has(addr)) continue;
+    // Dec-6: pendingEntries checked synchronously — blocks duplicate before Firestore write completes
+    if (openAddrs.has(addr) || enteredToday.has(addr) || recentSLCoins.has(addr) || pendingEntries.has(addr)) continue;
     // Re-entry block gate: skip coins recently exited (profit_trail/planned_tp/loss_sl_6h)
     // loss_sl_pending gets a pass here — it goes through to the TA gate for elevated-score eval.
     const _rblk = reentryBlock.get(addr);
@@ -9285,16 +9387,17 @@ async function scanForEntries() {
         console.log(`[TA-GATE] ✅ ${result.symbol} dir:${taState.directionScore}/str:${taState.strengthScore}=${taState.totalScore} [${taState.entryMode}] atr:${taState.atr?.toFixed(8) ?? 'n/a'} | ema:${taState.details.ema} macd:${taState.details.macd} slope:${taState.details.linSlope} obv:${taState.details.obv} rsi:${taState.details.rsi}`);
         coinSwingState.set(result.addr, { ...taState, updatedAt: Date.now() });
 
-        // ── ZN STRICT TA GATE (Dec-5) ─────────────────────────────────────────
-        // Global TA gate lowered 20% for W1 (id=6). ZN stays locked at original
-        // thresholds: standard total≥5 str≥2, young total≥3 dir≥2.
+        // ── PER-STRATEGY STRICT TA GATES (Dec-6) ─────────────────────────────
+        // Global TA gate is 20% looser (total≥4 std / total≥2 young) for W2 breadth.
+        // ZN: total≥5 str≥2 std / total≥3 dir≥2 young (strict, locked).
+        // GZ and W2 ride the global gate — no extra tighten here.
         if (result.strategy.id === 5) {
-          const _znYoung = taState.entryMode === 'young';
+          const _znYoung    = taState.entryMode === 'young';
           const _znMinTotal = _znYoung ? 3 : 5;
           const _znMinStr   = _znYoung ? 1 : 2;
-          const _znMinDir   = 2; // unchanged
+          const _znMinDir   = 2;
           if (taState.totalScore < _znMinTotal || taState.strengthScore < _znMinStr || taState.directionScore < _znMinDir) {
-            console.log(`[ZN-TA] ❌ ${result.symbol} TA ${taState.totalScore}(dir:${taState.directionScore}/str:${taState.strengthScore}) < ZN minimum ${_znMinTotal}(dir:${_znMinDir}/str:${_znMinStr}) — skipped`);
+            console.log(`[ZN-TA] ❌ ${result.symbol} TA ${taState.totalScore}(dir:${taState.directionScore}/str:${taState.strengthScore}) < ZN min ${_znMinTotal}(dir:${_znMinDir}/str:${_znMinStr}) — skipped`);
             gateStats.hhhl++;
             continue;
           }
@@ -9340,21 +9443,29 @@ async function scanForEntries() {
           continue;
         }
 
-        // ── EPS at entry (Dec-5: global gate raised to ≥2 — EPS=1 flows to W1) ──
-        // ZN stays strict (EPS=0 required) — enforced below after global gate.
-        // W1 (id=6) accepts EPS=0 and EPS=1; both are blocked at ≥2.
-        // For new coins: EPS=0 by default (no priceHistory yet) → scan-data check below.
+        // ── EPS at entry (Dec-6: per-strategy gates) ─────────────────────────
+        // ZN: EPS=0 strictly (best quality only).
+        // GZ: EPS=1 exactly — not 0 (data separation from ZN), not ≥2 (bearish).
+        // W2: EPS<3 (EPS=0,1,2 allowed — broadest data collection).
+        // Global hard block: EPS≥3 blocked for all strategies (strong bearish signal).
         {
           const _epsEntryStub  = { addr: result.addr, symbol: result.symbol, entryTime: null };
           const { score: _epsEntryScore } = computeExitPressureScore(_epsEntryStub, result.price || 0, []);
-          if (_epsEntryScore >= 2) {
-            console.log(`[EPS-GATE] ❌ ${result.symbol} EPS=${_epsEntryScore}/5 bearish signal at entry — skipped`);
+          // Global block: EPS≥3 — too bearish for any strategy
+          if (_epsEntryScore >= 3) {
+            console.log(`[EPS-GATE] ❌ ${result.symbol} EPS=${_epsEntryScore}/5 strong bearish at entry — skipped`);
             gateStats.hhhl++;
             continue;
           }
-          // ZN strict: EPS must be 0 (global gate lowered to ≥2 for W1 — Dec-5)
-          if (result.strategy.id === 5 && _epsEntryScore >= 1) {
+          // ZN strict: EPS=0 only
+          if (result.strategy.id === 5 && _epsEntryScore !== 0) {
             console.log(`[ZN-EPS] ❌ ${result.symbol} EPS=${_epsEntryScore} — ZN requires EPS=0 — skipped`);
+            gateStats.hhhl++;
+            continue;
+          }
+          // GZ: EPS=1 exactly (not 0, not ≥2)
+          if (result.strategy.id === 6 && _epsEntryScore !== 1) {
+            console.log(`[GZ-EPS] ❌ ${result.symbol} EPS=${_epsEntryScore} — GZ requires EPS=1 exactly — skipped`);
             gateStats.hhhl++;
             continue;
           }
@@ -9376,7 +9487,7 @@ async function scanForEntries() {
         }
 
         // Track strategy distribution for period stats
-        const _stratKeys = ['bb','am','sc','or','ps','zn','w1'];  // Dec-5: zn idx5, w1 idx6
+        const _stratKeys = ['bb','am','sc','or','ps','zn','gz','w2'];  // Dec-6: zn=5, gz=6, w2=7
         const _sk = _stratKeys[result.strategy.id];
         if (_sk !== undefined) stratPeriodStats[_sk]++;
         matches.push(result);
@@ -9703,13 +9814,14 @@ async function scanForEntries() {
     }
 
     // ── RACE GUARD: claim coin BEFORE the first await ────────────────────────
-    // enteredToday + usedThisScan must be claimed synchronously before ANY await
-    // in this code path.  Without this, a concurrent scan tick that fires while
-    // we are suspended at checkEntryGate (below) will pass the enteredToday.has()
-    // check and also enter the same coin — producing duplicate positions and double
-    // losses as observed with BADEND (Nov-29).
-    // Rolled back (enteredToday.delete) on any gate-block or enterPosition failure.
+    // enteredToday + pendingEntries + usedThisScan claimed synchronously before
+    // ANY await. Dec-6: pendingEntries added to fix MOTES duplicate race condition —
+    // two scan cycles fired before the first Firestore write completed, so the second
+    // scan saw no open position and entered again. pendingEntries blocks the second
+    // cycle synchronously in memory, before Firestore is involved.
+    // All are rolled back on gate-block or enterPosition failure.
     enteredToday.add(coin.addr);
+    pendingEntries.add(coin.addr);
     usedThisScan.add(coin.addr);
 
     // ── RSI/MACD entry gate (age-appropriate candles) ─────────────────────────
@@ -9724,21 +9836,22 @@ async function scanForEntries() {
       coin._entryMACDDir = gate.macdDir;
       if (gate.universalBlock) {
         console.log(`[RSI-GATE] ${coin.symbol} — ${gate.reason}`);
-        enteredToday.delete(coin.addr); // release — gate blocked, coin not entered
+        enteredToday.delete(coin.addr); pendingEntries.delete(coin.addr); // release
         continue;
       }
       if (!globalGatesBypass && !gate.pass) {
         console.log(`[ENTRY-GATE] ${coin.symbol} — blocked: ${gate.reason}`);
-        enteredToday.delete(coin.addr); // release — gate blocked, coin not entered
+        enteredToday.delete(coin.addr); pendingEntries.delete(coin.addr); // release
         continue;
       }
     }
 
     const pos = await enterPosition(coin);
     if (!pos) {
-      enteredToday.delete(coin.addr); // no position created — release the reservation
+      enteredToday.delete(coin.addr); pendingEntries.delete(coin.addr); // no position — release
       continue; // null = real mode with no matching wallet for this chain
     }
+    pendingEntries.delete(coin.addr); // position written to Firestore — openAddrs now covers it
     alertCooldown.set(coin.addr, Date.now()); // set AFTER successful entry to avoid 30-min lockout on failure
     positions.push(pos);
     slotCount[coin.strategy.id]++;
