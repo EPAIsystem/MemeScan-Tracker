@@ -542,7 +542,7 @@ const STRATEGIES = [
     tp1x: 1.50,
     tp2x: 2.00,
     tp3x: 4.00,
-    slx: 0.95,   // Dec-6: 5% SL (tightened from 10%)
+    slx: 0.85,   // Dec-6: 15% SL (widened from 5% — meme-coin noise; ratchets up only)
     initialTrailPct: 18,
     usePartialProfit: true,
   },
@@ -557,7 +557,7 @@ const STRATEGIES = [
     tp1x: 1.50,
     tp2x: 2.00,
     tp3x: 4.00,
-    slx: 0.95,   // Dec-6: 5% SL (tightened from 10%)
+    slx: 0.85,   // Dec-6: 15% SL (widened from 5% — meme-coin noise; ratchets up only)
     initialTrailPct: 18,
     usePartialProfit: true,
   },
@@ -566,7 +566,7 @@ const STRATEGIES = [
     // Ultra-fresh coins: liq $5k–$10k AND age 5–25min.
     // Gates: EPS≤2 (0,1,2 all allowed — noise tolerance for ultra-young coins), TA≥3.
     // Exit EPS progressive: EPS=1→tighten SL, EPS=2→tighter, EPS=3→exit.
-    // 5% SL — tight exit on any confirmed weakness.
+    // 15% SL — room for normal meme-coin noise; EPS handles confirmed weakness.
     id: 7,
     label: '⚡ FZ',
     maxSlots: 20,
@@ -574,7 +574,7 @@ const STRATEGIES = [
     tp1x: 1.50,
     tp2x: 2.00,
     tp3x: 4.00,
-    slx: 0.95,   // Dec-6: 5% SL — tight exit on any weakness
+    slx: 0.85,   // Dec-6: 15% SL (widened from 5%; ratchets up only)
     initialTrailPct: 18,
     usePartialProfit: true,
   },
@@ -868,7 +868,7 @@ function detectStrategy(pair, openStrategies) {
 
   // ── FZ FLASH ZONE (Dec-6) — ultra-fresh micro-cap ────────────────────────
   // Zone: liq $5k–$10k AND age 5–25min. Highest-risk, highest-reward window.
-  // EPS=0 and TA≥3 enforced in scan loop. 5% SL — no tolerance for weakness.
+  // EPS=0 and TA≥3 enforced in scan loop. 15% SL.
   const FZ = STRATEGIES.find(s => s.id === 7);
   if (FZ && openStrategies.some(s => s.id === 7) &&
       liq >= 5000 && liq <= 10000 && ageMinutes >= 5 && ageMinutes <= 25) {
@@ -2277,9 +2277,9 @@ async function enterPosition(coin, overrides = {}) {
     }
   }
 
-  // Dec-6: enforce strategy's hard SL floor — slx=0.95 = max 5% loss from entry.
+  // Dec-6: strategy hard SL floor — slx=0.85 = max 15% loss from entry (was 5%).
   // ATR or swing SL may be tighter (higher price) which is fine — but can never be wider.
-  const _stratSLFloor  = effectiveEntry * s.slx;  // e.g., entry×0.95 = 5% max loss
+  const _stratSLFloor  = effectiveEntry * s.slx;  // e.g., entry×0.85 = 15% max loss
   const slFloor        = Math.max(swingSL ?? fixedFloor, _stratSLFloor);
   const initialSLPrice = slFloor;
 
@@ -9455,7 +9455,7 @@ async function scanForEntries() {
         // ── EPS at entry (per-strategy gates) ────────────────────────────────────
         // ZN: EPS=0 strictly (cleanest entry only).
         // GZ: EPS=1 exactly (not 0 — ZN owns that; not ≥2 — too bearish).
-        // FZ: EPS≤2 (0,1,2 allowed — ultra-fresh coins tolerate more noise; tight 5% SL compensates).
+        // FZ: EPS≤2 (0,1,2 allowed — ultra-fresh coins tolerate more noise; 15% SL; EPS exit handles weakness).
         // Global hard block: EPS≥3 blocked for all (strong bearish signal).
         // Exit EPS: progressive SL tightening during hold — EPS=1→tighten, EPS=2→tighter, EPS=3→tightest.
         {
