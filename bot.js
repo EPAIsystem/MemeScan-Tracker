@@ -790,9 +790,7 @@ function detectStrategy(pair, openStrategies) {
   // to confirm two-sided trading on a fresh pump. PS targets 10–60 min coins; this unblocks them.
   const honeyMinSells = ageMinutes < 90 ? 1 : 3; // Nov-27: relax for fresh coins (<90 min)
   if (sells24 < honeyMinSells) return rej('honey');
-  // Nov-30: age gate moved here — always enforced regardless of /skipgates
-  // Sub-1-min coins have no price history and can't be evaluated by HH/HL
-  if (ageMinutes < 1) return rej('age');
+  // Dec-7: age < 1 min gate removed (#7) — zone bounds (FZ ≥5min, ZN >25min, GZ >60min) supersede it
   if (!globalGatesBypass) {
     // (old sells24===0 check superseded by always-on sells24<3 above)
 
@@ -2238,24 +2236,15 @@ async function enterPosition(coin, overrides = {}) {
   const tierCfg     = getTierConfig(tier);
   const entrySLPct  = tierCfg.entrySLPct;  // 50/40/30 for Tier 1/2/3
 
-  let swingSL = null, skipEntry = false, lowerLowDetected = false;
+  // Dec-7: skipEntry (range-position gate #26) and lowerLowDetected (lower-low gate #27) removed.
+  // analyzeSwingData call removed — it was only used for those two entry blocks.
+  // swingSL set directly; strategy slx 5% hard SL floor still enforced below.
+  let swingSL = null;
   if (diagnosticMode) {
     // Diagnostic mode: SL from entry based on tier (50/40/30%)
     swingSL = effectiveEntry * (1 - entrySLPct / 100);
   } else if (overrides.sl == null) {
-    const swingResult = await analyzeSwingData(coin.pairAddress, coin.ageMinutes, effectiveEntry, isGroupA);
-    skipEntry        = swingResult.skipEntry;      // skip if price at top of recent range
-    lowerLowDetected = swingResult.lowerLow;       // skip if downtrend (lower-low detected)
-    swingSL          = effectiveEntry * (slTrailMode === '50' ? 0.50 : 0.70);
-  }
-
-  if (skipEntry) {
-    console.log(`[SKIP-ENTRY] ${coin.symbol} (${s.label}) — price at top of recent range, not entering`);
-    return null;
-  }
-  if (lowerLowDetected) {
-    console.log(`[SKIP-ENTRY] ${coin.symbol} (${s.label}) — lower-low swing detected (downtrend), not entering`);
-    return null;
+    swingSL = effectiveEntry * (slTrailMode === '50' ? 0.50 : 0.70);
   }
 
   // ── ATR-based SL override (from TA trend gate, Dec-30) ────────────────────
@@ -9292,8 +9281,9 @@ async function scanForEntries() {
   for (const pair of candidates) {
     const addr = pair.baseToken?.address || '';
     // Dec-6: pendingEntries checked synchronously — blocks duplicate before Firestore write completes
-    if (openAddrs.has(addr) || enteredToday.has(addr) || pendingEntries.has(addr)
+    if (openAddrs.has(addr) || pendingEntries.has(addr)
         || isNoReentry(addr)               // Dec-7: 6h block — last exit was a loss
+        // Dec-7: enteredToday removed from gate (#13) — isNoReentry covers loss blocks, openAddrs covers open positions
     ) continue;
     // Short profit-exit cooldown (profit_trail 5 min / planned_tp 30 s) — stops same-scan re-buy after a profit exit.
     const _rblk = reentryBlock.get(addr);
@@ -9323,7 +9313,18 @@ async function scanForEntries() {
         }
       }
 
-      if (result.score >= effectiveThreshold) {
+      // Dec-7: score threshold gate removed (#25) — all zone-matched coins proceed to TA/EPS gates.
+      if (result.score < effectiveThreshold) {
+        nearMissCount++;
+        if (result.score >= 40) {
+          const trendNote = trendCount > 0 ? ` [trending:${trendCount}]` : '';
+          console.log(`[NEAR MISS] ${result.symbol}: ${result.strategy.label} score ${result.score} (below ${effectiveThreshold}${trendNote}) | m5:${result.m5Ch?.toFixed(1)}% m5txns:${result.m5Txns} h1:${result.ch1?.toFixed(1)}% buy:${result.buyPct?.toFixed(0)}%`);
+        }
+        if (result.score >= 60 || (trendCount > 0 && result.score >= 50)) {
+          watchingCoins.push(result);
+        }
+      }
+      {
         if (trendCount > 0) result._trendingPlatforms = trendCount; // attach badge for Telegram
         // Record price snapshot for trend/rebound tracking (also store volume/buys for TA indicators)
         const price = parseFloat(pair.priceUsd || 0);
@@ -9371,21 +9372,8 @@ async function scanForEntries() {
             gateStats.hhhl++;
             continue;
           }
-          // ── Scan-data momentum check for new coins without price history ──
-          // EPS returns 0 for brand-new coins (no priceHistory yet).
-          // Use DexScreener priceChange fields from the scan result as a proxy gate.
-          const _entryM5 = result.m5Ch  ?? 0;
-          const _entryH1 = result.ch1   ?? 0;
-          if (_entryM5 < -3) {
-            console.log(`[MOM-GATE] ❌ ${result.symbol} m5=${_entryM5.toFixed(1)}% — price falling at entry, skipped`);
-            gateStats.hhhl++;
-            continue;
-          }
-          if (_entryH1 < -15 && _entryM5 < 0) {
-            console.log(`[MOM-GATE] ❌ ${result.symbol} h1=${_entryH1.toFixed(1)}% m5=${_entryM5.toFixed(1)}% — hourly decline + falling, skipped`);
-            gateStats.hhhl++;
-            continue;
-          }
+          // Dec-7: MOM GATE removed (#20-21) — m5<-3% and h1<-15%+m5<0 blocks removed.
+          // EPS=0 at entry already blocks all bearish momentum signals.
         }
 
         // Track strategy distribution for period stats
@@ -9393,17 +9381,6 @@ async function scanForEntries() {
         const _sk = _stratKeys[result.strategy.id];
         if (_sk !== undefined) stratPeriodStats[_sk]++;
         matches.push(result);
-      } else {
-        nearMissCount++;
-        // Log near misses for visibility
-        if (result.score >= 40) {
-          const trendNote = trendCount > 0 ? ` [trending:${trendCount}]` : '';
-          console.log(`[NEAR MISS] ${result.symbol}: ${result.strategy.label} score ${result.score} (need ${effectiveThreshold}${trendNote}) | m5:${result.m5Ch?.toFixed(1)}% m5txns:${result.m5Txns} h1:${result.ch1?.toFixed(1)}% buy:${result.buyPct?.toFixed(0)}%`);
-        }
-        // Collect near-misses for on-demand /watching command: score ≥60, or trending with score ≥50
-        if (result.score >= 60 || (trendCount > 0 && result.score >= 50)) {
-          watchingCoins.push(result);
-        }
       }
     }
   }
