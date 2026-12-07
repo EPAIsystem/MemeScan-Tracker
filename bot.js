@@ -329,13 +329,7 @@ const POS_FLOOR = 1;    // $1 minimum — allows small trial trades for real-mod
 const RANGE_SLOW_MIN_AGE    = 30 * 60 * 1000;  // 30 min minimum hold before range check
 const RANGE_SLOW_GAIN_MAX   = 0.05;             // <5% gain in 30 min = slow movement
 const RANGE_RESISTANCE_PCT  = 1.02;             // price ≥ 2% above recent high = at resistance
-const RANGE_SUPPORT_PCT     = 1.03;             // re-entry when price ≤ support × 1.03 (within 3%)
 const RANGE_MIN_EXIT_GAIN   = 0.01;             // need at least 1% gain before range-cycling
-const RANGE_REENTRY_BOUNCE  = 0.03;             // 3% bounce from support = re-entry signal
-const RANGE_REENTRY_WINDOW  = 2 * 60 * 60 * 1000; // 2h watchlist expiry
-
-// addr → { symbol, strategyId, strategyLabel, supportLevel, exitPrice, exitTime, dexUrl }
-const rangeReentryWatchlist = new Map();
 
 // ── MOMENTUM RE-ENTRY (AM id=1, SC id=2, PS id=4) ───────────────────────────
 // After an SL close where loss ≤ 10% (or any profit), watch for higher-low reversal.
@@ -351,17 +345,7 @@ const MOMENTUM_REENTRY_MAX_LOSS    = -0.10;               // ignore if loss > 10
 //           ageMinutes, snapshotLow, postExitLow, exitPrice, exitTime, pnlPct }
 const momentumReentryWatch = new Map();
 
-// ── SL RE-ENTRY COOLDOWN (Nov-28) ─────────────────────────────────────────
-// After a loss STOP_LOSS exit, blocks same-coin re-entry via regular scan until:
-//   (a) Within 15 min: price recovers ABOVE the SL exit price (wick) → allow
-//   (b) After  15 min: h1 change > +2% (confirmed upward structure)  → allow
-//   (c) After  24h:    record auto-cleared, coin treated as fresh
-// momentumReentryWatch entries bypass this gate (they have their own HH/HL logic).
-const slReentryCooldown    = new Map();   // address → { exitPrice, exitTime }
 const reentryBlock         = new Map();   // address → { unblockAt, reason } — absolute re-entry gate
-const SL_REENTRY_H1_PCT    = 2;           // h1 must be > +2% after the 15-min block
-const SL_REENTRY_BLOCK_MS  = 15 * 60 * 1000;    // 15-min hard block post-SL
-const SL_REENTRY_EXPIRE_MS = 24 * 60 * 60 * 1000; // auto-clear after 24h
 
 // ═════════════════════════════════════════════════════════════════════════════
 // ─── CORE OPERATING PRINCIPLE ─────────────────────────────────────────────────
@@ -1166,9 +1150,6 @@ const pausedAlertCooldown = new Map(); // set on pause-mode signals — separate
 const manualAlertState  = new Map();
 const MANUAL_WINDOW_MS  = 5 * 60 * 1000;   // 5-min window per token
 const MANUAL_MAX_ALERTS = 3;               // max alerts within that window
-// Block re-entry for 6h after SL or rug — prevents the triple-entry bug
-// (address → timestamp of SL/rug close)
-const recentSLCoins = new Map();
 // Dec-6: permanent session block — any coin that closed at a loss (gainPct ≤ 0)
 // is never re-entered for the rest of the session, regardless of exit reason.
 // Profitable exits allow immediate re-entry when all other conditions are met.
@@ -1215,7 +1196,6 @@ const closingNow    = new Set();
 // Pullback watchlist — BB (id=0) and OR (id=3) coins wait here for support→bounce
 // before entering. Each entry: { qualifiedAt, qualifiedPrice, low, inFlatZone, coin, expiry }
 const pullbackWatchlist = new Map();
-const SL_BLOCK_MS   = 6 * 60 * 60 * 1000; // 6 hours
 let scanCount = 0;
 // Daily loss limit state — set true when limit hit, cleared on /restart
 let dayHaltedToday      = false;
@@ -2146,21 +2126,6 @@ async function analyzeSwingData(pairAddress, ageMinutes, entryPrice, isGroupA) {
   }
 }
 
-// ── SL re-entry cooldown check (Nov-28) ─────────────────────────────────────
-// Returns true (allow entry) or false (block).
-// Called in the main scan loop before enterPosition.
-// momentumReentryWatch entries skip this check — they carry their own HH/HL gate.
-function checkSLReentryCooldown(coin) {
-  const record = slReentryCooldown.get(coin.addr);
-  if (!record) return true;
-  const elapsed = Date.now() - record.exitTime;
-  if (elapsed >= SL_REENTRY_EXPIRE_MS) { slReentryCooldown.delete(coin.addr); return true; }
-  // Within 15-min block: allow ONLY if price has recovered above the SL exit price (wick scenario)
-  if (elapsed < SL_REENTRY_BLOCK_MS) return coin.price > record.exitPrice;
-  // After 15 min: allow ONLY if h1 > +2% (confirmed upward structure, not still declining)
-  return (coin.ch1 || 0) > SL_REENTRY_H1_PCT;
-}
-
 async function enterPosition(coin, overrides = {}) {
   const { positions } = await getCollections();
   const ref  = db.collection(positions).doc();
@@ -2521,7 +2486,7 @@ async function processManualQueue() {
           const openStrategies = STRATEGIES.filter(s => slotCount[s.id] < s.maxSlots);
 
           // Skip: already in portfolio / on cooldown / no strategy slots
-          if (enteredToday.has(item.address) || recentSLCoins.has(item.address)) {
+          if (enteredToday.has(item.address) || isNoReentry(item.address)) {
             await doc.ref.update({ status: 'skipped', reason: 'cooldown', processedAt: Date.now() });
             console.log(`[PRO-BRIDGE] ${item.address.slice(0, 8)} skipped — cooldown`);
             continue;
@@ -3773,7 +3738,7 @@ async function processPullbackWatchlist(positions, slotCount, usedThisScan) {
       continue;
     }
     // ── Already entered / on cooldown ────────────────────────────────────────
-    if (enteredToday.has(addr) || recentSLCoins.has(addr)) {
+    if (enteredToday.has(addr) || isNoReentry(addr)) {
       pullbackWatchlist.delete(addr);
       continue;
     }
@@ -3901,7 +3866,7 @@ async function processMomentumReentry(positions) {
       momentumReentryWatch.delete(addr);
       continue;
     }
-    if (recentSLCoins.has(addr)) {
+    if (isNoReentry(addr)) {
       momentumReentryWatch.delete(addr);
       continue;
     }
@@ -3910,8 +3875,7 @@ async function processMomentumReentry(positions) {
       momentumReentryWatch.delete(addr);
       continue;
     }
-    // Re-entry block gate: loss_sl_pending (15-min window) and hard blocks skip here.
-    // The 15-min elevated-score evaluation happens in the main scan path.
+    // Short profit-exit cooldown gate (reentryBlock).
     const _mrblk = reentryBlock.get(addr);
     if (_mrblk && now < _mrblk.unblockAt) {
       if (diagnosticMode) {
@@ -5149,7 +5113,6 @@ async function checkDayRestart() {
 
     // Clear in-memory state so old coins don't block fresh entries
     enteredToday.clear();
-    recentSLCoins.clear();
     reentryBlock.clear();
     alertCooldown.clear();
     momentumReentryWatch.clear();
@@ -7035,8 +6998,8 @@ async function filterByLpLock(matches) {
 
     // Level 3: Holder concentration — top wallet >50% = can rug solo instantly.
     // Not applied to pump.fun bonding curve (the curve contract inherently holds supply).
-    if (rc && !coin.isPumpFun && rc.topHolderPct !== null && rc.topHolderPct > 50) {
-      console.log(`[RUGCHECK] ❌ ${coin.symbol} — top holder ${rc.topHolderPct.toFixed(1)}% > 50%, rejected`);
+    if (rc && !coin.isPumpFun && rc.topHolderPct !== null && rc.topHolderPct > 30) {
+      console.log(`[RUGCHECK] ❌ ${coin.symbol} — top holder ${rc.topHolderPct.toFixed(1)}% > 30%, rejected`);
       lpPeriodStats.failRisk++;
       lpLockCache.set(coin.addr, { locked: false, ts: Date.now() });
       continue;
@@ -7896,16 +7859,12 @@ async function _monitorPositionsInner() {
                 if (!_result?.ok) continue;
                 await updateDailyStats(exitPnl, true, isManual, calcExitFeeUsd(pos, price, exitFillPrice, pos.remaining, _result.exitImpactPct), pos.strategyId ?? null);
                 enteredToday.delete(pos.address);
-                rangeReentryWatchlist.set(pos.address, {
-                  symbol: pos.symbol, strategyId: pos.strategyId, strategyLabel: pos.strategyLabel,
-                  supportLevel: rangeLow, exitPrice: exitFillPrice, exitTime: Date.now(), dexUrl: pos.dexUrl,
-                });
                 await sendTelegram(
                   `🔄 *RANGE EXIT — PROFIT LOCKED*\n*${pos.symbol}* ${pos.strategyLabel}\n` +
                   `📊 At resistance $${fmtPrice(rangeHigh)}, momentum declining\n` +
                   `📥 Entry: $${fmtPrice(pos.entryPrice)} → Exit: $${fmtPrice(exitFillPrice)}\n` +
                   `💰 P&L: *+$${pnl.toFixed(2)}* (+${gainPct.toFixed(1)}%)\n` +
-                  `👀 Watching for re-entry near $${fmtPrice(rangeLow)}\n🔗 [Chart](${pos.dexUrl})` +
+                  `🔗 [Chart](${pos.dexUrl})` +
                   `${_result.txHash ? `\n📡 [Tx](https://solscan.io/tx/${_result.txHash})` : ''}`
                 );
               } finally {
@@ -7948,7 +7907,7 @@ async function _monitorPositionsInner() {
         const _result = await realClose(pos, exitFillPrice, 'RUG_DETECTED', pnl);
         if (!_result?.ok) continue;
         await updateDailyStats(exitPnl, exitPnl > 0, isManual, calcExitFeeUsd(pos, price, exitFillPrice, pos.remaining, _result.exitImpactPct), pos.strategyId ?? null);
-        recentSLCoins.set(pos.address, Date.now()); // block re-entry for 6h
+        blockReentry(pos); // rug exit: 6h block even if total P&L was positive
         const dropPct = ((price / currentPeak - 1) * 100).toFixed(0);
         await sendTelegram(
           `⚠️ *RUG DETECTED — EMERGENCY EXIT*\n\n` +
@@ -8040,29 +7999,8 @@ async function _monitorPositionsInner() {
           : 0;
         const highSlippage = slippagePct > 0.10;
         if (pnl <= 0) {
-          // Loss SL — allow same-day re-entry for ALL strategies as soon as indicators
-          // qualify again (a stop loss doesn't permanently invalidate the coin).
-          // Exception: if fill slipped >10% below the SL price (rug-like behaviour —
-          // price blew through the stop), block 6h regardless of strategy.
-          if (!highSlippage) {
-            // Normal loss — free the coin; re-entry fires when scan indicators reset
-            enteredToday.delete(pos.address);
-          } else {
-            // High-slippage exit (rug-like) — block 6h to avoid chasing a falling knife
-            recentSLCoins.set(pos.address, Date.now());
-          }
-          // SL cooldown: 15-min block then h1>+2% gate on regular-scan re-entries (Nov-28)
-          slReentryCooldown.set(pos.address, { exitPrice: exitFillPrice, exitTime: Date.now() });
-          // Re-entry block: 15-min evaluation window — requires originalTAScore+1 to re-enter.
-          // If not achieved within 15 min, the cleanup loop upgrades to 6h hard block.
-          const _reqScore = Math.min((pos.taTotalScoreAtEntry ?? 5) + 1, 9);
-          reentryBlock.set(pos.address, {
-            unblockAt:      Date.now() + 15 * 60 * 1000,
-            reason:         'loss_sl_pending',
-            requiredTAScore: _reqScore,
-            originalTAScore: pos.taTotalScoreAtEntry ?? 5,
-          });
-          console.log(`[REENTRY] ⏳ ${pos.symbol} 15min window (need score≥${_reqScore}) after loss SL (pnl $${pnl.toFixed(2)})`);
+          // Loss SL — realClose() already placed the 6h no-re-entry block (noReentryCoins).
+          console.log(`[REENTRY] 🔒 ${pos.symbol} loss SL (pnl $${pnl.toFixed(2)}) — 6h re-entry block active`);
         } else {
           // Profitable trailing SL (capital secured, positive P&L) — allow same-day re-entry
           enteredToday.delete(pos.address);
@@ -9321,11 +9259,8 @@ async function scanForEntries() {
   const openStrategies = STRATEGIES.filter(s => slotCount[s.id] < s.maxSlots);
   if (!openStrategies.length) return;
 
-  // ── Score threshold — slight relief (−5) when 5+ slots empty, floor at 30 ──
-  // Nov-12: fixed bug — was Math.max(MIN_SCORE, MIN_SCORE-5) which always = MIN_SCORE.
-  // Now correctly lowers to MIN_SCORE-5 (40) when 5+ slots are vacant.
-  const scoreThreshold = vacantSlots >= 5 ? Math.max(30, MIN_SCORE - 5) : MIN_SCORE;
-  if (vacantSlots >= 3) console.log(`[BOT] ${vacantSlots} slots vacant — score threshold: ${scoreThreshold}`);
+  // ── Score threshold — flat MIN_SCORE (45). No vacancy relief, no trending discount. ──
+  const scoreThreshold = MIN_SCORE;
 
   // ── Candidate pool — refreshed every 3 min; evaluation runs every 15s against cache ──
   // This decouples the 100+ DexScreener API calls (fetch phase) from the fast
@@ -9337,23 +9272,11 @@ async function scanForEntries() {
   const candidates      = _candidatePool;
   const scanTrendingMap = _candidatePoolMap;
 
-  // Clean up expired SL blocks (older than 6h)
   const nowTs = Date.now();
-  for (const [addr, ts] of recentSLCoins) {
-    if (nowTs - ts > SL_BLOCK_MS) recentSLCoins.delete(addr);
-  }
-  // noReentryCoins: 6h loss block — expiry handled lazily in isNoReentry()
-  // Clean up / upgrade expired re-entry blocks
+  // noReentryCoins (6h loss block) expires lazily in isNoReentry().
+  // reentryBlock now holds only the short profit-exit cooldowns (profit_trail 5 min / planned_tp 30 s).
   for (const [addr, blk] of reentryBlock) {
-    if (nowTs >= blk.unblockAt) {
-      if (blk.reason === 'loss_sl_pending') {
-        // 15-min window expired without qualifying TA score → upgrade to 6h hard block
-        reentryBlock.set(addr, { unblockAt: nowTs + 6 * 60 * 60 * 1000, reason: 'loss_sl_6h' });
-        console.log(`[REENTRY] 🔒 ${addr.slice(0,8)} 15min window expired without score≥${blk.requiredTAScore} → 6h block`);
-      } else {
-        reentryBlock.delete(addr);
-      }
-    }
+    if (nowTs >= blk.unblockAt) reentryBlock.delete(addr);
   }
 
   // Score and match each candidate to a strategy
@@ -9369,37 +9292,23 @@ async function scanForEntries() {
   for (const pair of candidates) {
     const addr = pair.baseToken?.address || '';
     // Dec-6: pendingEntries checked synchronously — blocks duplicate before Firestore write completes
-    if (openAddrs.has(addr) || enteredToday.has(addr) || recentSLCoins.has(addr) || pendingEntries.has(addr)
+    if (openAddrs.has(addr) || enteredToday.has(addr) || pendingEntries.has(addr)
         || isNoReentry(addr)               // Dec-7: 6h block — last exit was a loss
     ) continue;
-    // Re-entry block gate: skip coins recently exited (profit_trail/planned_tp/loss_sl_6h)
-    // loss_sl_pending gets a pass here — it goes through to the TA gate for elevated-score eval.
+    // Short profit-exit cooldown (profit_trail 5 min / planned_tp 30 s) — stops same-scan re-buy after a profit exit.
     const _rblk = reentryBlock.get(addr);
-    if (_rblk && nowTs < _rblk.unblockAt && _rblk.reason !== 'loss_sl_pending') {
-      if (diagnosticMode) {
-        const minsLeft = Math.ceil((_rblk.unblockAt - nowTs) / 60000);
-        console.log(`[REENTRY] ⛔ ${addr.slice(0, 8)} blocked (${_rblk.reason}) for ${minsLeft}min more`);
-      }
+    if (_rblk && nowTs < _rblk.unblockAt) {
       gateStats.live++;
       gateSessionStats.live++;
       continue;
     }
-    // Expired non-pending blocks: delete; expired loss_sl_pending: handled by cleanup above
-    if (_rblk && nowTs >= _rblk.unblockAt && _rblk.reason !== 'loss_sl_pending') {
-      reentryBlock.delete(addr);
-    }
 
     const result = detectStrategy(pair, openStrategies);
     if (result) {
-      // Tiered threshold: trending presence lowers the bar
-      // Base: MIN_SCORE | On 1 platform: −4 | On 2+ platforms: −8 (always relative to base)
+      // Flat threshold (45) — trending coins get no discount; trendCount kept only for the badge/log.
       const addrLower  = (result.addr || '').toLowerCase();
       const trendCount = scanTrendingMap.get(addrLower) || 0;
-      const effectiveThreshold = trendCount >= 2
-        ? Math.max(30, scoreThreshold - 8)
-        : trendCount === 1
-        ? Math.max(34, scoreThreshold - 4)
-        : scoreThreshold;
+      const effectiveThreshold = scoreThreshold;
 
       // ── TA BONUS (RSI + EMA + Bollinger + Volume, up to +20) ───────────────
       // Computed before the threshold check so it can lift near-miss coins over the bar.
@@ -9452,74 +9361,16 @@ async function scanForEntries() {
           }
         }
 
-        // ── 15-MIN RE-ENTRY WINDOW: elevated TA score check ──────────────────
-        // Coins with an active loss_sl_pending block must rescore at originalScore+1.
-        // Coins that pass are cleared and allowed to re-enter; those that fail stay
-        // blocked until the 15-min window expires, then the cleanup upgrades to 6h.
-        const _pendingBlk = reentryBlock.get(result.addr);
-        if (_pendingBlk && _pendingBlk.reason === 'loss_sl_pending') {
-          if (taState.totalScore >= _pendingBlk.requiredTAScore) {
-            reentryBlock.delete(result.addr);
-            console.log(`[REENTRY] ✅ ${result.symbol} 15min window PASSED: score ${taState.totalScore}≥${_pendingBlk.requiredTAScore} (was ${_pendingBlk.originalTAScore}) → allowing re-entry`);
-          } else {
-            const _minsLeft = Math.ceil((_pendingBlk.unblockAt - nowTs) / 60000);
-            console.log(`[REENTRY] ⏳ ${result.symbol} 15min gate: score ${taState.totalScore}/${_pendingBlk.requiredTAScore} needed (${_minsLeft}min left)`);
-            gateStats.live++;
-            gateSessionStats.live++;
-            continue;
-          }
-        }
-
-        // ── STRATEGY MINIMUM TA SCORE GATES ──────────────────────────────────
-        // PS (Pump Spec, id=4): requires totalScore ≥ 6 — weak trend filter.
-        // AM gate (was ≥7) and age-weighted gate removed Dec-2 — EPS/TA signals
-        // will govern those entries instead; data collection continues.
-        if (result.strategy.id === 4 && taState.totalScore < 6) {
-          console.log(`[PS-GATE] ❌ ${result.symbol} TA score ${taState.totalScore}/6 required for PS — skipped`);
-          gateStats.hhhl++;
-          continue;
-        }
-
-        // ── EPS ENTRY GATE (Dec-1) ────────────────────────────────────────────
-        // ── ENTRY LIQ HEALTH GATE ─────────────────────────────────────────────
-        // Minimum pool liquidity at entry: $5,000. Coins that squeaked past the
-        // scan floor but have since bled down below $5k carry high slippage risk
-        // and are more likely to hit LIQ_DRAINED shortly after entry. Skipping
-        // them here saves capital for healthier pools.
-        if ((result.liq || 0) < 5000) {
-          console.log(`[LIQ-GATE] ❌ ${result.symbol} liq $${(result.liq||0).toFixed(0)} < $5,000 minimum at entry — skipped`);
-          gateStats.liqFloor++;
-          continue;
-        }
-
-        // ── EPS at entry (per-strategy gates) ────────────────────────────────────
-        // ZN: EPS=0 strictly (cleanest entry only).
-        // GZ: EPS=1 exactly (not 0 — ZN owns that; not ≥2 — too bearish).
-        // FZ: EPS≤2 (0,1,2 allowed — ultra-fresh coins tolerate more noise; 15% SL; EPS exit handles weakness).
-        // Global hard block: EPS≥3 blocked for all (strong bearish signal).
-        // Exit EPS: progressive SL tightening during hold — EPS=1→tighten, EPS=2→tighter, EPS=3→tightest.
+        // ── ENTRY EPS + MOMENTUM GATES ────────────────────────────────────────
         {
           const _epsEntryStub  = { addr: result.addr, symbol: result.symbol, entryTime: null };
           const { score: _epsEntryScore } = computeExitPressureScore(_epsEntryStub, result.price || 0, []);
-          // Global block: EPS≥3 — too bearish for any strategy
-          if (_epsEntryScore >= 3) {
-            console.log(`[EPS-GATE] ❌ ${result.symbol} EPS=${_epsEntryScore}/5 strong bearish at entry — skipped`);
+          // Dec-7: EPS must be exactly 0 at entry for ALL zones (ZN, GZ, FZ) — no weakness accepted.
+          if (_epsEntryScore !== 0) {
+            console.log(`[EPS-GATE] ❌ ${result.symbol} EPS=${_epsEntryScore}/5 — entry requires EPS=0, skipped`);
             gateStats.hhhl++;
             continue;
           }
-          // ZN: EPS=0 strictly
-          if (result.strategy.id === 5 && _epsEntryScore !== 0) {
-            console.log(`[ZN-EPS] ❌ ${result.symbol} EPS=${_epsEntryScore} — ZN requires EPS=0 — skipped`);
-            gateStats.hhhl++;
-            continue;
-          }
-          // GZ: EPS 0 or 1 (Dec-7: 0 now allowed; ≥2 still blocked). GZ exit tightening only starts at EPS≥2.
-          if (result.strategy.id === 6 && _epsEntryScore > 1) {
-            console.log(`[GZ-EPS] ❌ ${result.symbol} EPS=${_epsEntryScore} — GZ requires EPS ≤1 — skipped`);
-            gateStats.hhhl++;
-            continue;
-          }
-          // FZ: EPS≤2 — EPS≥3 already blocked above; no additional check needed
           // ── Scan-data momentum check for new coins without price history ──
           // EPS returns 0 for brand-new coins (no priceHistory yet).
           // Use DexScreener priceChange fields from the scan result as a proxy gate.
@@ -9632,33 +9483,6 @@ async function scanForEntries() {
 
   const usedThisScan = new Set();
 
-  // ── RANGE RE-ENTRY: flag quality coins that bounced off support after range exit ──
-  // These coins already scored, passed LP gate, and appeared in qualityMatches.
-  // If they match our watchlist and show a support bounce, mark for direct entry
-  // (bypassing the pullback gate — we know the range and this IS the entry signal).
-  for (const coin of qualityMatches) {
-    const w = rangeReentryWatchlist.get(coin.addr);
-    if (!w) continue;
-    // Expire old watchlist entries
-    if (Date.now() - w.exitTime > RANGE_REENTRY_WINDOW) {
-      rangeReentryWatchlist.delete(coin.addr);
-      continue;
-    }
-    // Already in a position for this coin — watchlist entry is stale
-    if (positions.find(p => p.address === coin.addr)) {
-      rangeReentryWatchlist.delete(coin.addr);
-      continue;
-    }
-    // Price near support level and bouncing back up?
-    const atSupport = coin.price <= w.supportLevel * RANGE_SUPPORT_PCT;
-    const bouncing  = isRebounding(coin.addr);
-    const rising    = isTrendingUp(coin.addr, 3);
-    if (atSupport && (bouncing || rising)) {
-      coin._rangeReentry = true; // bypass pullback gate — this IS the re-entry signal
-      console.log(`[RANGE-REENTRY] ${coin.symbol} bouncing from support $${fmtPrice(w.supportLevel)} — flagged for entry`);
-    }
-  }
-
   // Load cfg once for the entry loop (position ceiling + tiered entry gate)
   const _entryCfg = await getTradingConfig().catch(() => ({}));
   const _entryCeiling = parseFloat(_entryCfg.positionSize) || POSITION_SIZE;
@@ -9725,51 +9549,6 @@ async function scanForEntries() {
       }
     }
 
-    // ── RANGE-TOP GUARD (id 1 / id 2 only) ─────────────────────────────────────
-    // If the bot has seen this coin ≥5 times AND its current price is in the top
-    // 20% of the observed price range, the coin is ranging — we're about to buy
-    // the top of a spike that will retrace.  Skip and wait for a lower entry.
-    if (coin.strategy.id === 1 || coin.strategy.id === 2) {
-      const hist = priceHistory.get(coin.addr) || [];
-      if (hist.length >= 5) {
-        const prices  = hist.map(h => h.price);
-        const minP    = Math.min(...prices);
-        const maxP    = Math.max(...prices);
-        const rangeSize = maxP - minP;
-        if (rangeSize > minP * 0.08) { // meaningful oscillation (>8% swing observed)
-          const posInRange = (coin.price - minP) / rangeSize;
-          if (posInRange > 0.80 && !diagnosticMode) {
-            console.log(`[RANGE-TOP] ${coin.symbol} — price in top ${(posInRange*100).toFixed(0)}% of range ($${fmtPrice(minP)}–$${fmtPrice(maxP)}) — skipping range-top entry`);
-            usedThisScan.add(coin.addr);
-            continue;
-          }
-        }
-      }
-    }
-
-    // ── SL RE-ENTRY COOLDOWN GATE (Nov-28) ───────────────────────────────────────
-    // Block re-entry of coins recently stopped out at a loss unless:
-    //   within 15 min AND price > SL exit price (quick recovery / wick), OR
-    //   after  15 min AND h1 > +2% (upward structure confirmed)
-    // Nov-29: bypass-proof — globalGatesBypass no longer skips this gate.
-    if (!diagnosticMode && !coin._momentumReentry) {
-      if (!checkSLReentryCooldown(coin)) {
-        const rec     = slReentryCooldown.get(coin.addr);
-        const elapsed = rec ? Date.now() - rec.exitTime : 0;
-        const inBlk   = elapsed < SL_REENTRY_BLOCK_MS;
-        console.log(
-          `[SL-COOLDOWN] ${coin.symbol} — blocked: ` +
-          (inBlk
-            ? `within 15min, price $${fmtPrice(coin.price)} ≤ SL exit $${fmtPrice(rec?.exitPrice)}`
-            : `h1 ${(coin.ch1||0).toFixed(1)}% ≤ ${SL_REENTRY_H1_PCT}% gate`)
-        );
-        usedThisScan.add(coin.addr);
-        continue;
-      }
-    }
-    // Clear the record on successful pass-through (position will be fresh from here)
-    if (slReentryCooldown.has(coin.addr)) slReentryCooldown.delete(coin.addr);
-
     // ── BUILD signal alert fields (used for both entered and paused-entry alerts) ──
     const s = coin.strategy;
     const isYoung = s.id === 1 && (coin.ageMinutes || 0) < 60;
@@ -9796,9 +9575,6 @@ async function scanForEntries() {
       : '';
     const explosiveBadge = coin._explosiveEntry
       ? `⚡ Explosive trend — immediate entry (m5:+${coin.m5Ch?.toFixed(1)}% h1:+${coin.ch1?.toFixed(1)}%)\n`
-      : '';
-    const rangeReentryBadge = coin._rangeReentry
-      ? `🔄 Range re-entry — support bounce confirmed\n`
       : '';
     const taBadge = coin._taBonus
       ? `📐 TA boost: +${coin._taBonus}pts (RSI/EMA/BB/Volume)\n`
@@ -9839,7 +9615,6 @@ async function scanForEntries() {
           `${trendBadge}` +
           `${pullbackBadge}` +
           `${explosiveBadge}` +
-          `${rangeReentryBadge}` +
           `${taBadge}` +
           `💡 ${s.desc}\n\n` +
           `💵 Price: $${fmtPrice(coin.price)}\n` +
@@ -9906,7 +9681,6 @@ async function scanForEntries() {
     alertCooldown.set(coin.addr, Date.now()); // set AFTER successful entry to avoid 30-min lockout on failure
     positions.push(pos);
     slotCount[coin.strategy.id]++;
-    if (coin._rangeReentry) rangeReentryWatchlist.delete(coin.addr); // watchlist fulfilled
 
     const modeHeader = coin._trendReentry
       ? (pos.tradingMode === 'real'
