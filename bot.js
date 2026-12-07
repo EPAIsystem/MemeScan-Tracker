@@ -252,7 +252,9 @@ const SURGE_AVG_TRADE_MIN   = 25;       // avg trade ≥$25 — young surging co
 const SC_RUG_DROP_PCT  = 0.30;  // 30% drop in 15s = rug signal
 const SC_RUG_WINDOW_MS = 15000; // 15-second rolling price window
 const SC_RUG_EXIT_CNT  = 2;     // 2nd signal → emergency exit all positions on coin
-const RUG_DETECT_ENABLED = false; // Nov-26: disabled — slow RPC makes rug detection ineffective; re-enable with QuickNode RPC
+const RUG_DETECT_ENABLED = true;  // Dec-7: RugCheck LP-lock/risk/holder filter RESTORED (was disabled Nov-26). Fails open on API errors; zone strategies now carry minLiq floors so the fallback path no longer rejects everything.
+const MOMENTUM_EXHAUSTION_ENABLED = false; // Dec-7: momentum-exhaustion exit discarded (closed small winners once the SL gap exceeded 10%)
+const LOSS_REENTRY_BLOCK_MS = 6 * 60 * 60 * 1000; // Dec-7: coin that exits with a loss is blocked from re-entry for 6h (persisted in Firestore, survives restarts)
 
 // ─── CAPITAL FLOOR GRACE PERIOD ──────────────────────────────────────────────
 const CAPITAL_FLOOR_GRACE_MS = 2 * 60 * 1000; // 2 min before SL floors at entryPrice
@@ -543,21 +545,23 @@ const STRATEGIES = [
     tp2x: 2.00,
     tp3x: 4.00,
     slx: 0.85,   // Dec-6: 15% SL (widened from 5% — meme-coin noise; ratchets up only)
+    minLiq: 10000, minLiqLocked: 10000, // Dec-7: floors for the RugCheck liq fallback (zone floor)
     initialTrailPct: 18,
     usePartialProfit: true,
   },
   {
     // ── GZ: Growth Zone (Dec-6 updated) ──────────────────────────────────
     // Zone: liq $35k–$250k AND age >1h to 24h. Non-overlapping with ZN.
-    // Gates: EPS=1 exactly (not 0 — ZN owns that; not ≥2 — too bearish), TA≥4 — enforced in scan loop.
+    // Gates: EPS ≤1 at entry (Dec-7; ≥2 too bearish), exit tightening from EPS≥2, TA≥4 — enforced in scan loop.
     id: 6,
     label: '🌱 GZ',
     maxSlots: 20,
-    desc: 'GZ Growth Zone — liq $35k–$250k, age >1h–24h — EPS=1, TA≥4 — LOCKED',
+    desc: 'GZ Growth Zone — liq $35k–$250k, age >1h–24h — EPS≤1 at entry, exit-EPS from 2, TA≥4 — LOCKED',
     tp1x: 1.50,
     tp2x: 2.00,
     tp3x: 4.00,
     slx: 0.85,   // Dec-6: 15% SL (widened from 5% — meme-coin noise; ratchets up only)
+    minLiq: 35000, minLiqLocked: 35000, // Dec-7: floors for the RugCheck liq fallback (zone floor)
     initialTrailPct: 18,
     usePartialProfit: true,
   },
@@ -575,6 +579,7 @@ const STRATEGIES = [
     tp2x: 2.00,
     tp3x: 4.00,
     slx: 0.85,   // Dec-6: 15% SL (widened from 5%; ratchets up only)
+    minLiq: 5000, minLiqLocked: 5000,   // Dec-7: floors for the RugCheck liq fallback (FZ also catches every coin no other zone matches)
     initialTrailPct: 18,
     usePartialProfit: true,
   },
@@ -870,8 +875,7 @@ function detectStrategy(pair, openStrategies) {
   // Zone: liq $5k–$10k AND age 5–25min. Highest-risk, highest-reward window.
   // EPS=0 and TA≥3 enforced in scan loop. 15% SL.
   const FZ = STRATEGIES.find(s => s.id === 7);
-  if (FZ && openStrategies.some(s => s.id === 7) &&
-      liq >= 5000 && liq <= 10000 && ageMinutes >= 5 && ageMinutes <= 25) {
+  const _scoreFZ = () => {
     let fzScore = 50;
     fzScore += Math.min(15, m5Txns);
     if (m5Ch > 5)        fzScore += 15; else if (m5Ch > 2) fzScore += 8;
@@ -879,8 +883,11 @@ function detectStrategy(pair, openStrategies) {
     if (ch1 !== null) { if (ch1 > 10) fzScore += 10; else if (ch1 > 3) fzScore += 5; }
     if (volMcap > 1)     fzScore += 8; else if (volMcap > 0.4) fzScore += 4;
     if (mcSweetSpot)     fzScore += 8;
-    fzScore = Math.max(0, Math.min(100, Math.round(fzScore)));
-    return { ...base, strategy: FZ, score: fzScore };
+    return Math.max(0, Math.min(100, Math.round(fzScore)));
+  };
+  if (FZ && openStrategies.some(s => s.id === 7) &&
+      liq >= 5000 && liq <= 10000 && ageMinutes >= 5 && ageMinutes <= 25) {
+    return { ...base, strategy: FZ, score: _scoreFZ() };
   }
 
   // ── ZN ZONE (Dec-6 updated) ───────────────────────────────────────────────
@@ -921,7 +928,11 @@ function detectStrategy(pair, openStrategies) {
     return { ...base, strategy: GZ, score: gzScore };
   }
 
-  // No zone matched — reject
+  // Dec-7: coins that match no zone are assigned to FZ (same FZ entry gates, 15% SL and exit rules).
+  // Previously rejected as 'noMatch' — left gaps (age <5min, liq 10k–35k under 25min, liq <35k over 1h, age >24h...).
+  if (FZ && openStrategies.some(s => s.id === 7)) {
+    return { ...base, strategy: FZ, score: _scoreFZ(), _fzFallback: true };
+  }
   return rej('noMatch');
 
   // ── LEGACY STRATEGY LOOP (disabled Dec-5 — replaced by ZN Zone) ───────────
@@ -1161,7 +1172,33 @@ const recentSLCoins = new Map();
 // Dec-6: permanent session block — any coin that closed at a loss (gainPct ≤ 0)
 // is never re-entered for the rest of the session, regardless of exit reason.
 // Profitable exits allow immediate re-entry when all other conditions are met.
-const noReentryCoins = new Set();
+// Dec-7: now a 6-hour block (addr → blockedUntil ms), persisted to Firestore 'reentry_blocks'
+// so it survives restarts/deploys. See isNoReentry() / blockReentry() / loadReentryBlocks().
+const noReentryCoins = new Map();
+function isNoReentry(addr) {
+  const until = noReentryCoins.get(addr);
+  if (!until) return false;
+  if (Date.now() >= until) { noReentryCoins.delete(addr); return false; }
+  return true;
+}
+function blockReentry(pos) {
+  const until = Date.now() + LOSS_REENTRY_BLOCK_MS;
+  noReentryCoins.set(pos.address, until);
+  if (db) {
+    db.collection('reentry_blocks').doc(String(pos.address)).set({
+      address: pos.address, symbol: pos.symbol || '', until, blockedAt: Date.now(),
+    }).catch(e => console.warn('[NO-REENTRY] persist failed:', e.message));
+  }
+}
+async function loadReentryBlocks() {
+  try {
+    const snap = await db.collection('reentry_blocks').where('until', '>', Date.now()).get();
+    snap.forEach(d => { const x = d.data(); if (x.address && x.until) noReentryCoins.set(x.address, x.until); });
+    console.log(`[NO-REENTRY] restored ${noReentryCoins.size} active 6h loss blocks from Firestore`);
+  } catch (e) {
+    console.warn('[NO-REENTRY] restore failed:', e.message);
+  }
+}
 // Jupiter quote failure cooldown — after 2 consecutive scan-level failures, skip token 30 min
 // Prevents retrying tokens Jupiter persistently can't route (empty-body 500s)
 const quoteFailCooldown      = new Map(); // addr → { count: number, until: number }
@@ -2711,12 +2748,11 @@ async function realClose(pos, exitPrice, exitReason, pnl, extraData = {}) {
     hhhlBlacklist.set(pos.address, { blacklistedAt: Date.now(), lastLH: exitPrice });
     console.log(`[HHHL] ${pos.symbol} blacklisted after exhaustion exit`);
   }
-  // Dec-6: permanent re-entry block on any unprofitable exit
+  // Dec-7: any exit with a total loss (pnl ≤ 0, partial sells included) blocks re-entry for 6 hours.
   // Profitable exits allow immediate re-entry when all other conditions are met.
-  const _closeGainPct = pos.entryPrice > 0 ? (exitPrice - pos.entryPrice) / pos.entryPrice : 0;
-  if (_closeGainPct <= 0) {
-    noReentryCoins.add(pos.address);
-    console.log(`[NO-REENTRY] ${pos.symbol} closed at ${(_closeGainPct * 100).toFixed(2)}% — blocked from re-entry this session`);
+  if ((pnl ?? 0) <= 0) {
+    blockReentry(pos);
+    console.log(`[NO-REENTRY] ${pos.symbol} closed with P&L $${(pnl ?? 0).toFixed(2)} — blocked from re-entry for 6h`);
   }
   return { ok: true, txHash, exitImpactPct };
 }
@@ -3837,7 +3873,7 @@ async function processPullbackWatchlist(positions, slotCount, usedThisScan) {
         `📊 Buy%: ${coin.buyPct.toFixed(0)}% | Liq: $${(coin.liq/1000).toFixed(0)}k\n` +
         `📈 Age: ${ageLabel} | m5: ${m5Ch>0?'+':''}${m5Ch.toFixed(1)}% | h1: ${coin.ch1!=null?(coin.ch1>0?'+':'')+coin.ch1.toFixed(1)+'%':'<1h'}\n\n` +
         tpInfo +
-        `🛑 SL: $${fmtPrice(pos.sl)} | Trail: ${pos.trailPct}% → floors at 5%\n\n` +
+        `🛑 SL: $${fmtPrice(pos.sl)} | Trail: ${pos.trailPct}% → floors at 10%\n\n` +
         `\`${coin.addr}\`\n🔗 [Chart](${coin.dexUrl})`
       );
       console.log(`[BOT] Entered ${coin.symbol} via ${s.label} (pullback) at $${coin.price}`);
@@ -7488,7 +7524,7 @@ async function _monitorPositionsInner() {
         if (_qpGainNow <= 0.05 && _qpGainNow > -0.02) { // fell back to ≤+5%, still above -2%
           const _qpStub  = { addr: pos.address, symbol: pos.symbol, entryTime: pos.enteredAt };
           const { score: _qpEPS } = computeExitPressureScore(_qpStub, _qpPriceNow, []);
-          if (_qpEPS >= 1) {
+          if (_qpEPS >= (pos.strategyId === 6 ? 2 : 1)) {
             closingNow.add(pos.id);
             let _qpDone = false;
             try {
@@ -7933,7 +7969,7 @@ async function _monitorPositionsInner() {
     // Exits early when SL gap >10% + 2-of-3 bearish signals fire simultaneously:
     //   1. RSI > 65 and declining   2. MACD declining   3. 2 consecutive red candles
     // Prevents sitting through a full reversal when the trade already has gains.
-    if (!closingNow.has(pos.id) && gainPct > 0) {
+    if (MOMENTUM_EXHAUSTION_ENABLED && !closingNow.has(pos.id) && gainPct > 0) {
       const slGapPct = pos.currentSL > 0 ? (price - pos.currentSL) / price * 100 : 0;
       if (slGapPct > 10) {
         try {
@@ -8148,7 +8184,7 @@ async function _monitorPositionsInner() {
       // After TP1 (capitalWithdrawn=true), the POST-TP1 stepped trail takes over.
       // ─────────────────────────────────────────────────────────────────────────
       if (!pos.capitalWithdrawn && !pos.tpBypassed) {
-        const preTrailPct       = (pos.tp1GainPct || 50) / 100 * 0.50; // 50% of TP1 (Nov-29: lowered from 80%)
+        const preTrailPct       = 0.10; // Dec-7: engages at +10% gain (was 50% of TP1 = +15–25%); exits if price falls 5% below peak, until TP1
         const preTrailThreshold = preTrailPct * pos.size;               // dollar threshold
         if (notionalGain >= preTrailThreshold) {
           // Dec-5: floor = 5% below ATH price (locks in gains closer to peak)
@@ -8169,7 +8205,7 @@ async function _monitorPositionsInner() {
               pos.preTrailActive     = true;
               sendTelegram(
                 `🔒 *PRE-TP1 TRAIL ACTIVE — ${pos.symbol}*\n\n` +
-                `Gain crossed +${(preTrailPct * 100).toFixed(0)}% — SL now trails at 80% of peak\n` +
+                `Gain crossed +${(preTrailPct * 100).toFixed(0)}% — exits immediately if price falls 5% below its peak\n` +
                 `📊 Current gain: *+${gainPct.toFixed(1)}%* | Floor locked: *$${trailFloor.toFixed(2)}*\n` +
                 `🎯 Rides to TP1 at +${pos.tp1GainPct || 50}% — floor rises as coin climbs\n` +
                 `🔗 [Chart](${pos.dexUrl})`
@@ -8520,7 +8556,8 @@ async function _monitorPositionsInner() {
           }
 
           // ── Detect lower-high pattern and tighten SL ─────────────────────
-          if (!pos.lhTightened && lhHighs.length >= 2) {
+          // Dec-7: only when in profit — at a loss the 15% entry floor stands
+          if (!pos.lhTightened && lhHighs.length >= 2 && gainPct > 0) {
             const lastHigh = lhHighs[lhHighs.length - 1].price;
             const prevHigh = lhHighs[lhHighs.length - 2].price;
             if (lastHigh < prevHigh) {
@@ -8621,10 +8658,10 @@ async function _monitorPositionsInner() {
         let gapPct;
         if (posMode === '50') {
           // Wide system: flat 50% until capital recovered (+50%), then −5% per +20% ATH gain
-          gapPct = Math.max(5, 50 - Math.max(0, Math.floor((ATHGainPct - 50) / 20)) * 5);
+          gapPct = Math.max(10, 50 - Math.max(0, Math.floor((ATHGainPct - 50) / 20)) * 5); // Dec-7: floor 5→10
         } else {
           // Tight system: −5% per +30% ATH gain, starting at 30%
-          gapPct = Math.max(5, 30 - Math.floor(ATHGainPct / 30) * 5);
+          gapPct = Math.max(10, 30 - Math.floor(ATHGainPct / 30) * 5); // Dec-7: floor 5→10
         }
         const gap = gapPct / 100;
 
@@ -8638,7 +8675,7 @@ async function _monitorPositionsInner() {
           pos.trailPct        = gapPct;
           pos.tightenBase     = ATH;
           sendTelegram(`📐 *SL TIGHTENED — ${pos.symbol}*\n` +
-            `Gap: ${prevGapPct}% → *${gapPct}%* | Floor: 5%\n` +
+            `Gap: ${prevGapPct}% → *${gapPct}%* | Floor: 10%\n` +
             `ATH: $${fmtPrice(ATH)} | Gain: +${ATHGainPct.toFixed(1)}%\n🔗 [Chart](${pos.dexUrl})`
           ).catch(() => {});
         }
@@ -8649,15 +8686,15 @@ async function _monitorPositionsInner() {
         if (!pos.hhhlExhausted && gainPct >= 5 && checkPositionExhaustion(pos, price)) {
           pos.hhhlExhausted    = true;
           updates.hhhlExhausted = true;
-          gapPct = 5;
-          newSL  = Math.max(pos.currentSL ?? 0, ATH * 0.95);
-          updates.trailPct  = 5;
-          pos.trailPct      = 5;
-          console.log(`[HHHL] ${pos.symbol} exhaustion — lower high detected, trail forced to 5%`);
+          gapPct = 10;
+          newSL  = Math.max(pos.currentSL ?? 0, ATH * 0.90);
+          updates.trailPct  = 10;
+          pos.trailPct      = 10;
+          console.log(`[HHHL] ${pos.symbol} exhaustion — lower high detected, trail forced to 10%`);
           sendTelegram(
             `📉 *HH/HL EXHAUSTION — ${pos.symbol}*\n` +
             `New peak failed to exceed previous — trend weakening\n` +
-            `Trail tightened to *5%* | ATH: $${fmtPrice(ATH)} | SL: $${fmtPrice(newSL)}\n` +
+            `Trail tightened to *10%* | ATH: $${fmtPrice(ATH)} | SL: $${fmtPrice(newSL)}\n` +
             `Gain: +${gainPct.toFixed(1)}%\n🔗 [Chart](${pos.dexUrl})`
           ).catch(() => {});
         }
@@ -8688,7 +8725,8 @@ async function _monitorPositionsInner() {
           const raRSI        = computeRSI(raCandles);
           const currentSLNow = updates.currentSL ?? pos.currentSL;
           if (raRSI !== null) {
-            const targetGap  = getRSIAdaptiveSLPct(raRSI);
+            // Dec-7: RSI-adaptive trail begins from the 15% entry floor — never tighter than 15% below price
+            const targetGap  = Math.max(getRSIAdaptiveSLPct(raRSI), 0.15);
             const rsiBasedSL = price * (1 - targetGap);
             if (rsiBasedSL > currentSLNow * 1.001) {
               const lastC        = raCandles[raCandles.length - 1];
@@ -8756,7 +8794,9 @@ async function _monitorPositionsInner() {
           }
           continue;  // skip updatePosition — position is closed
 
-        } else if (epsScore >= 1) {
+        } else if (epsScore >= (pos.strategyId === 6 ? 2 : 1)) {
+          // Dec-7: exit tightening starts at EPS≥1 for ZN/FZ (and others), EPS≥2 for GZ (GZ may enter carrying EPS 1).
+          // Applies at any time, irrespective of the 15% entry floor.
           // ── EPS=1–4 + TA weighting: tighten, grace, or hold (Dec-4) ────
           // TA > 3  → position has momentum, hold + keep EPS/SL monitoring
           // TA 2-3  → moderate TA: 1-cycle (60s) grace before tightening
@@ -9302,7 +9342,7 @@ async function scanForEntries() {
   for (const [addr, ts] of recentSLCoins) {
     if (nowTs - ts > SL_BLOCK_MS) recentSLCoins.delete(addr);
   }
-  // noReentryCoins is session-permanent — no cleanup needed
+  // noReentryCoins: 6h loss block — expiry handled lazily in isNoReentry()
   // Clean up / upgrade expired re-entry blocks
   for (const [addr, blk] of reentryBlock) {
     if (nowTs >= blk.unblockAt) {
@@ -9330,7 +9370,7 @@ async function scanForEntries() {
     const addr = pair.baseToken?.address || '';
     // Dec-6: pendingEntries checked synchronously — blocks duplicate before Firestore write completes
     if (openAddrs.has(addr) || enteredToday.has(addr) || recentSLCoins.has(addr) || pendingEntries.has(addr)
-        || noReentryCoins.has(addr)        // Dec-6: permanent block — closed at a loss this session
+        || isNoReentry(addr)               // Dec-7: 6h block — last exit was a loss
     ) continue;
     // Re-entry block gate: skip coins recently exited (profit_trail/planned_tp/loss_sl_6h)
     // loss_sl_pending gets a pass here — it goes through to the TA gate for elevated-score eval.
@@ -9473,9 +9513,9 @@ async function scanForEntries() {
             gateStats.hhhl++;
             continue;
           }
-          // GZ: EPS=1 exactly (not 0, not ≥2)
-          if (result.strategy.id === 6 && _epsEntryScore !== 1) {
-            console.log(`[GZ-EPS] ❌ ${result.symbol} EPS=${_epsEntryScore} — GZ requires EPS=1 exactly — skipped`);
+          // GZ: EPS 0 or 1 (Dec-7: 0 now allowed; ≥2 still blocked). GZ exit tightening only starts at EPS≥2.
+          if (result.strategy.id === 6 && _epsEntryScore > 1) {
+            console.log(`[GZ-EPS] ❌ ${result.symbol} EPS=${_epsEntryScore} — GZ requires EPS ≤1 — skipped`);
             gateStats.hhhl++;
             continue;
           }
@@ -9895,7 +9935,7 @@ async function scanForEntries() {
       `📈 Age: ${ageLabel} | m5: ${coin.m5Ch>0?'+':''}${coin.m5Ch.toFixed(1)}% | h1: ${coin.ch1!=null?(coin.ch1>0?'+':'')+coin.ch1.toFixed(1)+'%':'<1h'}\n` +
       `🧠 RSI@entry: ${coin._entryRSI ?? '—'} | MACD: ${coin._entryMACDDir ?? '—'} | ${getLiqBucket(coin.liq||0)} liq | ${getAgeBucket(coin.ageMinutes||0)}\n\n` +
       tpInfo +
-      `🛑 SL: $${fmtPrice(pos.sl)} | Trail: ${pos.trailPct}% → floors at 5%\n\n` +
+      `🛑 SL: $${fmtPrice(pos.sl)} | Trail: ${pos.trailPct}% → floors at 10%\n\n` +
       `\`${coin.addr}\`\n🔗 [Chart](${coin.dexUrl})`
     );
     console.log(`[BOT] Entered ${coin.symbol} via ${s.label} at $${coin.price}`);
@@ -10105,6 +10145,9 @@ async function main() {
     setInterval(() => pollTelegramCommands().catch(() => {}), 3000);
     return; // exits main() but setInterval keeps Node.js alive
   }
+
+  // Dec-7: restore active 6h loss re-entry blocks so deploys/restarts don't clear them
+  await loadReentryBlocks();
 
   // ── Restore persisted bypass flags (Nov-12) ────────────────────────────────
   // Flags are now saved to Firestore so they survive restarts.
