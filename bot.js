@@ -535,7 +535,7 @@ const STRATEGIES = [
   },
   {
     // ── GZ: Growth Zone (Dec-6 updated) ──────────────────────────────────
-    // Zone: liq $35k–$250k AND age >1h to 24h. Non-overlapping with ZN.
+    // Zone: liq $35k–$250k AND age >1h to 6h (MAX_NORMAL_AGE_MIN). Non-overlapping with ZN.
     // Gates: EPS ≤1 at entry (Dec-7; ≥2 too bearish), exit tightening from EPS≥2, TA≥4 — enforced in scan loop.
     id: 6,
     label: '🌱 GZ',
@@ -893,11 +893,11 @@ function detectStrategy(pair, openStrategies) {
   }
 
   // ── GZ GROWTH ZONE (Dec-6 updated) ───────────────────────────────────────
-  // Zone: liq $35k–$250k AND age >1h to 24h. Non-overlapping with ZN.
+  // Zone: liq $35k–$250k AND age >1h to 6h (MAX_NORMAL_AGE_MIN). Non-overlapping with ZN.
   // EPS=1 exactly (not 0 — ZN owns that; not ≥2 — too bearish) and TA≥4 enforced in scan loop.
   const GZ = STRATEGIES.find(s => s.id === 6);
-  const _inGZZone = liq >= 35000 && liq <= 250000 && ageMinutes > 60 && ageMinutes <= 1440;
-  if (GZ && openStrategies.some(s => s.id === 6) && _inGZZone) {
+  const _inGZZone = liq >= 35000 && liq <= 250000 && ageMinutes > 60 && ageMinutes <= MAX_NORMAL_AGE_MIN;
+  const _scoreGZ = () => {
     let gzScore = 50;
     gzScore += Math.min(15, m5Txns);
     if (m5Ch > 5)        gzScore += 15; else if (m5Ch > 2) gzScore += 8;
@@ -905,11 +905,24 @@ function detectStrategy(pair, openStrategies) {
     if (ch1 !== null) { if (ch1 > 10) gzScore += 10; else if (ch1 > 3) gzScore += 5; }
     if (mcSweetSpot)     gzScore += 8;
     if (volMcap > 1)     gzScore += 8; else if (volMcap > 0.4) gzScore += 4;
-    // Age bonus within GZ's window
     if (ageMinutes <= 360)  gzScore += 8;   // 1–6h sweet spot
-    else if (ageMinutes <= 720) gzScore += 4; // 6–12h decent
-    gzScore = Math.max(0, Math.min(100, Math.round(gzScore)));
-    return { ...base, strategy: GZ, score: gzScore };
+    return Math.max(0, Math.min(100, Math.round(gzScore)));
+  };
+  if (GZ && openStrategies.some(s => s.id === 6) && _inGZZone) {
+    return { ...base, strategy: GZ, score: _scoreGZ() };
+  }
+
+  // Dec-7: normal maximum entry age is 6h. A coin older than that is entered ONLY when it is
+  // actively trading up (tight m5/h1 gains, strong buy share, real activity, real liquidity).
+  // It rides GZ's rules and must also pass the stricter TA (dir≥3, str≥2) + EPS=0 in the scan loop.
+  if (ageMinutes > MAX_NORMAL_AGE_MIN) {
+    const _buyShare = m5Txns > 0 ? m5Buys / m5Txns : 0;
+    const _upOK = m5Ch >= UP_MIN_M5_PCT && ch1 !== null && ch1 >= UP_MIN_H1_PCT &&
+                  m5Txns >= UP_MIN_M5_TXNS && _buyShare >= UP_MIN_BUY_SHARE && liq >= UP_MIN_LIQ;
+    if (GZ && openStrategies.some(s => s.id === 6) && _upOK) {
+      return { ...base, strategy: GZ, score: _scoreGZ(), _upExempt: true };
+    }
+    return rej('age');
   }
 
   // Dec-7: coins that match no zone are assigned to FZ (same FZ entry gates, 15% SL and exit rules).
@@ -4242,6 +4255,97 @@ async function fetchCoinCandles(pairAddress, ageMinutes) {
   return candles;
 }
 
+// ═════════════════════════════════════════════════════════════════════════════
+// REAL 1-MINUTE CANDLES (Dec-7) — GeckoTerminal OHLCV for TA + EPS
+// Before: TA/EPS ran on candles the bot built from its own 15-s scans, which only
+// start after a coin first passes the score → a fresh coin had 0–2 candles and the
+// gates were effectively blind. Now the full minute history is fetched from the
+// market at evaluation time and merged with the bot's live ticks for the newest minutes.
+// ═════════════════════════════════════════════════════════════════════════════
+const TA_MIN_AGE_MIN       = 45;    // TA + EPS entry gates apply to coins this old or older; younger use the Young Momentum Score
+const MAX_NORMAL_AGE_MIN   = 360;   // normal maximum entry age = 6h; older only if actively trading up
+const UP_MIN_M5_PCT        = 4;     // "actively trading up" (coins > 6h): m5 change ≥ +4%
+const UP_MIN_H1_PCT        = 10;    //                                      h1 change ≥ +10%
+const UP_MIN_M5_TXNS       = 20;    //                                      ≥ 20 txns in 5 min
+const UP_MIN_BUY_SHARE     = 0.60;  //                                      buys ≥ 60% of 5-min txns
+const UP_MIN_LIQ           = 35000; //                                      liquidity ≥ $35k
+const YOUNG_MIN_SCORE      = 7;     // Young Momentum Score needed (max 11) for coins < 45 min
+const CANDLE_1M_TTL_MS     = 60_000;
+const candle1mStore = new Map();    // addr → { candles (oldest-first, API), ts }
+
+async function ensureCandles1m(addr, pairAddress) {
+  if (!addr || !pairAddress) return [];
+  const c = candle1mStore.get(addr);
+  if (c && Date.now() - c.ts < CANDLE_1M_TTL_MS) return c.candles;
+  let candles = [];
+  try { candles = await fetchOHLCV(pairAddress, 'solana', 'minute', 1, 100); } catch (e) { candles = []; }
+  // Store even an empty result (timestamped) so a failing/rate-limited call isn't retried every 15 s.
+  if (candles.length || !c) candle1mStore.set(addr, { candles, ts: Date.now() });
+  else c.ts = Date.now();
+  if (candle1mStore.size > 400) {
+    let drop = 100;
+    for (const k of candle1mStore.keys()) { candle1mStore.delete(k); if (--drop <= 0) break; }
+  }
+  return candle1mStore.get(addr)?.candles || [];
+}
+
+// API candles + the bot's own live 1-min candles for any minutes newer than the API data.
+function getMergedCandles1m(addr) {
+  const real = candle1mStore.get(addr)?.candles || [];
+  const live = buildCandlesFromHistory(addr, 60_000);
+  if (!real.length) return live;
+  const merged = real.map(c => ({ ...c }));
+  const lastTs = merged[merged.length - 1].ts;
+  for (const lc of live) {
+    if (lc.ts < lastTs) continue;
+    if (lc.ts === lastTs) {
+      const m = merged[merged.length - 1];
+      m.high = Math.max(m.high, lc.high); m.low = Math.min(m.low, lc.low); m.close = lc.close;
+    } else {
+      merged.push({ ...lc, vol: 0, noVol: true });
+    }
+  }
+  return merged;
+}
+
+// ── YOUNG MOMENTUM SCORE (coins 1–44 min old) — max 11, pass ≥ YOUNG_MIN_SCORE ──
+// Heavy TA (ADX 15 candles, MACD 29) cannot work on a coin this young, so the
+// entry decision uses direct momentum evidence instead. EPS is exit-only for these.
+function computeYoungMomentumScore(result, candles) {
+  const d = {}; let score = 0;
+  const n = candles.length;
+  // 1) last 3 one-min candles rising with higher lows (+2)
+  if (n >= 3) {
+    const a = candles[n - 3], b = candles[n - 2], c = candles[n - 1];
+    if (b.close > a.close && c.close > b.close && b.low >= a.low && c.low >= b.low) { score += 2; d.candles = '3↑HL✓'; }
+    else d.candles = 'no-3↑HL';
+  } else d.candles = `${n}c<3`;
+  // 2) buy pressure over the last 5 min (+2 at ≥55%, +3 at ≥65%)
+  const m5T = result.m5Txns || 0;
+  const buyShare = m5T > 0 ? (result.m5Buys || 0) / m5T * 100 : 0;
+  if (buyShare >= 65) { score += 3; d.buys = `${buyShare.toFixed(0)}%✓✓`; }
+  else if (buyShare >= 55) { score += 2; d.buys = `${buyShare.toFixed(0)}%✓`; }
+  else d.buys = `${buyShare.toFixed(0)}%`;
+  // 3) transaction velocity, 5 min (+1 at ≥15, +2 at ≥30)
+  if (m5T >= 30) { score += 2; d.txns = `${m5T}✓✓`; }
+  else if (m5T >= 15) { score += 1; d.txns = `${m5T}✓`; }
+  else d.txns = `${m5T}`;
+  // 4) 5-min change between +2% and +25% (+2)
+  const m5Ch = result.m5Ch ?? 0;
+  if (m5Ch >= 2 && m5Ch <= 25) { score += 2; d.m5 = `${m5Ch.toFixed(1)}%✓`; } else d.m5 = `${m5Ch.toFixed(1)}%`;
+  // 5) 5-min volume above the coin's own average 5-min pace (+1)
+  const avg5 = (result.vol24 || 0) / Math.max(1, (result.ageMinutes || 1) / 5);
+  if ((result.m5Vol || 0) > avg5 && avg5 > 0) { score += 1; d.vol = 'above-pace✓'; } else d.vol = 'below-pace';
+  // 6) price not at the top of its last-10-minute range (+1)
+  if (n >= 3) {
+    const last10 = candles.slice(-10);
+    const hi = Math.max(...last10.map(c => c.high)), lo = Math.min(...last10.map(c => c.low));
+    const pos = hi > lo ? ((result.price || last10[last10.length - 1].close) - lo) / (hi - lo) : 1;
+    if (pos < 0.85) { score += 1; d.range = `${(pos * 100).toFixed(0)}%✓`; } else d.range = `${(pos * 100).toFixed(0)}%(top)`;
+  } else d.range = 'n/a';
+  return { score, pass: n >= 1 && score >= YOUNG_MIN_SCORE, details: d, candles: n };
+}
+
 /**
  * Maps RSI zone to trailing SL gap (decimal). Ratchet applies — only tighten.
  * RSI > 80 → 5%  |  70-80 → 10%  |  65-70 → 15%  |  50-65 → 27%
@@ -4485,8 +4589,8 @@ function computeTATrendScore(addr, ageMinutes, result) {
   };
 
   try {
-    const candleMs = getCandleMs(ageMinutes);
-    const candles  = buildCandlesFromHistory(addr, candleMs);
+    // Dec-7: real GeckoTerminal 1-min candles (merged with live ticks); last 60 = 1-hour window.
+    const candles  = getMergedCandles1m(addr).slice(-60);
     const n        = candles.length;
 
     // ── 1-2 candle proxy (coin too fresh for TA — m5Ch stand-in) ─────────────
@@ -4786,8 +4890,8 @@ function computeExitPressureScore(pos, currentPrice, allPositions) {
     // 1-min candles allow EPS signals to fire in 5–15 min instead of 60+ min.
     // RSI divergence needs 12 candles → 12 min. CMF/SAR need 5 candles → 5 min.
     // This is fast enough to act before most meme coin stop-losses hit.
-    const CANDLE_MS = 1 * 60 * 1000;
-    const candles   = buildCandlesFromHistory(addr, CANDLE_MS);
+    // Dec-7: real GeckoTerminal 1-min candles merged with live ticks (see getMergedCandles1m).
+    const candles   = getMergedCandles1m(addr);
     const n         = candles.length;
 
     // ── Signal 1: RSI Sharp Drop (MEME — Dec-3 redesign) ─────────────────
@@ -4840,7 +4944,16 @@ function computeExitPressureScore(pos, currentPrice, allPositions) {
         vals.rvolEx = ratio != null ? `${ratio}% of avg` : 'noVol';
       }
     } else {
-      vals.rvolEx = `${hist.length}pts<13`;
+      // Not enough live ticks yet — use real candle volume (API candles only; live-built candles carry no volume).
+      const _vc = candles.filter(c => c.vol > 0 && !c.noVol);
+      if (_vc.length >= 13) {
+        const rAvg = _vc.slice(-3).reduce((a, c) => a + c.vol, 0) / 3;
+        const pAvg = _vc.slice(-13, -3).reduce((a, c) => a + c.vol, 0) / 10;
+        if (pAvg > 0 && rAvg < pAvg * 0.50) { score += 1; signals.rvolEx = true; vals.rvolEx = `${(rAvg / pAvg * 100).toFixed(0)}% of avg (candles)`; }
+        else vals.rvolEx = pAvg > 0 ? `${(rAvg / pAvg * 100).toFixed(0)}% of avg (candles)` : 'noVol';
+      } else {
+        vals.rvolEx = `${hist.length}pts<13`;
+      }
     }
 
     // ── Signal 3: CMF Negative (price-proxy MFM, MEME — Dec-3) ──────────────
@@ -9330,52 +9443,11 @@ async function scanForEntries() {
         const m5Sells = (result.m5Txns || 0) - (result.m5Buys || 0);
         recordPriceHistory(result.addr, price, result.score, result.m5Vol || 0, result.m5Buys || 0, Math.max(0, m5Sells));
 
-        // ── TA TREND GATE (Nov-30) ────────────────────────────────────────────
-        // Primary entry gate: multi-indicator TA scoring replaces HH/HL + RSI.
-        // Dir(≥2) + Str(≥1-2) required; thresholds scale with candle count.
-        const taState = computeTATrendScore(result.addr, result.ageMinutes || 0, result);
-        if (!taState.canEnter) {
-          gateStats.hhhl++;
-          if (diagnosticMode) {
-            const d = taState.details;
-            console.log(`[TA-GATE] ❌ ${result.symbol} dir:${taState.directionScore}/str:${taState.strengthScore} [${taState.entryMode}] ema:${d.ema} macd:${d.macd} bb:${d.bbDir} slope:${d.linSlope} di:${d.di} adx:${d.adx} bb✓:${d.bbStr} obv:${d.obv} rsi:${d.rsi} n:${d.candles}`);
-          }
-          continue;
-        }
-        console.log(`[TA-GATE] ✅ ${result.symbol} dir:${taState.directionScore}/str:${taState.strengthScore}=${taState.totalScore} [${taState.entryMode}] atr:${taState.atr?.toFixed(8) ?? 'n/a'} | ema:${taState.details.ema} macd:${taState.details.macd} slope:${taState.details.linSlope} obv:${taState.details.obv} rsi:${taState.details.rsi}`);
-        coinSwingState.set(result.addr, { ...taState, updatedAt: Date.now() });
-
-        // ── PER-STRATEGY STRICT TA GATES (Dec-6) ─────────────────────────────
-        // Global TA gate is 20% looser (total≥4 std / total≥2 young) for W2 breadth.
-        // ZN: total≥5 str≥2 std / total≥3 dir≥2 young (strict, locked).
-        // GZ and W2 ride the global gate — no extra tighten here.
-        if (result.strategy.id === 5) {
-          const _znYoung    = taState.entryMode === 'young';
-          const _znMinTotal = _znYoung ? 3 : 5;
-          const _znMinStr   = _znYoung ? 1 : 2;
-          const _znMinDir   = 2;
-          if (taState.totalScore < _znMinTotal || taState.strengthScore < _znMinStr || taState.directionScore < _znMinDir) {
-            console.log(`[ZN-TA] ❌ ${result.symbol} TA ${taState.totalScore}(dir:${taState.directionScore}/str:${taState.strengthScore}) < ZN min ${_znMinTotal}(dir:${_znMinDir}/str:${_znMinStr}) — skipped`);
-            gateStats.hhhl++;
-            continue;
-          }
-        }
-
-        // ── ENTRY EPS + MOMENTUM GATES ────────────────────────────────────────
+        // ── MOMENTUM GATE (cheap — runs before any API call) ──────────────────
+        // EPS/TA read candles; DexScreener priceChange fields are a free first screen.
         {
-          const _epsEntryStub  = { addr: result.addr, symbol: result.symbol, entryTime: null };
-          const { score: _epsEntryScore } = computeExitPressureScore(_epsEntryStub, result.price || 0, []);
-          // Dec-7: EPS must be exactly 0 at entry for ALL zones (ZN, GZ, FZ) — no weakness accepted.
-          if (_epsEntryScore !== 0) {
-            console.log(`[EPS-GATE] ❌ ${result.symbol} EPS=${_epsEntryScore}/5 — entry requires EPS=0, skipped`);
-            gateStats.hhhl++;
-            continue;
-          }
-          // ── Scan-data momentum check for new coins without price history ──
-          // EPS returns 0 for brand-new coins (no priceHistory yet).
-          // Use DexScreener priceChange fields from the scan result as a proxy gate.
-          const _entryM5 = result.m5Ch  ?? 0;
-          const _entryH1 = result.ch1   ?? 0;
+          const _entryM5 = result.m5Ch ?? 0;
+          const _entryH1 = result.ch1  ?? 0;
           if (_entryM5 < -3) {
             console.log(`[MOM-GATE] ❌ ${result.symbol} m5=${_entryM5.toFixed(1)}% — price falling at entry, skipped`);
             gateStats.hhhl++;
@@ -9383,6 +9455,65 @@ async function scanForEntries() {
           }
           if (_entryH1 < -15 && _entryM5 < 0) {
             console.log(`[MOM-GATE] ❌ ${result.symbol} h1=${_entryH1.toFixed(1)}% m5=${_entryM5.toFixed(1)}% — hourly decline + falling, skipped`);
+            gateStats.hhhl++;
+            continue;
+          }
+        }
+
+        // ── REAL 1-MIN CANDLES (GeckoTerminal), cached 60 s ───────────────────
+        await ensureCandles1m(result.addr, result.pairAddress);
+        const _c1m    = getMergedCandles1m(result.addr);
+        const _ageMin = result.ageMinutes || 0;
+
+        if (_ageMin < TA_MIN_AGE_MIN) {
+          // ── YOUNG COIN (1–44 min): Young Momentum Score replaces TA + EPS entry gates ──
+          const ym = computeYoungMomentumScore(result, _c1m);
+          if (!ym.pass) {
+            console.log(`[YOUNG-GATE] ❌ ${result.symbol} (${_ageMin.toFixed(0)}min) score ${ym.score}/11 < ${YOUNG_MIN_SCORE} | candles:${ym.details.candles} buys:${ym.details.buys} txns:${ym.details.txns} m5:${ym.details.m5} vol:${ym.details.vol} range:${ym.details.range} n:${ym.candles}`);
+            gateStats.hhhl++;
+            continue;
+          }
+          console.log(`[YOUNG-GATE] ✅ ${result.symbol} (${_ageMin.toFixed(0)}min) score ${ym.score}/11 | candles:${ym.details.candles} buys:${ym.details.buys} txns:${ym.details.txns} m5:${ym.details.m5} vol:${ym.details.vol} range:${ym.details.range}`);
+          coinSwingState.set(result.addr, { directionScore: 0, strengthScore: 0, totalScore: ym.score, canEnter: true, entryMode: 'youngMomentum', atr: null, details: ym.details, updatedAt: Date.now() });
+        } else {
+          // ── MATURE COIN (≥45 min): full TA on real 1-min candles + EPS=0 ──────
+          if (_c1m.length < 15) {
+            console.log(`[TA-GATE] ❌ ${result.symbol} only ${_c1m.length} one-minute candles (<15) — not enough trading history, skipped`);
+            gateStats.hhhl++;
+            continue;
+          }
+          const taState = computeTATrendScore(result.addr, _ageMin, result);
+          if (!taState.canEnter) {
+            gateStats.hhhl++;
+            if (diagnosticMode) {
+              const d = taState.details;
+              console.log(`[TA-GATE] ❌ ${result.symbol} dir:${taState.directionScore}/str:${taState.strengthScore} [${taState.entryMode}] ema:${d.ema} macd:${d.macd} bb:${d.bbDir} slope:${d.linSlope} di:${d.di} adx:${d.adx} bb✓:${d.bbStr} obv:${d.obv} rsi:${d.rsi} n:${d.candles}`);
+            }
+            continue;
+          }
+          console.log(`[TA-GATE] ✅ ${result.symbol} dir:${taState.directionScore}/str:${taState.strengthScore}=${taState.totalScore} [${taState.entryMode}] atr:${taState.atr?.toFixed(8) ?? 'n/a'} | ema:${taState.details.ema} macd:${taState.details.macd} slope:${taState.details.linSlope} obv:${taState.details.obv} rsi:${taState.details.rsi}`);
+          coinSwingState.set(result.addr, { ...taState, updatedAt: Date.now() });
+
+          // Coins older than 6h (actively-trading-up exception): stricter TA — dir≥3, str≥2.
+          if (result._upExempt && (taState.directionScore < 3 || taState.strengthScore < 2)) {
+            console.log(`[UP-EXEMPT] ❌ ${result.symbol} (${(_ageMin / 60).toFixed(1)}h) TA dir:${taState.directionScore}/str:${taState.strengthScore} < dir≥3/str≥2 — skipped`);
+            gateStats.hhhl++;
+            continue;
+          }
+
+          // ZN (25–60 min zone): strict TA for its ≥45-min part — total≥5, dir≥2, str≥2.
+          if (result.strategy.id === 5 &&
+              (taState.totalScore < 5 || taState.strengthScore < 2 || taState.directionScore < 2)) {
+            console.log(`[ZN-TA] ❌ ${result.symbol} TA ${taState.totalScore}(dir:${taState.directionScore}/str:${taState.strengthScore}) < ZN min 5(dir:2/str:2) — skipped`);
+            gateStats.hhhl++;
+            continue;
+          }
+
+          // EPS must be exactly 0 at entry (real candles now feed all four signals).
+          const _epsEntryStub = { addr: result.addr, symbol: result.symbol, entryTime: null };
+          const { score: _epsEntryScore } = computeExitPressureScore(_epsEntryStub, result.price || 0, []);
+          if (_epsEntryScore !== 0) {
+            console.log(`[EPS-GATE] ❌ ${result.symbol} EPS=${_epsEntryScore}/5 — entry requires EPS=0, skipped`);
             gateStats.hhhl++;
             continue;
           }
