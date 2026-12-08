@@ -821,16 +821,14 @@ function detectStrategy(pair, openStrategies) {
       // BB is ONLY for genuine oversold recovery: coin crashed 20–85%,
       // h1 turning up, m5 actively bouncing NOW with strong buyer conviction.
       if (strategyFiltersActive) {
-        if (s.minAgeDays != null && ageDays < s.minAgeDays) { match = false; } // ≥ 1h — PS takes the sub-1h coins
-        if (match) match = ch24 <= s.maxCh24           // genuinely crashed (ch24 ≤ –20%)
-             && ch24 >= s.minCh24           // not a dead coin (≥ –85%)
+        // Dec-8: slim gate — keep identity criteria only (bounce thesis)
+        // Removed: buyPct, m5Txns (TA gate handles activity/momentum quality)
+        if (match) match = ch24 <= s.maxCh24           // genuinely crashed
+             && ch24 >= s.minCh24           // not a dead coin
              && ch1 >= s.minCh1             // h1 turning — not in freefall
              && ch1 <= s.maxCh1             // h1 not already mooned
-             && (s.minCh6 == null || ch6 >= s.minCh6)
-             && m5Ch >= s.minM5Ch           // ACTIVELY bouncing in last 5 min (≥+1.5%)
-             && buyPct >= s.minBuyPct       // strong buyer dominance (≥65%)
-             && liq >= s.minLiqLocked       // relaxed floor — filterByLpLock enforces strict floor for unlocked LP
-             && m5Txns >= s.minM5Txns;
+             && m5Ch >= s.minM5Ch           // actively bouncing NOW
+             && liq >= s.minLiqLocked;      // liq floor
       }
       // Nov-18: scoring runs regardless of strategyFiltersActive (matches AM/SC/OR pattern)
       // so BB competes fairly in diagnostic mode instead of always scoring 0
@@ -858,18 +856,11 @@ function detectStrategy(pair, openStrategies) {
       if (s.minAgeMinutes != null && ageMinutes < s.minAgeMinutes) { match = false; } // 1h floor — PS covers <1h
       if (s.maxMcap       != null && mcap       > s.maxMcap)       { match = false; } // 500k mcap cap (always-on)
       if (strategyFiltersActive) {
-        if (s.minAgeDays    != null && ageDays    < s.minAgeDays)    { match = false; } // age lower cap
-        if (s.maxAgeDays    != null && ageDays    > s.maxAgeDays)    { match = false; } // 6h upper cap
-        if (m5Txns < s.minM5Txns)  { match = false; }
-        if (m5Ch < s.minM5Ch)      { match = false; } // POSITIVE direction required (was abs)
-        if (ch1 < s.minCh1)        { match = false; }
-        if (s.maxCh1 != null && ch1 > s.maxCh1) { match = false; } // already ran too hard — buying the top
-        if (buyPct < s.minBuyPct)  { match = false; }
-        if (liq < s.minLiqLocked)  { match = false; } // relaxed floor — strict floor enforced in filterByLpLock for unlocked LP
-        if (s.maxLiq != null && liq > s.maxLiq) { match = false; } // Nov-26: 30k liq ceiling
-        if (s.minMcap != null && mcap < s.minMcap) { match = false; } // Nov-26: $15k mcap floor
-        // Anti-manipulation: require meaningful avg trade size (from strategy definition)
-        if (s.minAvgTrade != null && avgTrade !== null && avgTrade < s.minAvgTrade) { match = false; }
+        // Dec-8: slim gate — keep identity criteria only (positive momentum direction)
+        // Removed: m5Txns, buyPct, age ranges, maxLiq, minMcap, minAvgTrade (TA gate handles these)
+        if (m5Ch < s.minM5Ch)      { match = false; } // POSITIVE direction required
+        if (ch1 < s.minCh1)        { match = false; } // h1 not in deep downtrend
+        if (liq < s.minLiqLocked)  { match = false; } // liq floor
       }
       if (match) {
         score += Math.min(20, m5Txns / 2);         // very active = more confidence
@@ -900,17 +891,14 @@ function detectStrategy(pair, openStrategies) {
       // Nov-19: always-on guard — apply even when strategy filters bypassed
       if (s.maxMcap != null && mcap > s.maxMcap) { match = false; } // $500k mcap cap
       if (strategyFiltersActive) {
-        if (s.minAgeDays != null && ageDays < s.minAgeDays) { match = false; } // ≥ 1h — PS takes the sub-1h coins
-        if (s.maxAgeDays != null && ageDays > s.maxAgeDays) { match = false; } // over 24h → AM
-        if (m5Ch < s.minM5Ch)      { match = false; } // must be moving in last 5 min
-        if (m5Txns < s.minM5Txns)  { match = false; } // must be very active
-        if (ch1 < s.minCh1)        { match = false; } // h1 confirms uptrend
-        if (buyPct < s.minBuyPct)  { match = false; }
-        if (liq < s.minLiqLocked)  { match = false; } // relaxed floor — strict floor enforced in filterByLpLock for unlocked LP
-        // Stricter anti-manipulation for Surge Catch (high-risk, bot-targeted strategy)
+        // Dec-8: slim gate — keep surge identity + anti-manipulation
+        // Removed: m5Txns min, buyPct, ch1 min, age ranges (TA gate handles these)
+        if (m5Ch < s.minM5Ch)      { match = false; } // surge signal — must be moving hard NOW
+        if (liq < s.minLiqLocked)  { match = false; } // liq floor
+        // Anti-manipulation (kept — SC is high-risk bot-targeted strategy)
         if (avgTrade !== null && avgTrade < ANTI_MANIP_SC_AVG_TRADE) { match = false; }
         if (m5Txns > ANTI_MANIP_SC_TXNS_MAX)                         { match = false; }
-        if (mcLiqRatio > ANTI_MANIP_MC_LIQ_RATIO_MAX_LOCKED)         { match = false; } // 40× gate — filterByLpLock tightens to 30× for unlocked LP
+        if (mcLiqRatio > ANTI_MANIP_MC_LIQ_RATIO_MAX_LOCKED)         { match = false; }
       }
       if (match) {
         score += Math.min(25, m5Ch * 3);             // bigger m5 move = higher score
@@ -939,17 +927,12 @@ function detectStrategy(pair, openStrategies) {
       // Nov-11: pump.fun/PumpSwap coins now allowed — all strategies compete freely.
       // Nov-12: minAgeDays = 1 — any coin ≥ 1 day old qualifies for Old Recovery.
       if (strategyFiltersActive) {
-        if (ageDays < s.minAgeDays)  { match = false; }
-        if (ch24 < s.minCh24)        { match = false; }
-        if (ch1 < s.minCh1)          { match = false; }
-        if (ch1 > s.maxCh1)          { match = false; } // spike guard
-        if (s.minCh6 != null && ch6 < s.minCh6) { match = false; } // 6h sustained momentum
-        // Enter quickly when momentum is live — m5 must also be positive right now
-        if (s.minM5Ch != null && m5Ch < s.minM5Ch) { match = false; }
-        if (buyPct < s.minBuyPct)    { match = false; }
-        if (liq < s.minLiqLocked)    { match = false; } // relaxed floor — strict floor enforced in filterByLpLock for unlocked LP
-        if (buys24 < s.minBuys24)    { match = false; }
-        if (s.minAvgTrade != null && avgTrade !== null && avgTrade < s.minAvgTrade) { match = false; } // real buyers only
+        // Dec-8: slim gate — keep recovery direction identity only
+        // Removed: buyPct, buys24, minCh6, minM5Ch, minAgeDays, minAvgTrade (TA gate handles these)
+        if (ch24 < s.minCh24)        { match = false; } // 24h must be trending up (recovery identity)
+        if (ch1 < s.minCh1)          { match = false; } // h1 must be up too
+        if (ch1 > s.maxCh1)          { match = false; } // spike guard — not already mooned
+        if (liq < s.minLiqLocked)    { match = false; } // liq floor
       }
       if (match) {
         score += Math.min(15, ch24 / 3);
@@ -977,21 +960,14 @@ function detectStrategy(pair, openStrategies) {
         // Nov-19: always-on guard — apply even when strategy filters bypassed
         if (s.minAgeMinutes != null && ageMinutes < s.minAgeMinutes) { match = false; } // 5-min rug-at-birth floor
         if (strategyFiltersActive) {
-          // < 1 hour only — older coins route to SC/AM
-          if (s.maxAgeDays    != null && ageDays    > s.maxAgeDays)    { match = false; }
-          // h1 must be strongly up — confirms an uptrend is running
-          if (ch1 === null || ch1 < s.minH1Ch)              { match = false; }
-          // m5 in pullback zone — not at the peak, not in freefall
+          // Dec-8: slim gate — keep pullback identity + 2-sided trading check
+          // Removed: ch1 min, buyPct, m5Txns, age ceiling, liq/mcap ceilings (TA gate handles these)
+          // m5 in pullback zone — the core PS identity signal
           if (m5Ch < s.minM5Ch || m5Ch > s.maxM5Ch)         { match = false; }
           // at least one sell — confirms real 2-sided trading (not 100% buy-only pump)
           if (m5Sells < (s.minM5Sells || 1))                 { match = false; }
-          if (buyPct < s.minBuyPct)                          { match = false; }
-          if (m5Txns < s.minM5Txns)                          { match = false; }
-          if (liq < s.minLiq)                                { match = false; }
-          if (s.maxLiq != null && liq > s.maxLiq)           { match = false; } // Nov-26: 30k liq ceiling
-          if (s.minMcap != null && mcap < s.minMcap)        { match = false; } // Nov-26: $15k mcap floor
-          if (s.maxMcap != null && mcap > s.maxMcap)        { match = false; } // Nov-26: $120k mcap cap
-          if (mcLiqRatio > s.maxMcLiqRatio)                  { match = false; }
+          if (liq < s.minLiq)                                { match = false; } // liq floor
+          if (mcLiqRatio > s.maxMcLiqRatio)                  { match = false; } // thin pool guard
         }
       } // end else (isPumpFun || isPumpSwap)
 
@@ -2388,13 +2364,14 @@ async function processManualQueue() {
             ageMinutes: result.ageMinutes,
           };
 
+          enteredToday.add(item.address); // Dec-8: claim BEFORE await — prevents race-condition duplicate entry
           const pos = await enterPosition(coin);
           if (!pos) {
             // Real mode with no matching wallet for this chain
+            enteredToday.delete(item.address); // undo claim if entry failed
             await doc.ref.update({ status: 'skipped', reason: 'no_wallet', processedAt: Date.now() });
             continue;
           }
-          enteredToday.add(item.address);
           await doc.ref.update({ status: 'entered', enteredPositionId: pos.id, botScore, processedAt: Date.now() });
           positions.push(pos);
           await sendTelegram(
@@ -8866,41 +8843,19 @@ async function scanForEntries() {
           }
         }
 
-        // ── STRATEGY MINIMUM TA SCORE GATES (Dec-1) ──────────────────────────
-        // PS (Pump Spec, id=4): requires totalScore ≥ 6 — weak trend filter
-        // AM (Active Momentum, id=1): requires totalScore ≥ 7 — raised from 6 after 0/5 WR data
-        if (result.strategy.id === 4 && taState.totalScore < 6) {
-          console.log(`[PS-GATE] ❌ ${result.symbol} TA score ${taState.totalScore}/6 required for PS — skipped`);
+        // ── STRATEGY MINIMUM TA SCORE GATES (Dec-8: lowered to ≥5 for AM+PS) ──
+        // PS (Pump Spec, id=4): requires totalScore ≥ 5
+        // AM (Active Momentum, id=1): requires totalScore ≥ 5 (was 7, lowered Dec-8)
+        // Age-weighted gate removed Dec-8 — base TA gate (canEnter) is sufficient
+        if (result.strategy.id === 4 && taState.totalScore < 5) {
+          console.log(`[PS-GATE] ❌ ${result.symbol} TA score ${taState.totalScore}/5 required for PS — skipped`);
           gateStats.hhhl++;
           continue;
         }
-        if (result.strategy.id === 1 && taState.totalScore < 7) {
-          console.log(`[AM-GATE] ❌ ${result.symbol} TA score ${taState.totalScore}/7 required for AM — skipped`);
+        if (result.strategy.id === 1 && taState.totalScore < 5) {
+          console.log(`[AM-GATE] ❌ ${result.symbol} TA score ${taState.totalScore}/5 required for AM — skipped`);
           gateStats.hhhl++;
           continue;
-        }
-
-        // ── AGE-WEIGHTED TA SCORE GATE (Dec-1) ───────────────────────────────
-        // Data shows: coins 6-24h → 0% WR, -44.6% avg; coins 1-7d → 11% WR, -16.6% avg.
-        // Require stronger TA confirmation for coins past their initial momentum window.
-        //   <2h: existing canEnter gate sufficient (young/proxy mode handles these)
-        //   2–24h: totalScore ≥ 5 (must show real direction + strength to enter)
-        //   24h+:  totalScore ≥ 6 (older coins need clearly confirmed trend to justify entry)
-        {
-          const _ageMin = result.ageMinutes || 0;
-          if (_ageMin >= 120 && _ageMin < 1440) {         // 2h – 24h band
-            if (taState.totalScore < 5) {
-              console.log(`[AGE-GATE] ❌ ${result.symbol} age ${Math.round(_ageMin/60)}h TA ${taState.totalScore}/5 required (2–24h band) — skipped`);
-              gateStats.hhhl++;
-              continue;
-            }
-          } else if (_ageMin >= 1440) {                    // 24h+ band
-            if (taState.totalScore < 6) {
-              console.log(`[AGE-GATE] ❌ ${result.symbol} age ${Math.round(_ageMin/1440).toFixed(1)}d TA ${taState.totalScore}/6 required (24h+ band) — skipped`);
-              gateStats.hhhl++;
-              continue;
-            }
-          }
         }
 
         // ── EPS ENTRY GATE (Dec-1) ────────────────────────────────────────────
