@@ -5546,6 +5546,46 @@ async function pollTelegramCommands() {
         continue;
       }
 
+      // ── /gates [on] — show gate status or restore all 4 to Dec-1 state ────────────
+      if (text === '/gates' || text === '/gates on') {
+        if (text === '/gates on') {
+          // Restore all 4 to Dec-1 "fully active" state
+          globalGatesBypass   = false;
+          tierGateBypass      = false;
+          lpLockBypass        = false;
+          strategyFiltersActive = true;
+          await saveBypassFlags();
+          await sendTelegram(
+            `✅ *ALL GATES RESTORED — Dec-1 state*\n\n` +
+            `🔒 Global gates:      ON (filtering)\n` +
+            `🔒 Tier gates:        ON (filtering)\n` +
+            `🔒 LP lock check:     ON (filtering)\n` +
+            `✅ Strategy filters:  ON (active)\n\n` +
+            `All 4 gate filters now match the Dec-1 11:44 PM baseline.\n` +
+            `Saved to Firestore — survives restarts.\n\n` +
+            `_Send /gates anytime to check current state._`
+          );
+        } else {
+          // Show current state only — no changes
+          const g  = globalGatesBypass   ? '⚠️ OFF (bypassed)' : '✅ ON';
+          const t  = tierGateBypass      ? '⚠️ OFF (bypassed)' : '✅ ON';
+          const lp = lpLockBypass        ? '⚠️ OFF (bypassed)' : '✅ ON';
+          const sf = strategyFiltersActive ? '✅ ON'            : '⚠️ OFF (bypassed)';
+          const allGood = !globalGatesBypass && !tierGateBypass && !lpLockBypass && strategyFiltersActive;
+          await sendTelegram(
+            `🔧 *GATE STATUS*\n\n` +
+            `Global gates:      ${g}\n` +
+            `Tier gates:        ${t}\n` +
+            `LP lock check:     ${lp}\n` +
+            `Strategy filters:  ${sf}\n\n` +
+            (allGood
+              ? `✅ All gates at Dec-1 baseline.`
+              : `⚠️ Some gates are off. Send */gates on* to restore all to Dec-1 state.`)
+          );
+        }
+        continue;
+      }
+
       // ── /skiptp <addr1> [addr2 …] — per-position TP bypass ──────────────────────
       // Toggles tpBypassed on each named position. When bypassed:
       //   • TP1 (capital recovery) is skipped
