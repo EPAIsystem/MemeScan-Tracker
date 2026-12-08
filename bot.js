@@ -1059,7 +1059,7 @@ let globalGatesBypass   = false; // /skipgates toggle — bypasses all global fi
 let tierGateBypass      = false; // /skiptiers toggle — bypasses tiered entry gates only (default ON)
 let lpLockBypass        = false; // /skiplp toggle  — bypasses filterByLpLock() for diagnostics
 let autoEntryPaused     = false; // /pauseentry toggle — signals alert but bot skips auto-entry
-let slTrailMode         = '30';  // /slbase toggle — SL trail base: '30' = tight 6-phase | '50' = wide phase
+let slTrailMode         = '20';  // /slbase toggle — SL trail base: '20' = 2-phase (default) | '30' = tight 6-phase | '50' = wide phase
 let telegramOffset      = 0; // for Telegram command polling
 
 // ─── TREND-CONFIRMED ADDRESSES (partial-auto mode) ───────────────────────────
@@ -2117,7 +2117,7 @@ async function enterPosition(coin, overrides = {}) {
     const swingResult = await analyzeSwingData(coin.pairAddress, coin.ageMinutes, effectiveEntry, isGroupA);
     skipEntry        = swingResult.skipEntry;      // skip if price at top of recent range
     lowerLowDetected = swingResult.lowerLow;       // skip if downtrend (lower-low detected)
-    swingSL          = effectiveEntry * (slTrailMode === '50' ? 0.50 : 0.70);
+    swingSL          = effectiveEntry * (slTrailMode === '50' ? 0.50 : slTrailMode === '20' ? 0.80 : 0.70);
   }
 
   if (skipEntry) {
@@ -2197,7 +2197,7 @@ async function enterPosition(coin, overrides = {}) {
     taTotalScoreAtEntry: coinSwingState.get(coin.addr)?.totalScore ?? null,
     // Universal progressive trail state — gap % of ATH gain given back (Phase 3)
     slTrailMode: slTrailMode,            // locked at entry — never changes after ('30' or '50')
-    trailPct:    slTrailMode === '50' ? 50 : 30,  // current gap integer % (50→5 or 30→5)
+    trailPct:    slTrailMode === '50' ? 50 : slTrailMode === '20' ? 20 : 30,  // current gap integer % (50→5, 20→10, or 30→5)
     tightenBase: null,   // ATH at last tighten event
     // Progressive withdrawal tracking (Nov-12)
     originalPositionSize: posSize,  // dollar amount at entry — used for $20 withdrawal calc
@@ -5751,22 +5751,34 @@ async function pollTelegramCommands() {
         continue;
       }
 
-      // ── /slbase [30|50] — toggle SL trail mode ──────────────────────────────────
+      // ── /slbase [20|30|50] — set SL trail mode ──────────────────────────────────
+      // '20' = 2-phase (default): −20% pre-+10% gain, −10% with break-even floor post
       // '30' = tight 6-phase (30%→5%), '50' = wide phase (50%→5% after recovery)
       // Existing positions keep whatever mode they were entered in.
-      if (text === '/slbase' || text === '/slbase 30' || text === '/slbase 50') {
-        if (text === '/slbase 30')      slTrailMode = '30';
+      if (text === '/slbase' || text === '/slbase 20' || text === '/slbase 30' || text === '/slbase 50') {
+        if (text === '/slbase 20')      slTrailMode = '20';
+        else if (text === '/slbase 30') slTrailMode = '30';
         else if (text === '/slbase 50') slTrailMode = '50';
-        else slTrailMode = slTrailMode === '30' ? '50' : '30'; // toggle
+        else slTrailMode = slTrailMode === '20' ? '30' : slTrailMode === '30' ? '50' : '20'; // cycle 20→30→50→20
         await saveBypassFlags();
-        if (slTrailMode === '30') {
+        if (slTrailMode === '20') {
+          await sendTelegram(
+            `📐 *SL TRAIL: 2-PHASE MODE (20% → 10%) ✅ DEFAULT*\n\n` +
+            `New entries will use the 2-phase trail:\n` +
+            `• Phase 0 (pre-+10% gain): −20% from ATH, trails up only\n` +
+            `• Phase 1 (+10%+ gain): −10% from ATH, floor at entry price\n` +
+            `• EPS still fires first when sell pressure detected\n\n` +
+            `_Existing positions keep their original trail mode._\n` +
+            `Send /slbase to cycle to 30% mode.`
+          );
+        } else if (slTrailMode === '30') {
           await sendTelegram(
             `📐 *SL TRAIL: TIGHT MODE (30%)*\n\n` +
             `New entries will use the 6-phase tight trail:\n` +
             `• Entry SL: −30% from entry price\n` +
             `• Tightens: 30%→25%→20%→15%→10%→5% (per +30% ATH gain)\n\n` +
             `_Existing positions keep their original trail mode._\n` +
-            `Send /slbase to switch to wide 50% mode.`
+            `Send /slbase to cycle to 50% wide mode.`
           );
         } else {
           await sendTelegram(
@@ -5776,7 +5788,7 @@ async function pollTelegramCommands() {
             `• Flat 50% gap until +50% ATH gain (capital recovery)\n` +
             `• Then tightens: −5% per +20% ATH gain, floor at 5%\n\n` +
             `_Existing positions keep their original trail mode._\n` +
-            `Send /slbase to switch to tight 30% mode.`
+            `Send /slbase to cycle back to 2-phase 20% mode.`
           );
         }
         continue;
@@ -6815,7 +6827,7 @@ async function detectAndRecoverOrphans(force = false) {
           address:           orphan.mintAddress,
           chain:             'solana',
           entryPrice:        price,
-          currentSL:         price * (slTrailMode === '50' ? 0.50 : 0.70),
+          currentSL:         price * (slTrailMode === '50' ? 0.50 : slTrailMode === '20' ? 0.80 : 0.70),
           peakPrice:         price,
           size:              usdValue,
           remaining:         1.0,
@@ -6837,7 +6849,7 @@ async function detectAndRecoverOrphans(force = false) {
           liquidityAtEntry:  liq,
           mcap,
           slTrailMode:       slTrailMode,
-          trailPct:          slTrailMode === '50' ? 50 : 30,
+          trailPct:          slTrailMode === '50' ? 50 : slTrailMode === '20' ? 20 : 30,
         };
 
         await ref.set(recoveryPos);
@@ -8015,29 +8027,39 @@ async function monitorPositions() {
 
       } else {
         // ── SL TRAIL — integer arithmetic (float-safe, Nov-20) ──────────
-        // pos.slTrailMode = '30' (default): 30%→25%→20%→15%→10%→5% per 30% ATH gain
+        // pos.slTrailMode = '20' (default): 2-phase — 20% gap pre-+10% gain, 10% gap (break-even floor) post
+        // pos.slTrailMode = '30': 30%→25%→20%→15%→10%→5% per 30% ATH gain
         // pos.slTrailMode = '50': flat 50% until +50% ATH gain, then −5% per +20% gain
         // SL = ATH × (1 − gapPct/100). Only moves UP (ratchet via Math.max).
         // Integer comparisons prevent JS float drift (0.30−0.05−0.05 ≠ 0.20 exactly).
         const ATH        = currentPeak;
         const ATHGainPct = (ATH - pos.entryPrice) / pos.entryPrice * 100;
-        const posMode    = pos.slTrailMode || '30';
+        const posMode    = pos.slTrailMode || '20';
 
         // Work in integer percentages — no floating-point drift
         let gapPct;
         if (posMode === '50') {
           // Wide system: flat 50% until capital recovered (+50%), then −5% per +20% ATH gain
           gapPct = Math.max(5, 50 - Math.max(0, Math.floor((ATHGainPct - 50) / 20)) * 5);
+        } else if (posMode === '20') {
+          // Dec-8: 2-phase trail — 20% gap pre-+10% gain, 10% gap (with break-even floor) post-+10% gain
+          const entryGainPct = pos.entryPrice > 0 ? (ATH - pos.entryPrice) / pos.entryPrice * 100 : 0;
+          gapPct = entryGainPct >= 10 ? 10 : 20;
         } else {
-          // Tight system: −5% per +30% ATH gain, starting at 30%
+          // Tight system ('30'): −5% per +30% ATH gain, starting at 30%
           gapPct = Math.max(5, 30 - Math.floor(ATHGainPct / 30) * 5);
         }
         const gap = gapPct / 100;
 
-        newSL = Math.max(pos.currentSL ?? 0, ATH * (1 - gap));
+        if (posMode === '20' && gapPct === 10) {
+          // Phase 1: 10% from ATH, never below entry price (break-even protection)
+          newSL = Math.max(pos.currentSL ?? 0, pos.entryPrice, ATH * 0.90);
+        } else {
+          newSL = Math.max(pos.currentSL ?? 0, ATH * (1 - gap));
+        }
 
         // Persist trail state; notify on tighten — integer comparison, no float drift
-        const prevGapPct = pos.trailPct != null ? Math.round(pos.trailPct) : (posMode === '50' ? 50 : 30);
+        const prevGapPct = pos.trailPct != null ? Math.round(pos.trailPct) : (posMode === '50' ? 50 : posMode === '20' ? 20 : 30);
         if (gapPct < prevGapPct) {
           updates.trailPct    = gapPct;
           updates.tightenBase = ATH;
@@ -9474,7 +9496,7 @@ async function main() {
   lpLockBypass          = !!startCfg.lpOpen;
   strategyFiltersActive = !(startCfg.stratsSkipped ?? true); // Nov-19: default OFF — only age/mcap guards active
   autoEntryPaused          = !!startCfg.autoEntryPaused;
-  slTrailMode              = startCfg.slTrailMode || '30';
+  slTrailMode              = startCfg.slTrailMode || '20';
   diagnosticMode           = false; // Dec-1: permanently disabled — paper mode IS the diagnostic
   diagnosticReal           = false;
   diagnosticTradeCount     = startCfg.diagTradeCount || 0;
