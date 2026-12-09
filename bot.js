@@ -1060,6 +1060,8 @@ const closingNow    = new Set();
 // before entering. Each entry: { qualifiedAt, qualifiedPrice, low, inFlatZone, coin, expiry }
 const pullbackWatchlist = new Map();
 const SL_BLOCK_MS   = 6 * 60 * 60 * 1000; // 6 hours
+// Dec-9b: one-time amnesty — stop-loss exits before this moment no longer block re-entry after a restart
+const REENTRY_RESET_AT = Date.UTC(2026, 11, 9, 11, 55);
 let scanCount = 0;
 // Daily loss limit state — set true when limit hit, cleared on /restart
 let dayHaltedToday      = false;
@@ -2158,6 +2160,10 @@ async function enterPosition(coin, overrides = {}) {
     }
   }
 
+  // Dec-9b: fixed wide stop — PS/AM/SC -40%, BB/OR -30% (overrides ATR/swing stop)
+  if (overrides.sl == null) {
+    swingSL = effectiveEntry * ([4, 1, 2].includes(s.id) ? 0.60 : 0.70);
+  }
   const slFloor        = swingSL ?? fixedFloor;
   const initialSLPrice = slFloor;
 
@@ -7561,19 +7567,16 @@ async function monitorPositions() {
       }
     }
 
-    // ── STOP LADDER (Dec-9) ───────────────────────────────────────────────
-    // Peak never reached +2%        -> stop is never wider than -5% from entry.
-    // Peak reached +2% but not +5%  -> stop locks at +2% above entry.
-    // Peak reached +5%              -> existing trailing logic takes over.
-    // Stops only ever tighten (max with the existing SL), never loosen.
-    {
-      const _g = (price - pos.entryPrice) / pos.entryPrice;
-      if (_g >= 0.02 && !pos.reached2) { pos.reached2 = true; updates.reached2 = true; }
-      if (_g >= 0.05 && !pos.reached5) { pos.reached5 = true; updates.reached5 = true; }
-      const _floor = pos.reached5 ? null : pos.reached2 ? pos.entryPrice * 1.02 : pos.entryPrice * 0.95;
-      if (_floor && (pos.currentSL ?? 0) < _floor) {
-        pos.currentSL = _floor; updates.currentSL = _floor;
-        console.log(`[STOP-LADDER] ${pos.symbol} SL set to $${fmtPrice(_floor)} (${pos.reached2 ? '+2%' : '-5%'} rule)`);
+    // ── WIDE STOPS (Dec-9b) ────────────────────────────────────────────────
+    // PS / AM / SC: stop at -40% from entry.  BB / OR: stop at -30%.
+    // Positions opened with a tighter stop are widened once (unless trailing has already started).
+    // After that the existing trailing logic only ever raises the SL.
+    if (!pos.slV2 && !pos.trailingActive) {
+      const _wf = pos.entryPrice * ([4, 1, 2].includes(pos.strategyId) ? 0.60 : 0.70);
+      pos.slV2 = true; updates.slV2 = true;
+      if ((pos.currentSL ?? 0) > _wf) {
+        pos.currentSL = _wf; updates.currentSL = _wf; pos.slFloor = _wf; updates.slFloor = _wf;
+        console.log(`[WIDE-SL] ${pos.symbol} SL widened to $${fmtPrice(_wf)}`);
       }
     }
 
@@ -9655,8 +9658,10 @@ async function main() {
     const _rb = await db.collection('paper_config').doc('reentry').get();
     if (_rb.exists) {
       const _d = _rb.data() || {}, _n = Date.now();
+      if ((_d.savedAt || 0) >= REENTRY_RESET_AT) {
       for (const [k, v] of Object.entries(_d.blocks || {})) if (v && v.unblockAt > _n) reentryBlock.set(k, v);
       for (const [k, t] of Object.entries(_d.recentSL || {})) if (_n - t < SL_BLOCK_MS) recentSLCoins.set(k, t);
+      }
       console.log(`[REENTRY] restored ${reentryBlock.size} blocks + ${recentSLCoins.size} SL blocks after restart`);
     }
   } catch (e) { console.warn('[REENTRY] restore failed:', e.message); }
@@ -9690,7 +9695,7 @@ async function main() {
       if (!addr) return;
       trendConfirmedAddrs.add(addr);    // eligible for partial-auto re-entry
       // Only block full re-entry for loss exits (SL/FLOOR) — TP exits may legitimately re-enter
-      if (data.exitReason && (data.exitReason.includes('SL') || data.exitReason.includes('FLOOR'))) {
+      if (data.exitReason && (data.closedAt || 0) >= REENTRY_RESET_AT && (data.exitReason.includes('SL') || data.exitReason.includes('FLOOR'))) {
         enteredToday.add(addr);
       }
     });
