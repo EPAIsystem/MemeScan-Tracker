@@ -43,6 +43,8 @@ const DAILY_LOSS_LIMIT= -0.30;
 const graduationGrace = new Map(); // pos.id → grace-expires timestamp (ms)
 const posLastLiq      = new Map(); // pos.id → liquidity seen on the previous monitor tick
 const posPeakLiq      = new Map(); // pos.id → highest liquidity seen since entry (for trailing liq exit)
+const posLiqBreach    = new Map(); // pos.id → consecutive ticks liq has been below the exit floor (confirmation)
+const posRecentPrices = new Map(); // pos.id → [{t, p}] last 5 min of prices (BB/OR fast-drop exit)
 
 // ─── DIAGNOSTIC MODE ──────────────────────────────────────────────────────────
 // When on: bypasses all filters (except DIAG_MIN_LIQ), raises slot cap to 100,
@@ -2591,6 +2593,8 @@ async function realClose(pos, exitPrice, exitReason, pnl, extraData = {}) {
   graduationGrace.delete(pos.id);
   posLastLiq.delete(pos.id);
   posPeakLiq.delete(pos.id);
+  posLiqBreach.delete(pos.id);
+  posRecentPrices.delete(pos.id);
   // HH/HL: blacklist coin after exhaustion exit — no re-entry until new HH/HL forms
   if (pos.hhhlExhausted) {
     hhhlBlacklist.set(pos.address, { blacklistedAt: Date.now(), lastLH: exitPrice });
@@ -7043,20 +7047,28 @@ async function monitorPositions() {
     const { price, liq: currentLiq } = priceCache.get(pos.address) || { price: null, liq: null };
     if (!price || price <= 0) continue;
 
-    // ── LIQUIDITY DRAIN EXIT ──────────────────────────────────────────────────
-    // Trailing liq exit: tracks peak liq since entry. Exit threshold = max($2,500 floor,
-    // 30% of peak liq). Once peak is set it only goes up — acts like a trailing stop
-    // loss but for liquidity. High-liq coins get a proportionally higher safety floor,
-    // protecting against slippage that grows as pool depth shrinks.
-    // PumpSwap coins keep the 4-min graduation grace window (migration, not rug).
+    // ── LIQUIDITY DRAIN EXIT (Dec-9, all strategies) ─────────────────────────
+    // Tracks peak liq since entry (seeded with liq at entry). Exit when liq falls to 70% of
+    // that peak (i.e. 30% of the pool wiped) so we leave while the remaining pool can still
+    // absorb the sale — profit or loss. $2,500 absolute floor stays as a backstop.
+    // Confirmation: 2 consecutive ticks (~1s) below the line, unless liq is already < $2,500
+    // (then exit immediately) — guards against a single glitchy liquidity reading.
     if (currentLiq !== null) {
-      const _prevPeak = posPeakLiq.get(pos.id) ?? currentLiq;
+      const _prevPeak = posPeakLiq.get(pos.id) ?? Math.max(currentLiq, pos.liquidityAtEntry || 0);
       const _newPeak  = Math.max(_prevPeak, currentLiq);
       posPeakLiq.set(pos.id, _newPeak);
     }
     const _peakLiq       = posPeakLiq.get(pos.id) ?? currentLiq ?? 0;
-    const _liqExitFloor  = Math.max(2500, _peakLiq * 0.30);
-    if (currentLiq !== null && currentLiq < _liqExitFloor && !closingNow.has(pos.id)) {
+    const _liqExitFloor  = Math.max(2500, _peakLiq * 0.70);
+    let _liqBreached = false;
+    if (currentLiq !== null && currentLiq < _liqExitFloor) {
+      const _n = (posLiqBreach.get(pos.id) || 0) + 1;
+      posLiqBreach.set(pos.id, _n);
+      _liqBreached = currentLiq < 2500 || _n >= 2;
+    } else {
+      posLiqBreach.delete(pos.id);
+    }
+    if (_liqBreached && !closingNow.has(pos.id)) {
       if (pos.isUngraduated) {
         // ── PumpSwap: apply graduation grace window ──────────────────────────
         const _now     = Date.now();
@@ -7123,7 +7135,7 @@ async function monitorPositions() {
           await sendTelegram(
             `⚠️ *LIQ DRAINED — EMERGENCY EXIT*\n\n` +
             `*${pos.symbol}* ${pos.strategyLabel}\n` +
-            `💧 Liq $${currentLiq < 1 ? '<1' : currentLiq.toFixed(0)} hit trailing floor $${_liqExitFloor.toFixed(0)} (peak: $${_peakLiq.toFixed(0)}) — rug pull risk\n` +
+            `💧 Liq $${currentLiq < 1 ? '<1' : currentLiq.toFixed(0)} fell to $${_liqExitFloor.toFixed(0)} floor (peak: $${_peakLiq.toFixed(0)}, ≥30% of pool gone) — exiting while exit is still possible\n` +
             `📥 Entry: $${fmtPrice(pos.entryPrice)} → Exit: $${fmtPrice(exitFillPrice)}\n` +
             `${fmtTradeResult(pos.size, pnl)}\n🔗 [Chart](${pos.dexUrl})` +
             `${_result.txHash ? `\n📡 [Tx](https://solscan.io/tx/${_result.txHash})` : ''}`
@@ -7132,6 +7144,46 @@ async function monitorPositions() {
           console.log(`[BOT] LIQ_DRAINED ${pos.symbol}: liq=$${currentLiq?.toFixed(0)}`);
         } catch(e) {
           console.error(`[BOT] LIQ_DRAINED close failed for ${pos.symbol}:`, e);
+          closingNow.delete(pos.id);
+        }
+        continue;
+      }
+    }
+    // ── FAST-DROP EXIT — BB / OR only (Dec-9) ─────────────────────────────────
+    // Bounce/recovery entries that fail do so violently. While the position has not yet
+    // reached +10% (trail hasn't taken over), exit if price falls ≥15% from its highest
+    // price in the last 5 minutes. Avoids riding a failed bounce down the wide initial SL.
+    if ((pos.strategyId === 0 || pos.strategyId === 3) && !closingNow.has(pos.id)) {
+      const _nowT = Date.now();
+      const _hist = posRecentPrices.get(pos.id) || [];
+      _hist.push({ t: _nowT, p: price });
+      while (_hist.length && _nowT - _hist[0].t > 5 * 60 * 1000) _hist.shift();
+      posRecentPrices.set(pos.id, _hist);
+      const _hi5      = _hist.reduce((m, x) => Math.max(m, x.p), 0);
+      const _athGain  = (Math.max(pos.peakPrice || pos.entryPrice, price) - pos.entryPrice) / pos.entryPrice * 100;
+      if (_athGain < 10 && _hi5 > 0 && price <= _hi5 * 0.85 && (_nowT - new Date(pos.enteredAt).getTime()) > 3000) {
+        closingNow.add(pos.id);
+        try {
+          const exitFillPrice = pos.tradingMode === 'paper'
+            ? simulateFillPrice(price, pos.size * pos.remaining, currentLiq || pos.liquidityAtEntry || 0, false)
+            : price;
+          const exitPnL = (exitFillPrice - pos.entryPrice) / pos.entryPrice * pos.size * pos.remaining;
+          const pnl     = (pos.pnl || 0) + exitPnL;
+          const _result = await realClose(pos, exitFillPrice, 'FAST_DROP', pnl);
+          if (!_result?.ok) continue;
+          await updateDailyStats(exitPnL, exitPnL > 0, !!pos.isManual, calcExitFeeUsd(pos, price, exitFillPrice, pos.remaining, _result.exitImpactPct), pos.strategyId ?? null);
+          await sendTelegram(
+            `⚡ *FAST DROP EXIT*\n\n` +
+            `*${pos.symbol}* ${pos.strategyLabel}\n` +
+            `📉 Price fell ${((1 - price / _hi5) * 100).toFixed(1)}% from its 5-min high while still near entry (ATH gain ${_athGain.toFixed(1)}%)\n` +
+            `📥 Entry: $${fmtPrice(pos.entryPrice)} → Exit: $${fmtPrice(exitFillPrice)}\n` +
+            `${fmtTradeResult(pos.size, pnl)}\n🔗 [Chart](${pos.dexUrl})` +
+            `${_result.txHash ? `\n📡 [Tx](https://solscan.io/tx/${_result.txHash})` : ''}`
+          );
+          enteredToday.delete(pos.address);
+          console.log(`[BOT] FAST_DROP ${pos.symbol}: ${price} vs 5-min high ${_hi5}`);
+        } catch(e) {
+          console.error(`[BOT] FAST_DROP close failed for ${pos.symbol}:`, e);
           closingNow.delete(pos.id);
         }
         continue;
