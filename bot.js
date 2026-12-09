@@ -8946,7 +8946,19 @@ async function scanForEntries() {
         // Primary entry gate: multi-indicator TA scoring replaces HH/HL + RSI.
         // Dir(≥2) + Str(≥1-2) required; thresholds scale with candle count.
         const taState = computeTATrendScore(result.addr, result.ageMinutes || 0, result);
-        if (!taState.canEnter) {
+        // Dec-9 per-strategy TA bars (Manny):
+        //   AM / SC / PS (fast coins): lighter bar — total ≥3, dir ≥2, str ≥1 at ANY candle count
+        //   BB: base bar (total ≥5, dir ≥2, str ≥2)   OR: base bar AND total ≥6
+        // Proxy/synthetic modes (too few candles, no scores) keep the base canEnter result.
+        const _sid     = result.strategy.id;
+        const _scored  = taState.entryMode !== 'proxy' && taState.entryMode !== 'synthetic';
+        let _taPass    = taState.canEnter;
+        if (_scored && (_sid === 1 || _sid === 2 || _sid === 4)) {
+          _taPass = taState.totalScore >= 3 && taState.directionScore >= 2 && taState.strengthScore >= 1;
+        } else if (_scored && _sid === 3) {
+          _taPass = taState.canEnter && taState.totalScore >= 6;
+        }
+        if (!_taPass) {
           gateStats.hhhl++;
           if (diagnosticMode) {
             const d = taState.details;
@@ -8974,23 +8986,8 @@ async function scanForEntries() {
           }
         }
 
-        // ── STRATEGY MINIMUM TA SCORE GATES ──────────────────────────────────
-        // PS (Pump Spec, id=4): requires totalScore ≥ 5 (Dec-9: lowered from 6).
-        // AM gate (was ≥7) and age-weighted gate removed Dec-2 — EPS/TA signals
-        // will govern those entries instead; data collection continues.
-        if (result.strategy.id === 4 && taState.totalScore < 5) {
-          console.log(`[PS-GATE] ❌ ${result.symbol} TA score ${taState.totalScore}/5 required for PS — skipped`);
-          gateStats.hhhl++;
-          continue;
-        }
-        // Dec-9: AM minimum TA gate ≥5 re-added per Manny (was ≥7 on Dec-1, none on Dec-2)
-        if (result.strategy.id === 1 && taState.totalScore < 5) {
-          console.log(`[AM-GATE] ❌ ${result.symbol} TA score ${taState.totalScore}/5 required for AM — skipped`);
-          gateStats.hhhl++;
-          continue;
-        }
+        // Strategy TA bars now applied in the TA gate above (Dec-9). Age-weighted gate stays removed.
 
-        // ── EPS ENTRY GATE (Dec-1) ────────────────────────────────────────────
         // ── ENTRY LIQ HEALTH GATE ─────────────────────────────────────────────
         // Minimum pool liquidity at entry: $5,000. Coins that squeaked past the
         // scan floor but have since bled down below $5k carry high slippage risk
@@ -9002,21 +8999,18 @@ async function scanForEntries() {
           continue;
         }
 
-        // Even with a strong TA score, if the coin already shows ≥3 bearish
-        // exhaustion signals (RSI divergence, RVol exhaustion, CMF negative,
-        // SAR flip), entering now means buying into an already-reversing move.
+        // ── EPS ENTRY GATE (Dec-9: must be 0 for ALL strategies) ──────────────
+        // Any sign of exit pressure (RSI divergence, RVol exhaustion, CMF negative,
+        // SAR flip) blocks entry — buying into weakness is not allowed.
         // Correlation defense is excluded at entry (no position exists yet).
         // We pass an empty array for allPositions to skip that signal naturally.
         {
           const _epsEntryStub  = { addr: result.addr, symbol: result.symbol, entryTime: null };
           const _epsEntryScore = computeExitPressureScore(_epsEntryStub, result.price || 0, []);
-          if (_epsEntryScore >= 3) {
-            console.log(`[EPS-GATE] ❌ ${result.symbol} EPS=${_epsEntryScore}/4 bearish signals at entry — exhaustion/reversal, skipped`);
+          if (_epsEntryScore >= 1) {
+            console.log(`[EPS-GATE] ❌ ${result.symbol} EPS=${_epsEntryScore}/4 at entry — any exit pressure blocks entry (need 0), skipped`);
             gateStats.hhhl++;
             continue;
-          }
-          if (_epsEntryScore >= 1) {
-            console.log(`[EPS-GATE] ⚠️ ${result.symbol} EPS=${_epsEntryScore}/4 at entry — proceeding with caution`);
           }
         }
 
