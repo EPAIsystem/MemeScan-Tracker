@@ -2399,13 +2399,14 @@ async function processManualQueue() {
             ageMinutes: result.ageMinutes,
           };
 
+          enteredToday.add(item.address); // Dec-9: claim BEFORE await — prevents race-condition duplicate entry
           const pos = await enterPosition(coin);
           if (!pos) {
             // Real mode with no matching wallet for this chain
+            enteredToday.delete(item.address); // undo claim if entry failed
             await doc.ref.update({ status: 'skipped', reason: 'no_wallet', processedAt: Date.now() });
             continue;
           }
-          enteredToday.add(item.address);
           await doc.ref.update({ status: 'entered', enteredPositionId: pos.id, botScore, processedAt: Date.now() });
           positions.push(pos);
           await sendTelegram(
@@ -8963,11 +8964,11 @@ async function scanForEntries() {
         }
 
         // ── STRATEGY MINIMUM TA SCORE GATES ──────────────────────────────────
-        // PS (Pump Spec, id=4): requires totalScore ≥ 6 — weak trend filter.
+        // PS (Pump Spec, id=4): requires totalScore ≥ 5 (Dec-9: lowered from 6).
         // AM gate (was ≥7) and age-weighted gate removed Dec-2 — EPS/TA signals
         // will govern those entries instead; data collection continues.
-        if (result.strategy.id === 4 && taState.totalScore < 6) {
-          console.log(`[PS-GATE] ❌ ${result.symbol} TA score ${taState.totalScore}/6 required for PS — skipped`);
+        if (result.strategy.id === 4 && taState.totalScore < 5) {
+          console.log(`[PS-GATE] ❌ ${result.symbol} TA score ${taState.totalScore}/5 required for PS — skipped`);
           gateStats.hhhl++;
           continue;
         }
