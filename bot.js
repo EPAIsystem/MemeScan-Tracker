@@ -8406,63 +8406,54 @@ async function monitorPositions() {
           }
           continue;  // skip updatePosition — position is closed
 
-        } else if (inGrace) {
-          // ── GRACE PERIOD ACTIVE — monitor conflict resolution ───────────
-          if (epsScore <= 2) {
-            // Entry strength is dominating — EPS receded, clear grace and hold
-            updates.epsGraceStart = null;
-            console.log(`[EPS-GRACE] ✅ ${pos.symbol} EPS dropped to ${epsScore} in grace — entry TA winning, hold`);
-
-          } else if (epsScore === 3) {
-            // Partial improvement — clear grace, apply score-3 tighten and monitor normally
-            updates.epsGraceStart = null;
-            const epsSL = Math.max(price * 0.95, updates.currentSL ?? pos.currentSL ?? 0);
-            if (_epsInProfit && epsSL > (updates.currentSL ?? pos.currentSL ?? 0) * 1.001) {
-              updates.currentSL      = epsSL;
-              updates.trailingActive = true;
-              updates.epsTightened   = true;
-            }
-            console.log(`[EPS-GRACE] ⚠️ ${pos.symbol} EPS=${epsScore} — grace ended (partial recovery), SL tightened ×0.95`);
-
-          } else if (graceAge >= EPS_GRACE_MS) {
-            // Grace expired at EPS=4 — no recovery, apply ultra tighten and exit grace
-            updates.epsGraceStart = null;
-            const epsSL = Math.max(price * 0.97, updates.currentSL ?? pos.currentSL ?? 0); // Dec-9: more pressure = tighter (3% gap)
-            if (_epsInProfit && epsSL > (updates.currentSL ?? pos.currentSL ?? 0) * 1.001) {
-              updates.currentSL      = epsSL;
-              updates.trailingActive = true;
-              updates.epsTightened   = true;
-            }
-            console.log(`[EPS-GRACE] ⏰ ${pos.symbol} 10min grace expired at EPS=${epsScore} — no recovery, ultra tighten ×0.97`);
-
-          } else {
-            // Still within grace window, EPS=4, holding — log remaining time
-            const minsLeft = Math.ceil((EPS_GRACE_MS - graceAge) / 60000);
-            console.log(`[EPS-GRACE] ⏳ ${pos.symbol} EPS=${epsScore} TA=${entryTAScore} — observing (${minsLeft}min remaining)`);
-          }
-
-        } else if (epsScore === 4 && entryTAScore >= 7) {
-          // ── GRACE TRIGGER — EPS=4 but entry TA was strong ──────────────
-          // Don't tighten yet; give the position 10 min to show which force wins.
-          updates.epsGraceStart     = new Date().toISOString();
-          updates.epsGraceActivated = true;  // permanent flag — never cleared, for diagnostics
-          console.log(`[EPS-GRACE] 🕐 ${pos.symbol} EPS=${epsScore} vs strong entry TA=${entryTAScore} — 10min grace started`);
-
         } else if (epsScore >= 1) {
-          // ── NORMAL EPS TIGHTEN — no grace applicable ────────────────────
-          // Dec-9 recalibration: MORE exit pressure = TIGHTER stop (gap below price).
-          // EPS 1 → 10% gap, 2 → 8%, 3 → 5%, 4 → 3%. Applied only while position is in profit.
-          const tightPct = epsScore >= 4 ? 0.97
-                         : epsScore === 3 ? 0.95
-                         : epsScore === 2 ? 0.92
-                         :                  0.90;
-          const epsSL = Math.max(price * tightPct, updates.currentSL ?? pos.currentSL ?? 0);
-          if (_epsInProfit && epsSL > (updates.currentSL ?? pos.currentSL ?? 0) * 1.001) {
-            updates.currentSL      = epsSL;
-            updates.trailingActive = true;
-            updates.epsTightened   = true;
-            console.log(`[EPS] ⚠️ ${pos.symbol} score=${epsScore} SL tightened to ${epsSL.toFixed(6)} (${((1 - tightPct) * 100).toFixed(0)}% below price)`);
+          // ── Dec-9 EPS: gap tightens as pressure rises (1→10%, 2→8%, 3→5%, 4→3%) ──
+          // 10-MIN GRACE (any EPS 1–4): if LIVE TA score is still ≥7, hold for up to 10 min
+          // from the first EPS sign instead of tightening. The moment live TA drops below 7
+          // (or 10 min pass) normal EPS tightening takes over. Once ended it won't restart
+          // until EPS returns to 0. Tightening only applies while the position is in profit.
+          let liveTA = entryTAScore;
+          try {
+            const _ageNow = (pos.ageMinutes || 0) + (Date.now() - new Date(pos.enteredAt).getTime()) / 60000;
+            const _ls = computeTATrendScore(pos.address, _ageNow, null);
+            if (_ls && _ls.entryMode !== 'proxy' && _ls.entryMode !== 'synthetic' && !_ls.details?.reason) liveTA = _ls.totalScore;
+          } catch (_e) { /* fall back to entry TA */ }
+
+          let holdInGrace = false;
+          if (liveTA >= 7 && !pos.epsGraceDone) {
+            if (!inGrace) {
+              updates.epsGraceStart     = new Date().toISOString();
+              updates.epsGraceActivated = true;  // permanent flag — diagnostics
+              holdInGrace = true;
+              console.log(`[EPS-GRACE] 🕐 ${pos.symbol} EPS=${epsScore} but live TA=${liveTA}≥7 — 10min grace started`);
+            } else if (graceAge < EPS_GRACE_MS) {
+              holdInGrace = true;
+              console.log(`[EPS-GRACE] ⏳ ${pos.symbol} EPS=${epsScore} liveTA=${liveTA} — holding (${Math.ceil((EPS_GRACE_MS - graceAge) / 60000)}min left)`);
+            } else {
+              updates.epsGraceStart = null; updates.epsGraceDone = true;
+              console.log(`[EPS-GRACE] ⏰ ${pos.symbol} 10min grace expired at EPS=${epsScore} — normal EPS tighten`);
+            }
+          } else if (inGrace) {
+            updates.epsGraceStart = null; updates.epsGraceDone = true;
+            console.log(`[EPS-GRACE] ⚠️ ${pos.symbol} live TA fell to ${liveTA} (<7) — grace ended, normal EPS tighten`);
           }
+
+          if (!holdInGrace) {
+            const tightPct = epsScore >= 4 ? 0.97
+                           : epsScore === 3 ? 0.95
+                           : epsScore === 2 ? 0.92
+                           :                  0.90;
+            const epsSL = Math.max(price * tightPct, updates.currentSL ?? pos.currentSL ?? 0);
+            if (_epsInProfit && epsSL > (updates.currentSL ?? pos.currentSL ?? 0) * 1.001) {
+              updates.currentSL      = epsSL;
+              updates.trailingActive = true;
+              updates.epsTightened   = true;
+              console.log(`[EPS] ⚠️ ${pos.symbol} score=${epsScore} SL tightened to ${epsSL.toFixed(6)} (${((1 - tightPct) * 100).toFixed(0)}% below price)`);
+            }
+          }
+        } else if (inGrace || pos.epsGraceDone) {
+          // EPS back to 0 — reset grace state so a future EPS episode can use it again
+          updates.epsGraceStart = null; updates.epsGraceDone = false;
         }
       } catch (epsErr) {
         console.error(`[EPS] ${pos.symbol} error:`, epsErr.message);
