@@ -7561,6 +7561,22 @@ async function monitorPositions() {
       }
     }
 
+    // ── STOP LADDER (Dec-9) ───────────────────────────────────────────────
+    // Peak never reached +2%        -> stop is never wider than -5% from entry.
+    // Peak reached +2% but not +5%  -> stop locks at +2% above entry.
+    // Peak reached +5%              -> existing trailing logic takes over.
+    // Stops only ever tighten (max with the existing SL), never loosen.
+    {
+      const _g = (price - pos.entryPrice) / pos.entryPrice;
+      if (_g >= 0.02 && !pos.reached2) { pos.reached2 = true; updates.reached2 = true; }
+      if (_g >= 0.05 && !pos.reached5) { pos.reached5 = true; updates.reached5 = true; }
+      const _floor = pos.reached5 ? null : pos.reached2 ? pos.entryPrice * 1.02 : pos.entryPrice * 0.95;
+      if (_floor && (pos.currentSL ?? 0) < _floor) {
+        pos.currentSL = _floor; updates.currentSL = _floor;
+        console.log(`[STOP-LADDER] ${pos.symbol} SL set to $${fmtPrice(_floor)} (${pos.reached2 ? '+2%' : '-5%'} rule)`);
+      }
+    }
+
     // ── STOP LOSS ──────────────────────────────────────────────────────────
     if (price <= pos.currentSL) {
       // Guard against concurrent monitor ticks closing the same position twice
@@ -9634,6 +9650,30 @@ async function main() {
   diagnosticTradeCount     = startCfg.diagTradeCount || 0;
   lastAnnouncedPeriodKey   = startCfg.currentPeriod?.key || null; // don't re-announce on restart
   if (startCfg.sessionFilters) sessionFilters = { ...sessionFilters, ...startCfg.sessionFilters };
+  // Dec-9: restore re-entry blocks so a restart does not clear them
+  try {
+    const _rb = await db.collection('paper_config').doc('reentry').get();
+    if (_rb.exists) {
+      const _d = _rb.data() || {}, _n = Date.now();
+      for (const [k, v] of Object.entries(_d.blocks || {})) if (v && v.unblockAt > _n) reentryBlock.set(k, v);
+      for (const [k, t] of Object.entries(_d.recentSL || {})) if (_n - t < SL_BLOCK_MS) recentSLCoins.set(k, t);
+      console.log(`[REENTRY] restored ${reentryBlock.size} blocks + ${recentSLCoins.size} SL blocks after restart`);
+    }
+  } catch (e) { console.warn('[REENTRY] restore failed:', e.message); }
+  {
+    let _last = '';
+    setInterval(async () => {
+      try {
+        const blocks = {}, recentSL = {}, n = Date.now();
+        for (const [k, v] of reentryBlock) if (v.unblockAt > n) blocks[k] = v;
+        for (const [k, t] of recentSLCoins) if (n - t < SL_BLOCK_MS) recentSL[k] = t;
+        const j = JSON.stringify({ blocks, recentSL });
+        if (j === _last) return;
+        _last = j;
+        await db.collection('paper_config').doc('reentry').set({ blocks, recentSL, savedAt: n });
+      } catch (e) { /* best effort */ }
+    }, 30000);
+  }
 
   // ── Restore trend-confirmed addresses + enteredToday from today's history ───
   // trendConfirmedAddrs: coins that exited today are eligible for auto re-entry in manual mode.
