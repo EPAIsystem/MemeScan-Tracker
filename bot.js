@@ -1058,6 +1058,16 @@ const JITO_FAIL_THRESHOLD     = 2;
 // Guards against concurrent-tick races: positions currently being closed
 // (added before the async Firestore write; cleared when done)
 const closingNow    = new Set();
+// Dec-9: loop overlap guards — a tick is skipped while the previous one is still running
+// (watchdog: a tick stuck longer than maxMs is allowed to be superseded).
+const _loopGuard = { monitor: { r: false, t: 0 }, queue: { r: false, t: 0 }, scan: { r: false, t: 0 } };
+async function runGuarded(key, maxMs, fn) {
+  const g = _loopGuard[key];
+  if (g.r && Date.now() - g.t < maxMs) return;
+  g.r = true; g.t = Date.now();
+  const myT = g.t;
+  try { await fn(); } finally { if (g.t === myT) g.r = false; }
+}
 // Pullback watchlist — BB (id=0) and OR (id=3) coins wait here for support→bounce
 // before entering. Each entry: { qualifiedAt, qualifiedPrice, low, inFlatZone, coin, expiry }
 const pullbackWatchlist = new Map();
@@ -2009,7 +2019,29 @@ function checkSLReentryCooldown(coin) {
   return (coin.ch1 || 0) > SL_REENTRY_H1_PCT;
 }
 
+// Dec-9: LAST-LINE DUPLICATE GUARD — every entry route (scan, PRO signal, manual, re-entry)
+// goes through here. Refuses if the coin is already open or an entry for it is in flight.
+const enteringNow = new Set();
 async function enterPosition(coin, overrides = {}) {
+  const _addr = coin?.addr || coin?.address || coin?.mint || null;
+  if (_addr) {
+    if (enteringNow.has(_addr)) {
+      console.log(`[DUP-GUARD] ⛔ ${coin.symbol || _addr.slice(0,8)} entry already in flight — duplicate refused`);
+      return null;
+    }
+    if (_posCache && _posCache.some(p => p.address === _addr || p.mint === _addr)) {
+      console.log(`[DUP-GUARD] ⛔ ${coin.symbol || _addr.slice(0,8)} already has an open position — duplicate refused`);
+      return null;
+    }
+    enteringNow.add(_addr);   // synchronous — set before any await
+  }
+  try {
+    return await _enterPositionInner(coin, overrides);
+  } finally {
+    if (_addr) enteringNow.delete(_addr);
+  }
+}
+async function _enterPositionInner(coin, overrides = {}) {
   const { positions } = await getCollections();
   const ref  = db.collection(positions).doc();
   const s    = coin.strategy;
@@ -2335,6 +2367,43 @@ const MANUAL_STRATEGY = {
   usePartialProfit: false,
 };
 
+// Dec-9: PRO-signal entry gates — mirrors the scan's gates so a forwarded signal cannot
+// bypass them: re-entry block, per-strategy TA bar, elevated re-entry score, $5k liquidity,
+// EPS must be 0, LP lock (RugCheck) and the RSI entry gate.
+async function proEntryChecks(result, pairAddress) {
+  const nowTs = Date.now();
+  const blk = reentryBlock.get(result.addr);
+  if (blk && nowTs < blk.unblockAt && blk.reason !== 'loss_sl_pending') return { pass: false, reason: `reentry_block_${blk.reason}` };
+
+  const taState = computeTATrendScore(result.addr, result.ageMinutes || 0, result);
+  const sid     = result.strategy.id;
+  const scored  = taState.entryMode !== 'proxy' && taState.entryMode !== 'synthetic';
+  let taPass    = taState.canEnter;
+  if (scored && (sid === 1 || sid === 2 || sid === 4)) taPass = taState.totalScore >= 3 && taState.directionScore >= 2 && taState.strengthScore >= 1;
+  else if (scored && sid === 3)                          taPass = taState.canEnter && taState.totalScore >= 6;
+  if (!taPass) return { pass: false, reason: `ta_gate_${taState.totalScore}_${taState.entryMode}` };
+  coinSwingState.set(result.addr, { ...taState, updatedAt: Date.now() });
+
+  if (blk && blk.reason === 'loss_sl_pending') {
+    if (taState.totalScore >= blk.requiredTAScore) reentryBlock.delete(result.addr);
+    else return { pass: false, reason: `reentry_needs_ta_${blk.requiredTAScore}` };
+  }
+  if ((result.liq || 0) < 5000) return { pass: false, reason: 'liq_below_5k' };
+
+  const eps = computeExitPressureScore({ addr: result.addr, symbol: result.symbol, entryTime: null }, result.price || 0, []);
+  if (eps >= 1) return { pass: false, reason: `eps_${eps}_at_entry` };
+
+  if (!lpLockBypass) {
+    const ok = await filterByLpLock([result]);
+    if (!ok.length) return { pass: false, reason: 'lp_not_locked' };
+  }
+  if (pairAddress) {
+    const gate = await checkEntryGate(pairAddress, result.ageMinutes || 60, result.addr);
+    if (gate.universalBlock || (!globalGatesBypass && !gate.pass)) return { pass: false, reason: `entry_gate_${gate.reason}` };
+  }
+  return { pass: true };
+}
+
 async function processManualQueue() {
   try {
     const snap = await db.collection('paper_manual_queue')
@@ -2391,6 +2460,14 @@ async function processManualQueue() {
             await doc.ref.update({ status: 'rejected', reason, botScore, processedAt: Date.now() });
             // Nov-11: silent reject — no Telegram noise; entry fires only if score passes
             console.log(`[PRO-BRIDGE] ${item.address.slice(0, 8)} rejected — bot score ${botScore}`);
+            continue;
+          }
+
+          // Dec-9: PRO signals must pass the SAME gates as the scan (TA bars, EPS=0, $5k liq, LP lock, RSI)
+          const _gateRes = await proEntryChecks(result, pair.pairAddress);
+          if (!_gateRes.pass) {
+            await doc.ref.update({ status: 'rejected', reason: _gateRes.reason, botScore, processedAt: Date.now() });
+            console.log(`[PRO-BRIDGE] ${item.address.slice(0, 8)} rejected by entry gates — ${_gateRes.reason}`);
             continue;
           }
 
@@ -7111,7 +7188,7 @@ async function monitorPositions() {
               `${fmtTradeResult(pos.size, pnl)}\n🔗 [Chart](${pos.dexUrl})` +
               `${_result.txHash ? `\n📡 [Tx](https://solscan.io/tx/${_result.txHash})` : ''}`
             );
-            enteredToday.delete(pos.address);
+            recentSLCoins.set(pos.address, Date.now()); // Dec-9: liquidity drain → no re-entry (6h block)
             console.log(`[BOT] LIQ_DRAINED(post-grace) ${pos.symbol}: liq=$${currentLiq?.toFixed(0)}`);
           } catch(e) {
             console.error(`[BOT] LIQ_DRAINED close failed for ${pos.symbol}:`, e);
@@ -7139,7 +7216,7 @@ async function monitorPositions() {
             `${fmtTradeResult(pos.size, pnl)}\n🔗 [Chart](${pos.dexUrl})` +
             `${_result.txHash ? `\n📡 [Tx](https://solscan.io/tx/${_result.txHash})` : ''}`
           );
-          enteredToday.delete(pos.address);
+          recentSLCoins.set(pos.address, Date.now()); // Dec-9: liquidity drain → no re-entry (6h block)
           console.log(`[BOT] LIQ_DRAINED ${pos.symbol}: liq=$${currentLiq?.toFixed(0)}`);
         } catch(e) {
           console.error(`[BOT] LIQ_DRAINED close failed for ${pos.symbol}:`, e);
@@ -9773,7 +9850,7 @@ async function main() {
   let lastHourly = Date.now();
 
   setInterval(async () => {
-    try { await monitorPositions(); }
+    try { await runGuarded('monitor', 30000, monitorPositions); }
     catch(e) { console.error('[MONITOR]', e.message); }
   }, PRICE_CHECK);
 
@@ -9782,14 +9859,14 @@ async function main() {
   // Fast queue loop — checks for manual entries every 5 s so dashboard Add Now
   // is processed almost immediately without waiting for the full 15 s scan cycle.
   setInterval(async () => {
-    try { await processManualQueue(); }
+    try { await runGuarded('queue', 60000, processManualQueue); }
     catch(e) { console.error('[QUEUE]', e.message); }
   }, 5000);
 
   setInterval(async () => {
     try {
       scanCount++;
-      await scanForEntries();
+      await runGuarded('scan', 120000, scanForEntries);
       if (scanCount % 4 === 0) console.log(`[BOT] Scan #${scanCount}`);
     } catch(e) { console.error('[SCANNER]', e.message); }
   }, SCAN_INTERVAL);
