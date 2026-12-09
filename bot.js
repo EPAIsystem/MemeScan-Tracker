@@ -42,6 +42,7 @@ const DAILY_LOSS_LIMIT= -0.30;
 // a temporary liq collapse that is NOT a rug. These Maps track the grace state.
 const graduationGrace = new Map(); // pos.id → grace-expires timestamp (ms)
 const posLastLiq      = new Map(); // pos.id → liquidity seen on the previous monitor tick
+const posPeakLiq      = new Map(); // pos.id → highest liquidity seen since entry (for trailing liq exit)
 
 // ─── DIAGNOSTIC MODE ──────────────────────────────────────────────────────────
 // When on: bypasses all filters (except DIAG_MIN_LIQ), raises slot cap to 100,
@@ -2583,6 +2584,7 @@ async function realClose(pos, exitPrice, exitReason, pnl, extraData = {}) {
   // Clean up graduation grace state for this position
   graduationGrace.delete(pos.id);
   posLastLiq.delete(pos.id);
+  posPeakLiq.delete(pos.id);
   // HH/HL: blacklist coin after exhaustion exit — no re-entry until new HH/HL forms
   if (pos.hhhlExhausted) {
     hhhlBlacklist.set(pos.address, { blacklistedAt: Date.now(), lastLH: exitPrice });
@@ -7036,10 +7038,19 @@ async function monitorPositions() {
     if (!price || price <= 0) continue;
 
     // ── LIQUIDITY DRAIN EXIT ──────────────────────────────────────────────────
-    // If pool liquidity drops below $2,500 we can no longer exit at any real price.
-    // PumpSwap coins get a 4-min grace window (secondary Raydium migration may cause
-    // a temporary collapse that is NOT a rug). All other DEXes exit immediately.
-    if (currentLiq !== null && currentLiq < 2500 && !closingNow.has(pos.id)) {
+    // Trailing liq exit: tracks peak liq since entry. Exit threshold = max($2,500 floor,
+    // 30% of peak liq). Once peak is set it only goes up — acts like a trailing stop
+    // loss but for liquidity. High-liq coins get a proportionally higher safety floor,
+    // protecting against slippage that grows as pool depth shrinks.
+    // PumpSwap coins keep the 4-min graduation grace window (migration, not rug).
+    if (currentLiq !== null) {
+      const _prevPeak = posPeakLiq.get(pos.id) ?? currentLiq;
+      const _newPeak  = Math.max(_prevPeak, currentLiq);
+      posPeakLiq.set(pos.id, _newPeak);
+    }
+    const _peakLiq       = posPeakLiq.get(pos.id) ?? currentLiq ?? 0;
+    const _liqExitFloor  = Math.max(2500, _peakLiq * 0.30);
+    if (currentLiq !== null && currentLiq < _liqExitFloor && !closingNow.has(pos.id)) {
       if (pos.isUngraduated) {
         // ── PumpSwap: apply graduation grace window ──────────────────────────
         const _now     = Date.now();
@@ -7048,12 +7059,12 @@ async function monitorPositions() {
           // Sudden drop from healthy liq — may be a graduation migration, not a rug
           const _expiresAt = _now + 4 * 60 * 1000;
           graduationGrace.set(pos.id, _expiresAt);
-          console.log(`[GRAD] ${pos.symbol}: liq collapsed $${_prevLiq.toFixed(0)}→$${currentLiq < 1 ? '<1' : currentLiq.toFixed(0)} — 4-min grace started`);
+          console.log(`[GRAD] ${pos.symbol}: liq collapsed $${_prevLiq.toFixed(0)}→$${currentLiq < 1 ? '<1' : currentLiq.toFixed(0)} (floor=$${_liqExitFloor.toFixed(0)}) — 4-min grace started`);
           const _suspGainPct = ((price - pos.entryPrice) / pos.entryPrice * 100).toFixed(1);
           const _suspSign    = parseFloat(_suspGainPct) >= 0 ? '+' : '';
           await sendTelegram(
             `⏳ *GRADUATION SUSPECTED — ${pos.symbol}*\n\n` +
-            `💧 Liq collapsed to $${currentLiq < 1 ? '<1' : currentLiq.toFixed(0)} — PumpSwap→Raydium migration possible\n` +
+            `💧 Liq collapsed to $${currentLiq < 1 ? '<1' : currentLiq.toFixed(0)} (peak: $${_peakLiq.toFixed(0)}, floor: $${_liqExitFloor.toFixed(0)}) — PumpSwap→Raydium migration possible\n` +
             `📊 Position now: *${_suspSign}${_suspGainPct}%*\n` +
             `⏱️ Holding 4-min grace window\n` +
             `🔗 [Chart](${pos.dexUrl})`
@@ -7077,7 +7088,7 @@ async function monitorPositions() {
             await sendTelegram(
               `⚠️ *LIQ DRAINED — EMERGENCY EXIT*\n\n` +
               `*${pos.symbol}* ${pos.strategyLabel}\n` +
-              `💧 Liquidity collapsed to $${currentLiq < 1 ? '<1' : currentLiq.toFixed(0)} — rug pull confirmed\n` +
+              `💧 Liq $${currentLiq < 1 ? '<1' : currentLiq.toFixed(0)} hit trailing floor $${_liqExitFloor.toFixed(0)} (peak: $${_peakLiq.toFixed(0)}) — rug pull confirmed\n` +
               `⏱️ 4-min grace window expired — not a graduation\n` +
               `📥 Entry: $${fmtPrice(pos.entryPrice)} → Exit: $${fmtPrice(exitFillPrice)}\n` +
               `${fmtTradeResult(pos.size, pnl)}\n🔗 [Chart](${pos.dexUrl})` +
@@ -7106,7 +7117,7 @@ async function monitorPositions() {
           await sendTelegram(
             `⚠️ *LIQ DRAINED — EMERGENCY EXIT*\n\n` +
             `*${pos.symbol}* ${pos.strategyLabel}\n` +
-            `💧 Liquidity collapsed to $${currentLiq < 1 ? '<1' : currentLiq.toFixed(0)} — rug pull risk\n` +
+            `💧 Liq $${currentLiq < 1 ? '<1' : currentLiq.toFixed(0)} hit trailing floor $${_liqExitFloor.toFixed(0)} (peak: $${_peakLiq.toFixed(0)}) — rug pull risk\n` +
             `📥 Entry: $${fmtPrice(pos.entryPrice)} → Exit: $${fmtPrice(exitFillPrice)}\n` +
             `${fmtTradeResult(pos.size, pnl)}\n🔗 [Chart](${pos.dexUrl})` +
             `${_result.txHash ? `\n📡 [Tx](https://solscan.io/tx/${_result.txHash})` : ''}`
@@ -8972,8 +8983,25 @@ async function scanForEntries() {
           gateStats.hhhl++;
           continue;
         }
+        // Dec-9: AM minimum TA gate ≥5 re-added per Manny (was ≥7 on Dec-1, none on Dec-2)
+        if (result.strategy.id === 1 && taState.totalScore < 5) {
+          console.log(`[AM-GATE] ❌ ${result.symbol} TA score ${taState.totalScore}/5 required for AM — skipped`);
+          gateStats.hhhl++;
+          continue;
+        }
 
         // ── EPS ENTRY GATE (Dec-1) ────────────────────────────────────────────
+        // ── ENTRY LIQ HEALTH GATE ─────────────────────────────────────────────
+        // Minimum pool liquidity at entry: $5,000. Coins that squeaked past the
+        // scan floor but have since bled down below $5k carry high slippage risk
+        // and are more likely to hit LIQ_DRAINED shortly after entry. Skipping
+        // them here saves capital for healthier pools.
+        if ((result.liq || 0) < 5000) {
+          console.log(`[LIQ-GATE] ❌ ${result.symbol} liq $${(result.liq||0).toFixed(0)} < $5,000 minimum at entry — skipped`);
+          gateStats.liqFloor++;
+          continue;
+        }
+
         // Even with a strong TA score, if the coin already shows ≥3 bearish
         // exhaustion signals (RSI divergence, RVol exhaustion, CMF negative,
         // SAR flip), entering now means buying into an already-reversing move.
