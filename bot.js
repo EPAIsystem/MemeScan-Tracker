@@ -4473,9 +4473,8 @@ function computeParabolicSAR(candles) {
 //  Signal 5 — Multi-pos Corr.     (+2 if ≥3 positions entered within same 10-min window)
 //
 // Score interpretation:
-//   0 → Hold; 1 → Soft tighten (SL = max(price×0.97, existing));
-//   2 → Medium tighten (×0.96); 3 → Hard tighten (×0.95);
-//   4 → Ultra tighten (×0.93); 5 → FORCE EXIT
+//   0 → Hold; 1 → 10% gap (price×0.90); 2 → 8% gap (×0.92); 3 → 5% gap (×0.95);
+//   4 → 3% gap (×0.97); 5 → FORCE EXIT   [Dec-9: tighten only when in profit]
 // ─────────────────────────────────────────────────────────────────────────────
 function computeExitPressureScore(pos, currentPrice, allPositions) {
   let score = 0;
@@ -8371,6 +8370,9 @@ async function monitorPositions() {
         const epsScore     = computeExitPressureScore(pos, price, remaining_positions);
         const EPS_GRACE_MS = 10 * 60 * 1000;  // 10 minutes
         const entryTAScore = pos.taTotalScoreAtEntry ?? 0;
+        // Dec-9: EPS only tightens stops on positions that are IN PROFIT (price above entry).
+        // Losing positions keep their wide stop / BB-OR fast-drop rule; force exit (score ≥5) still applies to all.
+        const _epsInProfit = price > pos.entryPrice;
         const graceStart   = pos.epsGraceStart ? new Date(pos.epsGraceStart).getTime() : 0;
         const inGrace      = graceStart > 0;
         const graceAge     = inGrace ? Date.now() - graceStart : 0;
@@ -8415,7 +8417,7 @@ async function monitorPositions() {
             // Partial improvement — clear grace, apply score-3 tighten and monitor normally
             updates.epsGraceStart = null;
             const epsSL = Math.max(price * 0.95, updates.currentSL ?? pos.currentSL ?? 0);
-            if (epsSL > (updates.currentSL ?? pos.currentSL ?? 0) * 1.001) {
+            if (_epsInProfit && epsSL > (updates.currentSL ?? pos.currentSL ?? 0) * 1.001) {
               updates.currentSL      = epsSL;
               updates.trailingActive = true;
               updates.epsTightened   = true;
@@ -8425,13 +8427,13 @@ async function monitorPositions() {
           } else if (graceAge >= EPS_GRACE_MS) {
             // Grace expired at EPS=4 — no recovery, apply ultra tighten and exit grace
             updates.epsGraceStart = null;
-            const epsSL = Math.max(price * 0.93, updates.currentSL ?? pos.currentSL ?? 0);
-            if (epsSL > (updates.currentSL ?? pos.currentSL ?? 0) * 1.001) {
+            const epsSL = Math.max(price * 0.97, updates.currentSL ?? pos.currentSL ?? 0); // Dec-9: more pressure = tighter (3% gap)
+            if (_epsInProfit && epsSL > (updates.currentSL ?? pos.currentSL ?? 0) * 1.001) {
               updates.currentSL      = epsSL;
               updates.trailingActive = true;
               updates.epsTightened   = true;
             }
-            console.log(`[EPS-GRACE] ⏰ ${pos.symbol} 10min grace expired at EPS=${epsScore} — no recovery, ultra tighten ×0.93`);
+            console.log(`[EPS-GRACE] ⏰ ${pos.symbol} 10min grace expired at EPS=${epsScore} — no recovery, ultra tighten ×0.97`);
 
           } else {
             // Still within grace window, EPS=4, holding — log remaining time
@@ -8448,13 +8450,14 @@ async function monitorPositions() {
 
         } else if (epsScore >= 1) {
           // ── NORMAL EPS TIGHTEN — no grace applicable ────────────────────
-          // Score 1→×0.97, 2→×0.96, 3→×0.95, 4→×0.93 (EPS=4 only reaches here if entryTA<7)
-          const tightPct = epsScore >= 4 ? 0.93
+          // Dec-9 recalibration: MORE exit pressure = TIGHTER stop (gap below price).
+          // EPS 1 → 10% gap, 2 → 8%, 3 → 5%, 4 → 3%. Applied only while position is in profit.
+          const tightPct = epsScore >= 4 ? 0.97
                          : epsScore === 3 ? 0.95
-                         : epsScore === 2 ? 0.96
-                         :                  0.97;
+                         : epsScore === 2 ? 0.92
+                         :                  0.90;
           const epsSL = Math.max(price * tightPct, updates.currentSL ?? pos.currentSL ?? 0);
-          if (epsSL > (updates.currentSL ?? pos.currentSL ?? 0) * 1.001) {
+          if (_epsInProfit && epsSL > (updates.currentSL ?? pos.currentSL ?? 0) * 1.001) {
             updates.currentSL      = epsSL;
             updates.trailingActive = true;
             updates.epsTightened   = true;
