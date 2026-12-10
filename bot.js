@@ -8450,6 +8450,10 @@ async function monitorPositions() {
         // Dec-9: EPS only tightens stops on positions that are IN PROFIT (price above entry).
         // Losing positions keep their wide stop / BB-OR fast-drop rule; force exit (score ≥5) still applies to all.
         const _epsInProfit = price > pos.entryPrice;
+        // Dec-10: coins under 1 HOUR OLD AT ENTRY are fast movers — no grace, no TA≥7 hold, and tightening
+        // applies in profit AND loss. Any EPS sign tightens at once (1→10%, 2→8%, 3→5%, 4→3% gap).
+        // (ageMinutes 0 = age unknown → treated as normal coin.)
+        const _youngCoin = (pos.ageMinutes || 0) > 0 && pos.ageMinutes < 60;
         const graceStart   = pos.epsGraceStart ? new Date(pos.epsGraceStart).getTime() : 0;
         const inGrace      = graceStart > 0;
         const graceAge     = inGrace ? Date.now() - graceStart : 0;
@@ -8497,7 +8501,7 @@ async function monitorPositions() {
           // Each time EPS rises above the highest level already graced, a fresh 10-min grace
           // window is logged/flagged. TA < 7 → tighten immediately at the current EPS level.
           let holdInGrace = false;
-          if (liveTA >= 7) {
+          if (liveTA >= 7 && !_youngCoin) {
             holdInGrace = true;
             if (epsScore > (pos.epsGraceLevel || 0)) {
               updates.epsGraceStart     = new Date().toISOString();
@@ -8516,11 +8520,11 @@ async function monitorPositions() {
                            : epsScore === 2 ? 0.92
                            :                  0.90;
             const epsSL = Math.max(price * tightPct, updates.currentSL ?? pos.currentSL ?? 0);
-            if (_epsInProfit && epsSL > (updates.currentSL ?? pos.currentSL ?? 0) * 1.001) {
+            if ((_epsInProfit || _youngCoin) && epsSL > (updates.currentSL ?? pos.currentSL ?? 0) * 1.001) {
               updates.currentSL      = epsSL;
               updates.trailingActive = true;
               updates.epsTightened   = true;
-              console.log(`[EPS] ⚠️ ${pos.symbol} score=${epsScore} SL tightened to ${epsSL.toFixed(6)} (${((1 - tightPct) * 100).toFixed(0)}% below price)`);
+              console.log(`[EPS] ⚠️ ${pos.symbol} score=${epsScore} SL tightened to ${epsSL.toFixed(6)} (${((1 - tightPct) * 100).toFixed(0)}% below price${_youngCoin ? ', young coin' : ''})`);
             }
           }
         } else if (inGrace || (pos.epsGraceLevel || 0) > 0) {
