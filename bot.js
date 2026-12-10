@@ -2194,10 +2194,6 @@ async function _enterPositionInner(coin, overrides = {}) {
     }
   }
 
-  // Dec-9b: fixed wide stop — PS/AM/SC -40%, BB/OR -30% (overrides ATR/swing stop)
-  if (overrides.sl == null) {
-    swingSL = effectiveEntry * ([4, 1, 2].includes(s.id) ? 0.60 : 0.70);
-  }
   const slFloor        = swingSL ?? fixedFloor;
   const initialSLPrice = slFloor;
 
@@ -2376,11 +2372,7 @@ async function proEntryChecks(result, pairAddress) {
   if (blk && nowTs < blk.unblockAt && blk.reason !== 'loss_sl_pending') return { pass: false, reason: `reentry_block_${blk.reason}` };
 
   const taState = computeTATrendScore(result.addr, result.ageMinutes || 0, result);
-  const sid     = result.strategy.id;
-  const scored  = taState.entryMode !== 'proxy' && taState.entryMode !== 'synthetic';
-  let taPass    = taState.canEnter;
-  if (scored && (sid === 1 || sid === 2 || sid === 4)) taPass = taState.totalScore >= 3 && taState.directionScore >= 2 && taState.strengthScore >= 1;
-  else if (scored && sid === 3)                          taPass = taState.canEnter && taState.totalScore >= 6;
+  const taPass  = taState.canEnter && !(result.strategy.id === 4 && taState.totalScore < 6); // Dec-2 bars: base gate; PS needs ≥6
   if (!taPass) return { pass: false, reason: `ta_gate_${taState.totalScore}_${taState.entryMode}` };
   coinSwingState.set(result.addr, { ...taState, updatedAt: Date.now() });
 
@@ -7695,19 +7687,6 @@ async function monitorPositions() {
       }
     }
 
-    // ── WIDE STOPS (Dec-9b) ────────────────────────────────────────────────
-    // PS / AM / SC: stop at -40% from entry.  BB / OR: stop at -30%.
-    // Positions opened with a tighter stop are widened once (unless trailing has already started).
-    // After that the existing trailing logic only ever raises the SL.
-    if (!pos.slV2 && !pos.trailingActive) {
-      const _wf = pos.entryPrice * ([4, 1, 2].includes(pos.strategyId) ? 0.60 : 0.70);
-      pos.slV2 = true; updates.slV2 = true;
-      if ((pos.currentSL ?? 0) > _wf) {
-        pos.currentSL = _wf; updates.currentSL = _wf; pos.slFloor = _wf; updates.slFloor = _wf;
-        console.log(`[WIDE-SL] ${pos.symbol} SL widened to $${fmtPrice(_wf)}`);
-      }
-    }
-
     // ── STOP LOSS ──────────────────────────────────────────────────────────
     if (price <= pos.currentSL) {
       // Guard against concurrent monitor ticks closing the same position twice
@@ -9087,18 +9066,8 @@ async function scanForEntries() {
         // Primary entry gate: multi-indicator TA scoring replaces HH/HL + RSI.
         // Dir(≥2) + Str(≥1-2) required; thresholds scale with candle count.
         const taState = computeTATrendScore(result.addr, result.ageMinutes || 0, result);
-        // Dec-9 per-strategy TA bars (Manny):
-        //   AM / SC / PS (fast coins): lighter bar — total ≥3, dir ≥2, str ≥1 at ANY candle count
-        //   BB: base bar (total ≥5, dir ≥2, str ≥2)   OR: base bar AND total ≥6
-        // Proxy/synthetic modes (too few candles, no scores) keep the base canEnter result.
-        const _sid     = result.strategy.id;
-        const _scored  = taState.entryMode !== 'proxy' && taState.entryMode !== 'synthetic';
-        let _taPass    = taState.canEnter;
-        if (_scored && (_sid === 1 || _sid === 2 || _sid === 4)) {
-          _taPass = taState.totalScore >= 3 && taState.directionScore >= 2 && taState.strengthScore >= 1;
-        } else if (_scored && _sid === 3) {
-          _taPass = taState.canEnter && taState.totalScore >= 6;
-        }
+        // Dec-10: strategy TA bars reverted to Dec-2 — base canEnter bar for all strategies.
+        const _taPass = taState.canEnter;
         if (!_taPass) {
           gateStats.hhhl++;
           if (diagnosticMode) {
@@ -9127,7 +9096,13 @@ async function scanForEntries() {
           }
         }
 
-        // Strategy TA bars now applied in the TA gate above (Dec-9). Age-weighted gate stays removed.
+        // ── STRATEGY MINIMUM TA SCORE GATE (Dec-2 5:40 AM state) ──────────────
+        // PS (Pump Spec, id=4): requires totalScore ≥ 6. AM gate and age-weighted gate stay removed.
+        if (result.strategy.id === 4 && taState.totalScore < 6) {
+          console.log(`[PS-GATE] ❌ ${result.symbol} TA score ${taState.totalScore}/6 required for PS — skipped`);
+          gateStats.hhhl++;
+          continue;
+        }
 
         // ── ENTRY LIQ HEALTH GATE ─────────────────────────────────────────────
         // Minimum pool liquidity at entry: $5,000. Coins that squeaked past the
