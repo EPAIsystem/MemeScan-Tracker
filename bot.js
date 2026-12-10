@@ -2783,6 +2783,11 @@ async function logDiagnosticTrade(pos, exitPrice, exitReason, pnl) {
       epsTightened:      pos.epsTightened       ?? false, // EPS tightened SL at any point
       epsGraceActivated: pos.epsGraceActivated  ?? false, // grace period was started
       epsMaxScore:       pos.epsMaxScore         ?? 0,    // highest EPS score reached
+      // Dec-10: entry/exit TA + EPS combination for level analysis
+      taDirScore:        de.taDirScore         ?? null,
+      taStrScore:        de.taStrScore         ?? null,
+      taAtExit:          pos.taAtExit          ?? null,
+      epsAtExit:         pos.epsAtExit         ?? null,
     };
     await db.collection('diagnostic_trades').add(record);
     invalidateDiagCache(); // new trade written — next read gets fresh data
@@ -3060,6 +3065,7 @@ async function generateDiagnosticReport(isFinalReport = false) {
     // EPS-influenced positions performed better or worse than uninfluenced ones.
     const epsHasData = closedOnly.some(t => typeof t.epsMaxScore === 'number');
     let epsSection = '';
+    let taEpsSection = '';
     if (epsHasData) {
       const epsNone  = closedOnly.filter(t => !t.epsMaxScore || t.epsMaxScore === 0);
       const epsLow   = closedOnly.filter(t => t.epsMaxScore >= 1 && t.epsMaxScore <= 2);
@@ -3087,6 +3093,40 @@ async function generateDiagnosticReport(isFinalReport = false) {
         epsForce.length ? epsLine('Force-exited via EPS_EXIT', epsForce) : null,
       ].filter(Boolean).join('\n');
       epsSection = epsLines;
+    }
+
+    // ── 9c. TA / EPS level analysis (Dec-10) ─────────────────────────────────
+    // Which entry TA levels and which exit TA×EPS combinations work best.
+    {
+      const _row = (label, arr) => {
+        if (!arr.length) return null;
+        const w = arr.filter(t => t.gainPct > 5).length;
+        return `  ${label}: *${arr.length}* | ${pct(w, arr.length)} win | avg ${avg(arr.map(t => t.gainPct))}%${arr.length < 5 ? ' ⚠️n<5' : ''}`;
+      };
+      const withTA = closedOnly.filter(t => typeof t.taTotalScore === 'number');
+      const entryBuckets = [
+        ['TA ≤4', t => t.taTotalScore <= 4], ['TA 5', t => t.taTotalScore === 5], ['TA 6', t => t.taTotalScore === 6],
+        ['TA 7', t => t.taTotalScore === 7], ['TA 8+', t => t.taTotalScore >= 8],
+      ];
+      const entryRows = entryBuckets.map(([l, f]) => _row(l, withTA.filter(f))).filter(Boolean);
+      const withExit = closedOnly.filter(t => typeof t.taAtExit === 'number' && typeof t.epsAtExit === 'number');
+      const taEx = [['TA<5', t => t.taAtExit < 5], ['TA 5–6', t => t.taAtExit >= 5 && t.taAtExit <= 6], ['TA 7+', t => t.taAtExit >= 7]];
+      const epEx = [['EPS 0', t => t.epsAtExit === 0], ['EPS 1–2', t => t.epsAtExit >= 1 && t.epsAtExit <= 2], ['EPS 3+', t => t.epsAtExit >= 3]];
+      const exitRows = [];
+      for (const [tl, tf] of taEx) for (const [el, ef] of epEx) {
+        const r_ = _row(`Exit ${tl} + ${el}`, withExit.filter(t => tf(t) && ef(t)));
+        if (r_) exitRows.push(r_);
+      }
+      const eligible = entryBuckets.map(([l, f]) => [l, withTA.filter(f)]).filter(([, a]) => a.length >= 5);
+      let bestLine = '';
+      if (eligible.length) {
+        eligible.sort((a, b) => (b[1].reduce((x, t) => x + t.gainPct, 0) / b[1].length) - (a[1].reduce((x, t) => x + t.gainPct, 0) / a[1].length));
+        bestLine = `\n  ➡️ Best entry level so far (n≥5): *${eligible[0][0]}*`;
+      }
+      if (entryRows.length || exitRows.length) {
+        taEpsSection = ['', '🧮 *TA / EPS level analysis*', entryRows.length ? '  _Entry TA:_' : null, ...entryRows,
+          exitRows.length ? '  _Exit TA × EPS (trades closed after Dec-10 only):_' : null, ...exitRows].filter(Boolean).join('\n') + bestLine;
+      }
     }
 
     // ── 10. Loss cause analysis — heavy + worthless only ─────────────────────
@@ -3271,6 +3311,7 @@ async function generateDiagnosticReport(isFinalReport = false) {
       `🚪 *Exit Reason Breakdown*`,
       exitReasonLines,
       epsSection,
+      taEpsSection,
       lossSection,
       multiSection,
       buildDiagReasoning(trades, liqG, mcG, ageG),
