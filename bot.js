@@ -1,4 +1,11 @@
 const https = require('https');
+// Dec-10: build stamp — shown in /status and every entry alert so we always know which code produced a trade
+const BUILD_TAG = 'dec10-realTA';
+const BUILD_ID  = (() => {
+  try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
+  catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
+})();
+const BUILD_LABEL = `${BUILD_TAG}@${BUILD_ID}`;
 
 // ─── SOLANA / JUPITER (real trading) ──────────────────────────────────────────
 let SolanaWeb3, bs58;
@@ -2023,6 +2030,16 @@ function checkSLReentryCooldown(coin) {
 // Dec-9: LAST-LINE DUPLICATE GUARD — every entry route (scan, PRO signal, manual, re-entry)
 // goes through here. Refuses if the coin is already open or an entry for it is in flight.
 const enteringNow = new Set();
+// Dec-10: hard per-coin entry cap across ALL paths — max 2 entries per coin per 6h, ≥5 min apart.
+const coinEntryLog = new Map(); // addr → [timestamps]
+function entryCapBlocked(addr) {
+  const now = Date.now();
+  const arr = (coinEntryLog.get(addr) || []).filter(t => now - t < 6 * 3600 * 1000);
+  coinEntryLog.set(addr, arr);
+  if (arr.length >= 2) return 'max 2 entries per coin per 6h';
+  if (arr.length && now - arr[arr.length - 1] < 5 * 60 * 1000) return 'entered less than 5 min ago';
+  return null;
+}
 async function enterPosition(coin, overrides = {}) {
   const _addr = coin?.addr || coin?.address || coin?.mint || null;
   if (_addr) {
@@ -2034,10 +2051,16 @@ async function enterPosition(coin, overrides = {}) {
       console.log(`[DUP-GUARD] ⛔ ${coin.symbol || _addr.slice(0,8)} already has an open position — duplicate refused`);
       return null;
     }
+    if (overrides.sizeFixed == null) {
+      const _cap = entryCapBlocked(_addr);
+      if (_cap) { console.log(`[ENTRY-CAP] ⛔ ${coin.symbol || _addr.slice(0,8)} refused — ${_cap}`); return null; }
+    }
     enteringNow.add(_addr);   // synchronous — set before any await
   }
   try {
-    return await _enterPositionInner(coin, overrides);
+    const _p = await _enterPositionInner(coin, overrides);
+    if (_p && _addr && overrides.sizeFixed == null) { const a = coinEntryLog.get(_addr) || []; a.push(Date.now()); coinEntryLog.set(_addr, a); }
+    return _p;
   } finally {
     if (_addr) enteringNow.delete(_addr);
   }
@@ -2372,6 +2395,7 @@ async function proEntryChecks(result, pairAddress) {
   const blk = reentryBlock.get(result.addr);
   if (blk && nowTs < blk.unblockAt && blk.reason !== 'loss_sl_pending') return { pass: false, reason: `reentry_block_${blk.reason}` };
 
+  await seedHistoryFromOHLCV(result);
   const taState = computeTATrendScore(result.addr, result.ageMinutes || 0, result);
   const taPass  = taState.canEnter && !(result.strategy.id === 4 && taState.totalScore < 6); // Dec-2 bars: base gate; PS needs ≥6
   if (!taPass) return { pass: false, reason: `ta_gate_${taState.totalScore}_${taState.entryMode}` };
@@ -4311,6 +4335,39 @@ function calcBBWidthExpanding(candles, period = 20) {
 const taTrendCache = new Map(); // addr → { state, ts }
 const TA_TREND_TTL = 60_000;   // 60 s — reuse within one scan cycle
 
+// Dec-10: when the bot has too little of its own price history for a coin, pull real candles from the
+// OHLCV API and seed priceHistory (as O/H/L/C snapshots) so the TA score is computed on real data.
+const _ohlcvSeeded = new Map(); // addr → last attempt ts
+async function seedHistoryFromOHLCV(result) {
+  try {
+    const addr = result.addr;
+    const age  = result.ageMinutes || 0;
+    const have = buildCandlesFromHistory(addr, getCandleMs(age)).length;
+    if (have >= 5 || !result.pairAddress) return have;
+    const last = _ohlcvSeeded.get(addr);
+    if (last && Date.now() - last < 10 * 60 * 1000) return have;
+    _ohlcvSeeded.set(addr, Date.now());
+    const [tf, agg, lim] = age < 60 ? ['minute', 1, 60] : age < 360 ? ['minute', 5, 72] : age < 1440 ? ['minute', 15, 96] : ['hour', 1, 72];
+    const cs = await fetchOHLCV(result.pairAddress, (result.chain || 'solana').toLowerCase(), tf, agg, lim);
+    if (!cs.length) return have;
+    const existing = priceHistory.get(addr) || [];
+    const firstTs  = existing.length ? existing[0].ts : Infinity;
+    const seeded = [];
+    for (const c of cs) {
+      if (c.ts >= firstTs) continue;           // only fill in time BEFORE our own history
+      seeded.push({ price: c.open,  score: 0, ts: c.ts + 1000, vol: c.vol, buys: 0, sells: 0 },
+                  { price: c.high,  score: 0, ts: c.ts + 2000, vol: c.vol, buys: 0, sells: 0 },
+                  { price: c.low,   score: 0, ts: c.ts + 3000, vol: c.vol, buys: 0, sells: 0 },
+                  { price: c.close, score: 0, ts: c.ts + 4000, vol: c.vol, buys: 0, sells: 0 });
+    }
+    if (!seeded.length) return have;
+    priceHistory.set(addr, seeded.concat(existing).slice(-PRICE_HIST_MAX));
+    taTrendCache.delete(addr);                // force a fresh score on the real candles
+    console.log(`[TA-SEED] ${result.symbol} seeded ${cs.length} ${agg}${tf[0]} candles from OHLCV`);
+    return buildCandlesFromHistory(addr, getCandleMs(age)).length;
+  } catch (e) { return 0; }
+}
+
 function computeTATrendScore(addr, ageMinutes, result) {
   const cached = taTrendCache.get(addr);
   if (cached && (Date.now() - cached.ts) < TA_TREND_TTL) return cached.state;
@@ -4329,24 +4386,8 @@ function computeTATrendScore(addr, ageMinutes, result) {
 
     // ── 1-2 candle proxy (coin too fresh for TA — m5Ch stand-in) ─────────────
     if (n < 3) {
-      if (n >= 1 && result) {
-        const { m5Ch } = result;
-        const canEnter = (m5Ch ?? 0) >= -5 && (m5Ch ?? 0) <= 25;
-        const state = { directionScore: 0, strengthScore: 0, totalScore: 0,
-                        canEnter, entryMode: 'proxy', atr: null,
-                        details: { proxy: true, m5Ch: m5Ch ?? 0 } };
-        taTrendCache.set(addr, { state, ts: Date.now() });
-        return state;
-      }
-      // For older coins with no history yet, use synthetic proxy if ageMinutes >= 360
-      if (ageMinutes >= 360 && result) {
-        const canEnter = checkHHHLSynthetic(result);
-        const state = { directionScore: 0, strengthScore: 0, totalScore: 0,
-                        canEnter, entryMode: 'synthetic', atr: null,
-                        details: { synthetic: true } };
-        taTrendCache.set(addr, { state, ts: Date.now() });
-        return state;
-      }
+      // Dec-10: NO proxy/synthetic pass any more. Fewer than 3 real candles (own history + OHLCV seed)
+      // means there is nothing to score, so the coin is rejected (it can qualify later).
       return FAIL('noHistory');
     }
 
@@ -4727,7 +4768,7 @@ function entryGateLine(addr, symbol) {
     const ta  = coinSwingState.get(addr);
     const eps = computeExitPressureScore({ addr, symbol, entryTime: null }, 0, []);
     const taTxt = ta ? `TA *${ta.totalScore}* (dir ${ta.directionScore} · str ${ta.strengthScore} · ${ta.entryMode})` : 'TA n/a';
-    return `🧮 ${taTxt} · EPS *${eps}*\n`;
+    return `🧮 ${taTxt} · EPS *${eps}* · build \`${BUILD_LABEL}\`\n`;
   } catch (_e) { return ''; }
 }
 
@@ -5164,7 +5205,7 @@ async function pollTelegramCommands() {
 
         await sendTelegram(
           `📊 *STATUS*\n\n` +
-          `${state} · *${mode} mode*\n\n` +
+          `${state} · *${mode} mode*\n🏷 Build: \`${BUILD_LABEL}\`\n\n` +
           `💰 Starting capital: *$${startBal.toFixed(2)}*\n` +
           `💵 Current balance:  *$${currentBal.toFixed(2)}*\n\n` +
           `📈 Gross profit:   +$${grossProfit.toFixed(2)}\n` +
@@ -7811,7 +7852,7 @@ async function monitorPositions() {
           slReentryCooldown.set(pos.address, { exitPrice: exitFillPrice, exitTime: Date.now() });
           // Re-entry block: 15-min evaluation window — requires originalTAScore+1 to re-enter.
           // If not achieved within 15 min, the cleanup loop upgrades to 6h hard block.
-          const _reqScore = Math.min((pos.taTotalScoreAtEntry ?? 5) + 1, 9);
+          const _reqScore = Math.max(Math.min((pos.taTotalScoreAtEntry ?? 5) + 1, 9), 6); // Dec-10: floor 6 (an entry TA of 0 used to need only 1)
           reentryBlock.set(pos.address, {
             unblockAt:      Date.now() + 15 * 60 * 1000,
             reason:         'loss_sl_pending',
@@ -9165,6 +9206,7 @@ async function scanForEntries() {
         // ── TA TREND GATE (Nov-30) ────────────────────────────────────────────
         // Primary entry gate: multi-indicator TA scoring replaces HH/HL + RSI.
         // Dir(≥2) + Str(≥1-2) required; thresholds scale with candle count.
+        await seedHistoryFromOHLCV(result);
         const taState = computeTATrendScore(result.addr, result.ageMinutes || 0, result);
         // Dec-10: strategy TA bars reverted to Dec-2 — base canEnter bar for all strategies.
         const _taPass = taState.canEnter;
