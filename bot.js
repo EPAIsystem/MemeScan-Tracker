@@ -7219,17 +7219,17 @@ async function monitorPositions() {
     }
     // ── FAST-DROP EXIT — BB / OR only (Dec-9) ─────────────────────────────────
     // Bounce/recovery entries that fail do so violently. While the position has not yet
-    // reached +10% (trail hasn't taken over), exit if price falls ≥15% from its highest
-    // price in the last 5 minutes. Avoids riding a failed bounce down the wide initial SL.
+    // reached +10% (trail hasn't taken over), exit if price falls ≥10% from its highest
+    // price in the last 3 minutes (Dec-10: was 15%/5min; exits were averaging -21%). 6h re-entry block after exit. Avoids riding a failed bounce down the wide initial SL.
     if ((pos.strategyId === 0 || pos.strategyId === 3) && !closingNow.has(pos.id)) {
       const _nowT = Date.now();
       const _hist = posRecentPrices.get(pos.id) || [];
       _hist.push({ t: _nowT, p: price });
-      while (_hist.length && _nowT - _hist[0].t > 5 * 60 * 1000) _hist.shift();
+      while (_hist.length && _nowT - _hist[0].t > 3 * 60 * 1000) _hist.shift();
       posRecentPrices.set(pos.id, _hist);
       const _hi5      = _hist.reduce((m, x) => Math.max(m, x.p), 0);
       const _athGain  = (Math.max(pos.peakPrice || pos.entryPrice, price) - pos.entryPrice) / pos.entryPrice * 100;
-      if (_athGain < 10 && _hi5 > 0 && price <= _hi5 * 0.85 && (_nowT - new Date(pos.enteredAt).getTime()) > 3000) {
+      if (_athGain < 10 && _hi5 > 0 && price <= _hi5 * 0.90 && (_nowT - new Date(pos.enteredAt).getTime()) > 3000) {
         closingNow.add(pos.id);
         try {
           const exitFillPrice = pos.tradingMode === 'paper'
@@ -7243,13 +7243,13 @@ async function monitorPositions() {
           await sendTelegram(
             `⚡ *FAST DROP EXIT*\n\n` +
             `*${pos.symbol}* ${pos.strategyLabel}\n` +
-            `📉 Price fell ${((1 - price / _hi5) * 100).toFixed(1)}% from its 5-min high while still near entry (ATH gain ${_athGain.toFixed(1)}%)\n` +
+            `📉 Price fell ${((1 - price / _hi5) * 100).toFixed(1)}% from its 3-min high while still near entry (ATH gain ${_athGain.toFixed(1)}%)\n` +
             `📥 Entry: $${fmtPrice(pos.entryPrice)} → Exit: $${fmtPrice(exitFillPrice)}\n` +
             `${fmtTradeResult(pos.size, pnl)}\n🔗 [Chart](${pos.dexUrl})` +
             `${_result.txHash ? `\n📡 [Tx](https://solscan.io/tx/${_result.txHash})` : ''}`
           );
-          enteredToday.delete(pos.address);
-          console.log(`[BOT] FAST_DROP ${pos.symbol}: ${price} vs 5-min high ${_hi5}`);
+          recentSLCoins.set(pos.address, Date.now()); // Dec-10: fast drop → no re-entry (6h block)
+          console.log(`[BOT] FAST_DROP ${pos.symbol}: ${price} vs 3-min high ${_hi5}`);
         } catch(e) {
           console.error(`[BOT] FAST_DROP close failed for ${pos.symbol}:`, e);
           closingNow.delete(pos.id);
