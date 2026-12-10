@@ -2655,7 +2655,22 @@ async function realClose(pos, exitPrice, exitReason, pnl, extraData = {}) {
       if (exitImpactPct != null) extraData.exitImpactPct = exitImpactPct;
     }
   }
+  // Dec-10: record the TA + EPS picture at exit, and send it as a one-line follow-up for EVERY exit
+  let _exitTA = null, _exitEPS = null;
+  try {
+    const _ageNow = (pos.ageMinutes || 0) + (Date.now() - new Date(pos.enteredAt).getTime()) / 60000;
+    const _ls = computeTATrendScore(pos.address, _ageNow, null);
+    if (_ls && !_ls.details?.reason) _exitTA = _ls.totalScore;
+    const _last = posEpsLast.get(pos.id);
+    _exitEPS = (_last && Date.now() - _last.t < 120000) ? _last.score : computeExitPressureScore(pos, exitPrice, null);
+    extraData.taAtExit  = _exitTA;
+    extraData.epsAtExit = _exitEPS;
+    pos.taAtExit = _exitTA; pos.epsAtExit = _exitEPS;
+  } catch (_e) { /* non-fatal */ }
   await closePosition(pos.id, { exitPrice, exitReason, pnl, ...extraData });
+  try {
+    await sendTelegram(`🧮 *${pos.symbol}* exit gates — ${String(exitReason).replace(/_/g, ' ')}: TA at entry *${pos.taTotalScoreAtEntry ?? 'n/a'}* → at exit *${_exitTA ?? 'n/a'}* · EPS at exit *${_exitEPS ?? 'n/a'}* (peak ${pos.epsMaxScore || 0})`);
+  } catch (_e) { /* non-fatal */ }
   // Dec-1: log trade journal for ALL paper-mode closes (diagnostic_trades is the paper trade history)
   if (pos.tradingMode !== 'real') {
     logDiagnosticTrade(pos, exitPrice, exitReason, pnl).catch(e => console.warn('[PAPER-LOG] log error:', e.message));
