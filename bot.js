@@ -1,4 +1,11 @@
 const https = require('https');
+// Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
+const BUILD_TAG = 'dec2base-eps-ta';
+const BUILD_ID  = (() => {
+  try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
+  catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
+})();
+const BUILD_LABEL = `${BUILD_TAG}@${BUILD_ID}`;
 
 // ─── SOLANA / JUPITER (real trading) ──────────────────────────────────────────
 let SolanaWeb3, bs58;
@@ -219,6 +226,7 @@ const LP_PROBATION_RECHECK_MS =  5 * 60 * 1000;   // recheck RugCheck every 5 mi
 let watchingCoinsSnapshot = []; // updated each scan; holds near-miss coins for on-demand reporting
 
 // ─── PRICE HISTORY TRACKER ────────────────────────────────────────────────────
+const posEpsLast = new Map(); // pos.id → {score, t} for EPS trace + exit report
 const priceHistory  = new Map(); // addr → [{price, score, ts}, ...]
 const coinSwingState = new Map(); // addr → HH/HL swing result (canEnter, peakHigh, hlPrice, rsi)
 const hhhlBlacklist  = new Map(); // addr → {blacklistedAt, lastLH} — blocked until new HH/HL forms
@@ -2573,7 +2581,23 @@ async function realClose(pos, exitPrice, exitReason, pnl, extraData = {}) {
       if (exitImpactPct != null) extraData.exitImpactPct = exitImpactPct;
     }
   }
+  // Dec-10: record the TA + EPS picture at exit and send it as a one-line follow-up for EVERY full exit
+  let _exitTA = null, _exitEPS = null;
+  try {
+    const _ageNow = (pos.ageMinutes || 0) + (Date.now() - new Date(pos.enteredAt).getTime()) / 60000;
+    const _ls = computeTATrendScore(pos.address, _ageNow, null);
+    if (_ls && !_ls.details?.reason) _exitTA = _ls.totalScore;
+    const _last = posEpsLast.get(pos.id);
+    _exitEPS = (_last && Date.now() - _last.t < 120000) ? _last.score : computeExitPressureScore(pos, exitPrice, null);
+    extraData.taAtExit  = _exitTA;
+    extraData.epsAtExit = _exitEPS;
+    pos.taAtExit = _exitTA; pos.epsAtExit = _exitEPS;
+  } catch (_e) { /* non-fatal */ }
   await closePosition(pos.id, { exitPrice, exitReason, pnl, ...extraData });
+  try {
+    await sendTelegram(`🧮 *${pos.symbol}* exit gates — ${String(exitReason).replace(/_/g, ' ')}: TA at entry *${pos.taTotalScoreAtEntry ?? 'n/a'}* → at exit *${_exitTA ?? 'n/a'}* · EPS at exit *${_exitEPS ?? 'n/a'}* (peak ${pos.epsMaxScore || 0})`);
+  } catch (_e) { /* non-fatal */ }
+  posEpsLast.delete(pos.id);
   // Dec-1: log trade journal for ALL paper-mode closes (diagnostic_trades is the paper trade history)
   if (pos.tradingMode !== 'real') {
     logDiagnosticTrade(pos, exitPrice, exitReason, pnl).catch(e => console.warn('[PAPER-LOG] log error:', e.message));
@@ -2682,6 +2706,10 @@ async function logDiagnosticTrade(pos, exitPrice, exitReason, pnl) {
       epsTightened:      pos.epsTightened       ?? false, // EPS tightened SL at any point
       epsGraceActivated: pos.epsGraceActivated  ?? false, // grace period was started
       epsMaxScore:       pos.epsMaxScore         ?? 0,    // highest EPS score reached
+      taDirScore:        de.taDirScore         ?? null,
+      taStrScore:        de.taStrScore         ?? null,
+      taAtExit:          pos.taAtExit          ?? null,
+      epsAtExit:         pos.epsAtExit         ?? null,
     };
     await db.collection('diagnostic_trades').add(record);
     invalidateDiagCache(); // new trade written — next read gets fresh data
@@ -2959,6 +2987,7 @@ async function generateDiagnosticReport(isFinalReport = false) {
     // EPS-influenced positions performed better or worse than uninfluenced ones.
     const epsHasData = closedOnly.some(t => typeof t.epsMaxScore === 'number');
     let epsSection = '';
+    let taEpsSection = '';
     if (epsHasData) {
       const epsNone  = closedOnly.filter(t => !t.epsMaxScore || t.epsMaxScore === 0);
       const epsLow   = closedOnly.filter(t => t.epsMaxScore >= 1 && t.epsMaxScore <= 2);
@@ -2986,6 +3015,33 @@ async function generateDiagnosticReport(isFinalReport = false) {
         epsForce.length ? epsLine('Force-exited via EPS_EXIT', epsForce) : null,
       ].filter(Boolean).join('\n');
       epsSection = epsLines;
+    }
+
+    // ── 9c. TA / EPS level analysis (Dec-10) ─────────────────────────────────
+    {
+      const _row = (label, arr) => {
+        if (!arr.length) return null;
+        const w = arr.filter(t => t.gainPct > 5).length;
+        return `  ${label}: *${arr.length}* | ${pct(w, arr.length)} win | avg ${avg(arr.map(t => t.gainPct))}%${arr.length < 5 ? ' ⚠️n<5' : ''}`;
+      };
+      const withTA = closedOnly.filter(t => typeof t.taTotalScore === 'number');
+      const entryBuckets = [
+        ['TA ≤4', t => t.taTotalScore <= 4], ['TA 5', t => t.taTotalScore === 5], ['TA 6', t => t.taTotalScore === 6],
+        ['TA 7', t => t.taTotalScore === 7], ['TA 8+', t => t.taTotalScore >= 8],
+      ];
+      const entryRows = entryBuckets.map(([l, f]) => _row(l, withTA.filter(f))).filter(Boolean);
+      const withExit = closedOnly.filter(t => typeof t.taAtExit === 'number' && typeof t.epsAtExit === 'number');
+      const taEx = [['TA<5', t => t.taAtExit < 5], ['TA 5–6', t => t.taAtExit >= 5 && t.taAtExit <= 6], ['TA 7+', t => t.taAtExit >= 7]];
+      const epEx = [['EPS 0', t => t.epsAtExit === 0], ['EPS 1–2', t => t.epsAtExit >= 1 && t.epsAtExit <= 2], ['EPS 3+', t => t.epsAtExit >= 3]];
+      const exitRows = [];
+      for (const [tl, tf] of taEx) for (const [el, ef] of epEx) {
+        const r_ = _row(`Exit ${tl} + ${el}`, withExit.filter(t => tf(t) && ef(t)));
+        if (r_) exitRows.push(r_);
+      }
+      if (entryRows.length || exitRows.length) {
+        taEpsSection = ['', '🧮 *TA / EPS level analysis*', entryRows.length ? '  _Entry TA:_' : null, ...entryRows,
+          exitRows.length ? '  _Exit TA × EPS (trades closed after Dec-10 only):_' : null, ...exitRows].filter(Boolean).join('\n');
+      }
     }
 
     // ── 10. Loss cause analysis — heavy + worthless only ─────────────────────
@@ -3170,6 +3226,7 @@ async function generateDiagnosticReport(isFinalReport = false) {
       `🚪 *Exit Reason Breakdown*`,
       exitReasonLines,
       epsSection,
+      taEpsSection,
       lossSection,
       multiSection,
       buildDiagReasoning(trades, liqG, mcG, ageG),
@@ -3389,6 +3446,9 @@ async function batchFetchPricesForPositions(positions) {
             priceMap.set(pos.address, {
               price: parseFloat(pair.priceUsd || 0),
               liq:   pair.liquidity?.usd ?? null,
+              m5Vol:   pair.volume?.m5 ?? null,   // Dec-10: feeds EPS volume signal
+              m5Buys:  pair.txns?.m5?.buys  ?? 0,
+              m5Sells: pair.txns?.m5?.sells ?? 0,
             });
           }
         }
@@ -3521,7 +3581,8 @@ async function processPullbackWatchlist(positions, slotCount, usedThisScan) {
       await sendTelegram(
         `${modeHeader}\n\n` +
         `*${coin.symbol}* — ${coin.name}\n` +
-        `${s.label} · Score: *${coin.score}/100*\n` +
+        `${s.label} · Strategy score ${coin.score}/100\n` +
+        entryGateLine(coin.addr, coin.symbol) +
         `📉 Pullback entry: -${pullPct}% → +${bouncePct}% bounce confirmed at support\n` +
         `💡 ${s.desc}\n\n` +
         `💵 Entry: $${fmtPrice(coin.price)}\n` +
@@ -4165,6 +4226,39 @@ function calcBBWidthExpanding(candles, period = 20) {
 const taTrendCache = new Map(); // addr → { state, ts }
 const TA_TREND_TTL = 60_000;   // 60 s — reuse within one scan cycle
 
+// Dec-10: when the bot has too little of its own price history for a coin, pull real candles from the
+// OHLCV API and seed priceHistory (as O/H/L/C snapshots) so TA is computed on real data.
+const _ohlcvSeeded = new Map(); // addr → last attempt ts
+async function seedHistoryFromOHLCV(result) {
+  try {
+    const addr = result.addr;
+    const age  = result.ageMinutes || 0;
+    const have = buildCandlesFromHistory(addr, getCandleMs(age)).length;
+    if (have >= 5 || !result.pairAddress) return have;
+    const last = _ohlcvSeeded.get(addr);
+    if (last && Date.now() - last < 10 * 60 * 1000) return have;
+    _ohlcvSeeded.set(addr, Date.now());
+    const [tf, agg, lim] = age < 60 ? ['minute', 1, 60] : age < 360 ? ['minute', 5, 72] : age < 1440 ? ['minute', 15, 96] : ['hour', 1, 72];
+    const cs = await fetchOHLCV(result.pairAddress, (result.chain || 'solana').toLowerCase(), tf, agg, lim);
+    if (!cs.length) return have;
+    const existing = priceHistory.get(addr) || [];
+    const firstTs  = existing.length ? existing[0].ts : Infinity;
+    const seeded = [];
+    for (const c of cs) {
+      if (c.ts >= firstTs) continue;           // only fill time BEFORE our own history
+      seeded.push({ price: c.open,  score: 0, ts: c.ts + 1000, vol: c.vol, buys: 0, sells: 0 },
+                  { price: c.high,  score: 0, ts: c.ts + 2000, vol: c.vol, buys: 0, sells: 0 },
+                  { price: c.low,   score: 0, ts: c.ts + 3000, vol: c.vol, buys: 0, sells: 0 },
+                  { price: c.close, score: 0, ts: c.ts + 4000, vol: c.vol, buys: 0, sells: 0 });
+    }
+    if (!seeded.length) return have;
+    priceHistory.set(addr, seeded.concat(existing).slice(-PRICE_HIST_MAX));
+    taTrendCache.delete(addr);
+    console.log(`[TA-SEED] ${result.symbol} seeded ${cs.length} ${agg}${tf[0]} candles from OHLCV`);
+    return buildCandlesFromHistory(addr, getCandleMs(age)).length;
+  } catch (e) { return 0; }
+}
+
 function computeTATrendScore(addr, ageMinutes, result) {
   const cached = taTrendCache.get(addr);
   if (cached && (Date.now() - cached.ts) < TA_TREND_TTL) return cached.state;
@@ -4183,24 +4277,7 @@ function computeTATrendScore(addr, ageMinutes, result) {
 
     // ── 1-2 candle proxy (coin too fresh for TA — m5Ch stand-in) ─────────────
     if (n < 3) {
-      if (n >= 1 && result) {
-        const { m5Ch } = result;
-        const canEnter = (m5Ch ?? 0) >= -5 && (m5Ch ?? 0) <= 25;
-        const state = { directionScore: 0, strengthScore: 0, totalScore: 0,
-                        canEnter, entryMode: 'proxy', atr: null,
-                        details: { proxy: true, m5Ch: m5Ch ?? 0 } };
-        taTrendCache.set(addr, { state, ts: Date.now() });
-        return state;
-      }
-      // For older coins with no history yet, use synthetic proxy if ageMinutes >= 360
-      if (ageMinutes >= 360 && result) {
-        const canEnter = checkHHHLSynthetic(result);
-        const state = { directionScore: 0, strengthScore: 0, totalScore: 0,
-                        canEnter, entryMode: 'synthetic', atr: null,
-                        details: { synthetic: true } };
-        taTrendCache.set(addr, { state, ts: Date.now() });
-        return state;
-      }
+      // Dec-10: NO proxy/synthetic pass. Fewer than 3 real candles (own history + OHLCV seed) → reject.
       return FAIL('noHistory');
     }
 
@@ -4465,11 +4542,16 @@ function computeParabolicSAR(candles) {
 // ─────────────────────────────────────────────────────────────────────────────
 function computeExitPressureScore(pos, currentPrice, allPositions) {
   let score = 0;
-  const addr = pos.addr;
+  const addr = pos.addr || pos.address;   // Dec-10: open positions store 'address' (was undefined → EPS never fired)
 
   try {
-    // ── Build 5-min candles from priceHistory ─────────────────────────────
-    const CANDLE_MS = 5 * 60 * 1000;
+    // ── Build candles from priceHistory ───────────────────────────────────
+    // Dec-10: open positions on coins under 1h old use 1-min candles so signals can fire within minutes.
+    let CANDLE_MS = 5 * 60 * 1000;
+    if (pos.enteredAt) {
+      const _ageNow = (pos.ageMinutes || 0) + (Date.now() - new Date(pos.enteredAt).getTime()) / 60000;
+      if ((pos.ageMinutes || 0) > 0 && _ageNow < 60) CANDLE_MS = 60 * 1000;
+    }
     const candles   = buildCandlesFromHistory(addr, CANDLE_MS);
     const n         = candles.length;
 
@@ -4550,11 +4632,11 @@ function computeExitPressureScore(pos, currentPrice, allPositions) {
     // (macro/correlated dump risk). Applied to ALL positions in that window.
     if (allPositions && allPositions.length >= 3) {
       const TEN_MIN = 10 * 60 * 1000;
-      const posEntry = pos.entryTime ? new Date(pos.entryTime).getTime() : 0;
+      const posEntry = (pos.entryTime || pos.enteredAt) ? new Date(pos.entryTime || pos.enteredAt).getTime() : 0;
       if (posEntry > 0) {
         const correlated = allPositions.filter(p => {
           if (p.id === pos.id) return false;
-          const t = p.entryTime ? new Date(p.entryTime).getTime() : 0;
+          const t = (p.entryTime || p.enteredAt) ? new Date(p.entryTime || p.enteredAt).getTime() : 0;
           return t > 0 && Math.abs(t - posEntry) <= TEN_MIN;
         });
         if (correlated.length >= 2) {   // pos itself + 2 others = 3 total
@@ -4568,6 +4650,16 @@ function computeExitPressureScore(pos, currentPrice, allPositions) {
   }
 
   return Math.min(score, 5);  // cap at 5
+}
+
+// Dec-10: one-line TA + EPS summary for entry alerts
+function entryGateLine(addr, symbol) {
+  try {
+    const ta  = coinSwingState.get(addr);
+    const eps = computeExitPressureScore({ addr, symbol, entryTime: null }, 0, []);
+    const taTxt = ta ? `TA *${ta.totalScore}* (dir ${ta.directionScore} · str ${ta.strengthScore} · ${ta.entryMode})` : 'TA n/a';
+    return `🧮 ${taTxt} · EPS *${eps}* · build \`${BUILD_LABEL}\`\n`;
+  } catch (_e) { return ''; }
 }
 
 // Cache TA bonuses per token address — avoids re-fetching GeckoTerminal within 60 s
@@ -4866,7 +4958,8 @@ async function pollTelegramCommands() {
                 await sendTelegram(
                   `${modeHdr}\n\n` +
                   `*${ms.coin.symbol}* — ${ms.coin.name}\n` +
-                  `${ms.s.label} · Score: *${ms.coin.score}/100*\n\n` +
+                  `${ms.s.label} · Strategy score ${ms.coin.score}/100\n` +
+                  entryGateLine(ms.coin.addr, ms.coin.symbol) + `\n` +
                   `📥 Entry: $${fmtPrice(ms.coin.price)}\n` +
                   `💰 Position: ${pos.sizeNote || '$' + pos.size}${pos.walletLabel ? ` · ${pos.walletLabel}` : ''}\n` +
                   `🛑 SL: $${fmtPrice(pos.currentSL || pos.sl)} (−30%)\n` +
@@ -5002,7 +5095,7 @@ async function pollTelegramCommands() {
 
         await sendTelegram(
           `📊 *STATUS*\n\n` +
-          `${state} · *${mode} mode*\n\n` +
+          `${state} · *${mode} mode*\n🏷 Build: \`${BUILD_LABEL}\`\n\n` +
           `💰 Starting capital: *$${startBal.toFixed(2)}*\n` +
           `💵 Current balance:  *$${currentBal.toFixed(2)}*\n\n` +
           `📈 Gross profit:   +$${grossProfit.toFixed(2)}\n` +
@@ -7031,6 +7124,18 @@ async function monitorPositions() {
     }
 
     const { price, liq: currentLiq } = priceCache.get(pos.address) || { price: null, liq: null };
+    // Dec-10: keep price history alive for OPEN positions (EPS needs it); record every ~15s
+    try {
+      if (price && price > 0) {
+        const _ph = priceHistory.get(pos.address);
+        const _lastTs = _ph && _ph.length ? _ph[_ph.length - 1].ts : 0;
+        if (Date.now() - _lastTs >= 12000) {
+          const _pc = priceCache.get(pos.address);
+          const _lastVol = _ph && _ph.length ? _ph[_ph.length - 1].vol : 0;
+          recordPriceHistory(pos.address, price, 0, (_pc?.m5Vol ?? _lastVol) || 0, _pc?.m5Buys || 0, _pc?.m5Sells || 0);
+        }
+      }
+    } catch (_e) { /* non-fatal */ }
     if (!price || price <= 0) continue;
 
     // ── LIQUIDITY DRAIN EXIT ──────────────────────────────────────────────────
@@ -8285,6 +8390,12 @@ async function monitorPositions() {
     if (!closingNow.has(pos.id)) {
       try {
         const epsScore     = computeExitPressureScore(pos, price, remaining_positions);
+        // Dec-10: EPS trace — log every change so we can verify it fires
+        const _epsPrev = posEpsLast.get(pos.id);
+        if (!_epsPrev || _epsPrev.score !== epsScore) {
+          console.log(`[EPS-TRACE] ${pos.symbol} id=${pos.id} EPS ${_epsPrev ? _epsPrev.score : '-'}→${epsScore} price=${price} gain=${((price - pos.entryPrice) / pos.entryPrice * 100).toFixed(1)}%`);
+        }
+        posEpsLast.set(pos.id, { score: epsScore, t: Date.now() });
         const EPS_GRACE_MS = 10 * 60 * 1000;  // 10 minutes
         const entryTAScore = pos.taTotalScoreAtEntry ?? 0;
         const graceStart   = pos.epsGraceStart ? new Date(pos.epsGraceStart).getTime() : 0;
@@ -8932,6 +9043,7 @@ async function scanForEntries() {
         // ── TA TREND GATE (Nov-30) ────────────────────────────────────────────
         // Primary entry gate: multi-indicator TA scoring replaces HH/HL + RSI.
         // Dir(≥2) + Str(≥1-2) required; thresholds scale with candle count.
+        await seedHistoryFromOHLCV(result);
         const taState = computeTATrendScore(result.addr, result.ageMinutes || 0, result);
         if (!taState.canEnter) {
           gateStats.hhhl++;
@@ -9287,7 +9399,8 @@ async function scanForEntries() {
         await sendTelegramWithButtons(
           `${header}\n\n` +
           `*${coin.symbol}* — ${coin.name}\n` +
-          `${s.label} · Score: *${coin.score}/100*\n` +
+          `${s.label} · Strategy score ${coin.score}/100\n` +
+          entryGateLine(coin.addr, coin.symbol) +
           `${pumpBadge}` +
           `${trendBadge}` +
           `${pullbackBadge}` +
@@ -9372,7 +9485,8 @@ async function scanForEntries() {
     await sendTelegram(
       `${modeHeader}\n\n` +
       `*${coin.symbol}* — ${coin.name}\n` +
-      `${s.label} · Score: *${coin.score}/100*\n` +
+      `${s.label} · Strategy score ${coin.score}/100\n` +
+      entryGateLine(coin.addr, coin.symbol) +
       `${pumpBadge}` +
       `${trendBadge}` +
       `${pullbackBadge}` +
