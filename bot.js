@@ -44,6 +44,7 @@ const graduationGrace = new Map(); // pos.id → grace-expires timestamp (ms)
 const posLastLiq      = new Map(); // pos.id → liquidity seen on the previous monitor tick
 const posPeakLiq      = new Map(); // pos.id → highest liquidity seen since entry (for trailing liq exit)
 const posLiqBreach    = new Map(); // pos.id → consecutive ticks liq has been below the exit floor (confirmation)
+const posEpsLast = new Map(); // pos.id → {score, t} for EPS trace logging
 const posRecentPrices = new Map(); // pos.id → [{t, p}] last 5 min of prices (BB/OR fast-drop exit)
 
 // ─── DIAGNOSTIC MODE ──────────────────────────────────────────────────────────
@@ -2664,6 +2665,7 @@ async function realClose(pos, exitPrice, exitReason, pnl, extraData = {}) {
   posPeakLiq.delete(pos.id);
   posLiqBreach.delete(pos.id);
   posRecentPrices.delete(pos.id);
+  posEpsLast.delete(pos.id);
   // HH/HL: blacklist coin after exhaustion exit — no re-entry until new HH/HL forms
   if (pos.hhhlExhausted) {
     hhhlBlacklist.set(pos.address, { blacklistedAt: Date.now(), lastLH: exitPrice });
@@ -3472,6 +3474,9 @@ async function batchFetchPricesForPositions(positions) {
             priceMap.set(pos.address, {
               price: parseFloat(pair.priceUsd || 0),
               liq:   pair.liquidity?.usd ?? null,
+              m5Vol:   pair.volume?.m5 ?? null,   // Dec-10: feeds EPS volume-exhaustion signal
+              m5Buys:  pair.txns?.m5?.buys  ?? 0,
+              m5Sells: pair.txns?.m5?.sells ?? 0,
             });
           }
         }
@@ -4547,11 +4552,17 @@ function computeParabolicSAR(candles) {
 // ─────────────────────────────────────────────────────────────────────────────
 function computeExitPressureScore(pos, currentPrice, allPositions) {
   let score = 0;
-  const addr = pos.addr;
+  const addr = pos.addr || pos.address;   // Dec-10: open positions store 'address' (was always undefined → EPS never fired)
 
   try {
-    // ── Build 5-min candles from priceHistory ─────────────────────────────
-    const CANDLE_MS = 5 * 60 * 1000;
+    // ── Build candles from priceHistory ───────────────────────────────────
+    // Dec-10: open positions on coins under 1h old use 1-min candles so signals can fire within
+    // minutes; everything else (and the entry gate) keeps 5-min candles.
+    let CANDLE_MS = 5 * 60 * 1000;
+    if (pos.enteredAt) {
+      const _ageNow = (pos.ageMinutes || 0) + (Date.now() - new Date(pos.enteredAt).getTime()) / 60000;
+      if ((pos.ageMinutes || 0) > 0 && _ageNow < 60) CANDLE_MS = 60 * 1000;
+    }
     const candles   = buildCandlesFromHistory(addr, CANDLE_MS);
     const n         = candles.length;
 
@@ -4632,11 +4643,11 @@ function computeExitPressureScore(pos, currentPrice, allPositions) {
     // (macro/correlated dump risk). Applied to ALL positions in that window.
     if (allPositions && allPositions.length >= 3) {
       const TEN_MIN = 10 * 60 * 1000;
-      const posEntry = pos.entryTime ? new Date(pos.entryTime).getTime() : 0;
+      const posEntry = (pos.entryTime || pos.enteredAt) ? new Date(pos.entryTime || pos.enteredAt).getTime() : 0;
       if (posEntry > 0) {
         const correlated = allPositions.filter(p => {
           if (p.id === pos.id) return false;
-          const t = p.entryTime ? new Date(p.entryTime).getTime() : 0;
+          const t = (p.entryTime || p.enteredAt) ? new Date(p.entryTime || p.enteredAt).getTime() : 0;
           return t > 0 && Math.abs(t - posEntry) <= TEN_MIN;
         });
         if (correlated.length >= 2) {   // pos itself + 2 others = 3 total
@@ -7115,6 +7126,18 @@ async function monitorPositions() {
     const { price, liq: currentLiq } = priceCache.get(pos.address) || { price: null, liq: null };
     if (!price || price <= 0) continue;
 
+    // Dec-10: keep price history alive for OPEN positions (EPS needs it). The scan only records coins
+    // that still score above threshold, so a dumping coin's history used to freeze. Record every ~15s.
+    try {
+      const _ph = priceHistory.get(pos.address);
+      const _lastTs = _ph && _ph.length ? _ph[_ph.length - 1].ts : 0;
+      if (Date.now() - _lastTs >= 12000) {
+        const _pc = priceCache.get(pos.address);
+        const _lastVol = _ph && _ph.length ? _ph[_ph.length - 1].vol : 0;
+        recordPriceHistory(pos.address, price, 0, (_pc?.m5Vol ?? _lastVol) || 0, _pc?.m5Buys || 0, _pc?.m5Sells || 0);
+      }
+    } catch (_e) { /* non-fatal */ }
+
     // ── LIQUIDITY DRAIN EXIT (Dec-9, all strategies) ─────────────────────────
     // Tracks peak liq since entry (seeded with liq at entry). Exit when liq falls to 70% of
     // that peak (i.e. 30% of the pool wiped) so we leave while the remaining pool can still
@@ -8424,6 +8447,14 @@ async function monitorPositions() {
     if (!closingNow.has(pos.id)) {
       try {
         const epsScore     = computeExitPressureScore(pos, price, remaining_positions);
+        // Dec-10: EPS trace — log on every change (and once a minute) so we can verify it fires
+        const _epsPrev = posEpsLast.get(pos.id);
+        if (!_epsPrev || _epsPrev.score !== epsScore || Date.now() - _epsPrev.t > 60000) {
+          if (!_epsPrev || _epsPrev.score !== epsScore) {
+            console.log(`[EPS-TRACE] ${pos.symbol} id=${pos.id} EPS ${_epsPrev ? _epsPrev.score : '-'}→${epsScore} price=${price} gain=${((price - pos.entryPrice) / pos.entryPrice * 100).toFixed(1)}%`);
+          }
+          posEpsLast.set(pos.id, { score: epsScore, t: Date.now() });
+        }
         const EPS_GRACE_MS = 10 * 60 * 1000;  // 10 minutes
         const entryTAScore = pos.taTotalScoreAtEntry ?? 0;
         // Dec-9: EPS only tightens stops on positions that are IN PROFIT (price above entry).
