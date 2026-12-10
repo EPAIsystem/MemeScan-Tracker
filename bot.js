@@ -2493,6 +2493,7 @@ async function processManualQueue() {
             `PRO: ${item.proScore}/100 · Bot: ${botScore}/100\n` +
             `*${coin.symbol}* @ ${fmtPrice(price)}\n` +
             `Strategy: ${result.strategy.label}\n` +
+            entryGateLine(result.addr, result.symbol) +
             `💰 TP3: ${fmtPrice(pos.tp3)} · SL: ${fmtPrice(pos.sl)}`
           );
           console.log(`[PRO-BRIDGE] ${coin.symbol} entered — bot score ${botScore}, strategy ${result.strategy.label}`);
@@ -2851,7 +2852,7 @@ function buildDiagReasoning(trades, liqG, mcG, ageG) {
       const liq  = t.liqAtEntry  ? `$${(t.liqAtEntry/1000).toFixed(0)}k liq`   : '';
       const mc   = t.mcapAtEntry ? `$${(t.mcapAtEntry/1000).toFixed(0)}k mcap`  : '';
       const age  = t.ageMinutes  != null ? getAgeBucket(t.ageMinutes) : '';
-      const ctx  = [liq, mc, age].filter(Boolean).join(' · ');
+      const ctx  = [liq, mc, age, t.taTotalScore != null ? `TA ${t.taTotalScore}` : ''].filter(Boolean).join(' · ');
       lines.push(`  ${i + 1}. *${t.symbol || '?'}* +${t.gainPct.toFixed(1)}% via ${(t.exitReason||'').replace(/_/g,' ')}${ctx ? ' — ' + ctx : ''}`);
     });
   }
@@ -3609,7 +3610,8 @@ async function processPullbackWatchlist(positions, slotCount, usedThisScan) {
       await sendTelegram(
         `${modeHeader}\n\n` +
         `*${coin.symbol}* — ${coin.name}\n` +
-        `${s.label} · Score: *${coin.score}/100*\n` +
+        `${s.label} · Strategy score ${coin.score}/100\n` +
+        entryGateLine(coin.addr, coin.symbol) +
         `📉 Pullback entry: -${pullPct}% → +${bouncePct}% bounce confirmed at support\n` +
         `💡 ${s.desc}\n\n` +
         `💵 Entry: $${fmtPrice(coin.price)}\n` +
@@ -4661,6 +4663,16 @@ function computeExitPressureScore(pos, currentPrice, allPositions) {
   }
 
   return Math.min(score, 5);  // cap at 5
+}
+
+// Dec-10: one-line summary of what actually let a coin in (TA + EPS), shown in entry alerts.
+function entryGateLine(addr, symbol) {
+  try {
+    const ta  = coinSwingState.get(addr);
+    const eps = computeExitPressureScore({ addr, symbol, entryTime: null }, 0, []);
+    const taTxt = ta ? `TA *${ta.totalScore}* (dir ${ta.directionScore} · str ${ta.strengthScore} · ${ta.entryMode})` : 'TA n/a';
+    return `🧮 ${taTxt} · EPS *${eps}*\n`;
+  } catch (_e) { return ''; }
 }
 
 // Cache TA bonuses per token address — avoids re-fetching GeckoTerminal within 60 s
@@ -9543,7 +9555,8 @@ async function scanForEntries() {
     await sendTelegram(
       `${modeHeader}\n\n` +
       `*${coin.symbol}* — ${coin.name}\n` +
-      `${s.label} · Score: *${coin.score}/100*\n` +
+      `${s.label} · Strategy score ${coin.score}/100\n` +
+      entryGateLine(coin.addr, coin.symbol) +
       `${pumpBadge}` +
       `${trendBadge}` +
       `${pullbackBadge}` +
