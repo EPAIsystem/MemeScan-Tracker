@@ -4971,7 +4971,8 @@ async function pollTelegramCommands() {
                 await sendTelegram(
                   `${modeHdr}\n\n` +
                   `*${ms.coin.symbol}* — ${ms.coin.name}\n` +
-                  `${ms.s.label} · Score: *${ms.coin.score}/100*\n\n` +
+                  `${ms.s.label} · Strategy score ${ms.coin.score}/100\n` +
+                  entryGateLine(ms.coin.addr, ms.coin.symbol) + `\n` +
                   `📥 Entry: $${fmtPrice(ms.coin.price)}\n` +
                   `💰 Position: ${pos.sizeNote || '$' + pos.size}${pos.walletLabel ? ` · ${pos.walletLabel}` : ''}\n` +
                   `🛑 SL: $${fmtPrice(pos.currentSL || pos.sl)} (−30%)\n` +
@@ -9470,7 +9471,8 @@ async function scanForEntries() {
         await sendTelegramWithButtons(
           `${header}\n\n` +
           `*${coin.symbol}* — ${coin.name}\n` +
-          `${s.label} · Score: *${coin.score}/100*\n` +
+          `${s.label} · Strategy score ${coin.score}/100\n` +
+          entryGateLine(coin.addr, coin.symbol) +
           `${pumpBadge}` +
           `${trendBadge}` +
           `${pullbackBadge}` +
