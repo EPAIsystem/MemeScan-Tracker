@@ -227,6 +227,7 @@ let watchingCoinsSnapshot = []; // updated each scan; holds near-miss coins for 
 
 // ─── PRICE HISTORY TRACKER ────────────────────────────────────────────────────
 const posEpsLast = new Map(); // pos.id → {score, t} for EPS trace + exit report
+const epsTraceLog = [];       // Dec-11: last 15 EPS score changes, shown by /epsdebug
 const priceHistory  = new Map(); // addr → [{price, score, ts}, ...]
 const coinSwingState = new Map(); // addr → HH/HL swing result (canEnter, peakHigh, hlPrice, rsi)
 const hhhlBlacklist  = new Map(); // addr → {blacklistedAt, lastLH} — blocked until new HH/HL forms
@@ -5747,6 +5748,27 @@ async function pollTelegramCommands() {
       }
 
       // ── /skiplp — toggle LP lock bypass ─────────────────────────────────────────
+      if (text === '/epsdebug') {
+        // Dec-11: read-only — shows live TA + EPS for every open position, and the latest EPS changes
+        try {
+          const _open = await getOpenPositions();
+          const lines = [`🔬 *TA / EPS DEBUG* — ${_open.length} open · build \`${BUILD_LABEL}\``, ''];
+          for (const pos of _open.slice(0, 12)) {
+            const _age = (pos.ageMinutes || 0) + (Date.now() - new Date(pos.enteredAt).getTime()) / 60000;
+            const ta   = computeTATrendScore(pos.address, _age, null);
+            const taTxt = ta && !ta.details?.reason ? `TA *${ta.totalScore}* (dir ${ta.directionScore}/str ${ta.strengthScore})` : `TA n/a (${ta?.details?.reason || 'no data'})`;
+            const eps  = computeExitPressureScore(pos, pos.currentPrice || pos.entryPrice, _open);
+            const hist = (priceHistory.get(pos.address) || []).length;
+            const gain = pos.currentPrice ? ((pos.currentPrice - pos.entryPrice) / pos.entryPrice * 100).toFixed(1) : '?';
+            lines.push(`*${pos.symbol}* ${pos.strategyLabel || ''}\n  entry TA ${pos.taTotalScoreAtEntry ?? 'n/a'} → ${taTxt}\n  EPS now *${eps}* (peak ${pos.epsMaxScore || 0}) · gain ${gain}% · price points ${hist}`);
+          }
+          if (_open.length === 0) lines.push('_No open positions._');
+          lines.push('', '*Latest EPS changes:*', epsTraceLog.length ? epsTraceLog.slice(-10).join('\n') : '_none since restart_');
+          await sendTelegram(lines.join('\n'));
+        } catch (e) { await sendTelegram(`⚠️ /epsdebug error: ${e.message}`); }
+        return;
+      }
+
       if (text === '/skiplp') {
         lpLockBypass = !lpLockBypass;
         await saveBypassFlags(); // ← persists across restarts
@@ -8468,6 +8490,8 @@ async function monitorPositions() {
         // Dec-10: EPS trace — log every change so we can verify it fires
         const _epsPrev = posEpsLast.get(pos.id);
         if (!_epsPrev || _epsPrev.score !== epsScore) {
+          epsTraceLog.push(`${new Date().toISOString().slice(11,19)} ${pos.symbol} EPS ${_epsPrev ? _epsPrev.score : '-'}→${epsScore} gain ${((price - pos.entryPrice) / pos.entryPrice * 100).toFixed(1)}%`);
+          if (epsTraceLog.length > 15) epsTraceLog.shift();
           console.log(`[EPS-TRACE] ${pos.symbol} id=${pos.id} EPS ${_epsPrev ? _epsPrev.score : '-'}→${epsScore} price=${price} gain=${((price - pos.entryPrice) / pos.entryPrice * 100).toFixed(1)}%`);
         }
         posEpsLast.set(pos.id, { score: epsScore, t: Date.now() });
