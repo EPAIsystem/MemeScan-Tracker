@@ -1841,7 +1841,7 @@ async function getOpenPositions() {
   const snap  = await db.collection(positions).where('status','==','open').get();
   _posCache   = snap.docs.map(d => ({ id: d.id, ...d.data() }));
   // Dec-11: overlay writes still waiting in the buffer so a cache refresh never rolls back newer in-memory values
-  for (const p of _posCache) { const _b = _posWriteBuf.get(p.id); if (_b) Object.assign(p, _b.data); }
+  for (const p of _posCache) { const _b = _posWriteBuf.get(p.id); if (_b) Object.assign(p, _b.data); const _q = _pendingPosSaves.get(p.id); if (_q) Object.assign(p, _q); }
   _posCacheAt = now;
   return _posCache;
 }
@@ -2564,10 +2564,57 @@ async function flushAllPosWrites() {
   for (const id of Array.from(_posWriteBuf.keys())) await _flushPosWrite(id);
 }
 
+// ─── Dec-11: ONCE-ONLY GUARDS + SAFE SAVES ───────────────────────────────────
+// A Dec-11 incident: Firestore stalled (quota), the 500 ms monitor ticks piled up, and each one re-ran
+// the TP1 "capital recovered" sale for the same position (838 counted trades from 2 entries).
+// Fix: a stage is CLAIMED in memory in the same synchronous step as the check — before any await —
+// so no other tick can start it. Saves never throw; a failed save is queued and retried in the background.
+const _stageDone = new Set();            // `${posId}:${stage}`
+function claimStage(id, stage) { const k = `${id}:${stage}`; if (_stageDone.has(k)) return false; _stageDone.add(k); return true; }
+function releaseStage(id, stage) { _stageDone.delete(`${id}:${stage}`); }
+const _alertSeen = new Set();            // `${posId}:...` alert keys already sent
+function alertOnce(key) { if (_alertSeen.has(key)) return false; _alertSeen.add(key); return true; }
+function _forgetPosition(id) {           // memory clean-up when a position closes
+  const p = `${id}:`;
+  for (const k of Array.from(_stageDone)) if (k.startsWith(p)) _stageDone.delete(k);
+  for (const k of Array.from(_alertSeen)) if (k.startsWith(p)) _alertSeen.delete(k);
+  _pendingPosSaves.delete(id);
+}
+const _pendingPosSaves = new Map();      // posId → merged fields still to be written to Firestore
+let _pendingSaveBusy = false;
+async function _retryPendingSaves() {
+  if (_pendingSaveBusy || !_pendingPosSaves.size) return;
+  _pendingSaveBusy = true;
+  try {
+    for (const [id, data] of Array.from(_pendingPosSaves)) {
+      try {
+        const { positions } = await getCollections();
+        await Promise.race([
+          db.collection(positions).doc(id).update(data),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('save timeout 20s')), 20000)),
+        ]);
+        if (_pendingPosSaves.get(id) === data) _pendingPosSaves.delete(id);
+        console.log(`[SAVE-RETRY] ${id} saved after retry`);
+      } catch (e) { noteFirestoreError(e, 'position retry'); }
+    }
+  } finally { _pendingSaveBusy = false; }
+}
+setInterval(() => { _retryPendingSaves().catch(() => {}); }, 30000);
+// Never throws: memory is updated first, Firestore second, and a failure is queued for retry.
+async function savePositionSafe(id, data) {
+  if (_posCache) { const p = _posCache.find(p => p.id === id); if (p) Object.assign(p, data); }
+  try { await updatePosition(id, data); }
+  catch (e) {
+    console.warn(`[SAVE-SAFE] ${id} save failed, queued for retry: ${e.message}`);
+    _pendingPosSaves.set(id, { ...(_pendingPosSaves.get(id) || {}), ...data });
+  }
+}
+
 async function closePosition(id, data) {
   const { positions, history } = await getCollections();
   const closeData = { ...data, status: 'closed', closedAt: Date.now() };
   { const _b = _posWriteBuf.get(id); if (_b) { clearTimeout(_b.timer); _posWriteBuf.delete(id); } } // Dec-11: drop buffered writes for a closing position
+  _pendingPosSaves.delete(id); // Dec-11: a retry must not touch a closing position (stage/alert memory is cleaned after the write below)
   // Track address for partial-auto (trend-confirmed re-entry in manual mode)
   if (_posCache) {
     const closing = _posCache.find(p => p.id === id);
@@ -2581,6 +2628,7 @@ async function closePosition(id, data) {
   // Always update the position status — this is the critical write
   try { await db.collection(positions).doc(id).update(closeData); }
   catch (e) { noteFirestoreError(e, 'closing a position'); throw e; }
+  _forgetPosition(id); // Dec-11: release once-only guards for this position
   // Write history entry — wrapped so a failure doesn't revert the close.
   // Nov-12: added retry + Telegram alert so silent failures are visible.
   // Nov-19: skip in diagnostic mode — full exit data is in diagnostic_trades; no history duplication needed.
@@ -5769,6 +5817,30 @@ async function pollTelegramCommands() {
         return;
       }
 
+      if (text === '/resetstats') {
+        // Dec-11: zero TODAY's counters (keeps startBalance). Used after the 838-trade glitch. Does not touch positions or the diag journal.
+        try {
+          const today = new Date().toISOString().slice(0, 10);
+          const { stats } = await getCollections();
+          const prev = await db.collection(stats).doc(today).get();
+          const sb = prev.exists ? (prev.data().startBalance || 0) : 0;
+          const zero = {
+            date: today, startBalance: sb,
+            realizedPnL: 0, trades: 0, wins: 0, losses: 0,
+            autoPnL: 0, autoTrades: 0, autoWins: 0,
+            manualPnL: 0, manualTrades: 0, manualWins: 0,
+            dailyFees: 0, grossProfit: 0, grossLoss: 0, capitalDeployed: 0,
+          };
+          for (const k of STRATEGY_KEYS) { zero[`${k}_pnl`] = 0; zero[`${k}_trades`] = 0; zero[`${k}_wins`] = 0; }
+          await db.collection(stats).doc(today).set(zero);
+          _statsCache = null; _statsCacheAt = 0;
+          _hourlyStats = _HOURLY_ZERO(); _hourlyStatsStart = Date.now();
+          _dsCalls.length = 0;
+          await sendTelegram(`🧹 *TODAY'S STATS RESET*\n\nCounters for ${today} are back to zero (trades, P&L, fees, capital used). Open positions and the /diagreport journal were not touched.`);
+        } catch (e) { await sendTelegram(`⚠️ /resetstats failed: ${e.message}`); }
+        return;
+      }
+
       if (text === '/skiplp') {
         lpLockBypass = !lpLockBypass;
         await saveBypassFlags(); // ← persists across restarts
@@ -7425,11 +7497,11 @@ async function monitorPositions() {
           } else {
             // ── SIGNAL #1: capital protection + tighten SL ──────────────────
             const capUpdates = {};
-            if (!pos.capitalWithdrawn && pos.remaining > 0.01) {
+            if (!pos.capitalWithdrawn && pos.remaining > 0.01 && claimStage(pos.id, 'rugcap')) {
               const totalRecovered = pos.recoveredAmount || 0;
               const stillNeeded    = pos.size - totalRecovered;
               if (stillNeeded > 0.01) {
-                const rugFill    = pos.tradingMode === 'paper'
+                const rugFill   = pos.tradingMode === 'paper'
                   ? simulateFillPrice(price, pos.size * pos.remaining, pos.liquidityAtEntry || 0, false)
                   : price;
                 const rugFillGain = (rugFill - pos.entryPrice) / pos.entryPrice;
@@ -7460,8 +7532,8 @@ async function monitorPositions() {
               capUpdates.trailingActive = true;
             }
             if (Object.keys(capUpdates).length > 0) {
-              await updatePosition(pos.id, capUpdates);
               Object.assign(pos, capUpdates);
+              await savePositionSafe(pos.id, capUpdates);
             }
             await sendTelegram(
               `⚠️ *RUG SIGNAL #1 — ${pos.symbol}*\n\n` +
@@ -7887,7 +7959,7 @@ async function monitorPositions() {
         pos.activeFloor           = activeFloor;
         pos.floorMilestoneIdx     = floorIdx;
         const ms = tcfg.milestones[floorIdx];
-        sendTelegram(
+        if (alertOnce(`${pos.id}:floor:${floorIdx}`)) sendTelegram(
           `🔒 *FLOOR LOCKED — ${pos.symbol}*\n` +
           `Milestone: +${(ms.gainPct * 100).toFixed(0)}% | Floor: *$${activeFloor.toFixed(2)}* gain protected\n` +
           `📊 Tier ${pos.tier || 1} | ${pos.strategyLabel}\n🔗 [Chart](${pos.dexUrl})`
@@ -7923,7 +7995,7 @@ async function monitorPositions() {
             if (wasInactive) {
               updates.preTrailActive = true;
               pos.preTrailActive     = true;
-              sendTelegram(
+              if (alertOnce(`${pos.id}:pretrail`)) sendTelegram(
                 `🔒 *PRE-TP1 TRAIL ACTIVE — ${pos.symbol}*\n\n` +
                 `Gain crossed +${(preTrailPct * 100).toFixed(0)}% — SL now trails at 80% of peak\n` +
                 `📊 Current gain: *+${gainPct.toFixed(1)}%* | Floor locked: *$${trailFloor.toFixed(2)}*\n` +
@@ -8040,11 +8112,19 @@ async function monitorPositions() {
             pnl:                 (pos.pnl || 0) + partPnL,
             tpDisabled:          true, // TP sells done — profit trail takes over
           };
-          const _cSell = await realPartialSell(pos, capitalFrac, exitFillPrice);
-          if (_cSell.ok) {
-            await updatePosition(pos.id, capUpdates);
-            await updateDailyStats(partPnL, true, isManual, calcExitFeeUsd(pos, price, exitFillPrice, capitalFrac, _cSell.exitImpactPct), pos.strategyId ?? null);
-            Object.assign(pos, capUpdates);
+          // Dec-11: claim TP1 in memory BEFORE the first await so no other tick can repeat the sale
+          let _cSell = { ok: false };
+          const _tp1Claimed = claimStage(pos.id, 'tp1');
+          if (_tp1Claimed) {
+            try { _cSell = await realPartialSell(pos, capitalFrac, exitFillPrice); }
+            catch (e) { console.warn(`[TP1] ${pos.symbol} sell error: ${e.message}`); }
+            if (!_cSell.ok) releaseStage(pos.id, 'tp1'); // sale did not happen — allow a retry
+          }
+          if (_tp1Claimed && _cSell.ok) {
+            Object.assign(pos, capUpdates);                 // memory first
+            await savePositionSafe(pos.id, capUpdates);     // never throws; retried in background
+            try { await updateDailyStats(partPnL, true, isManual, calcExitFeeUsd(pos, price, exitFillPrice, capitalFrac, _cSell.exitImpactPct), pos.strategyId ?? null); }
+            catch (e) { console.warn(`[TP1] ${pos.symbol} stats write failed: ${e.message}`); }
             alertMsg = `🛡️ *CAPITAL RECOVERED — TP1*\n\n` +
               `*${pos.symbol}* ${pos.strategyLabel}\n` +
               `📥 Entry: $${fmtPrice(pos.entryPrice)} | Trigger: +${((pos.tp1GainPct||50)).toFixed(0)}% (Tier ${pos.tier||1})\n` +
@@ -8061,8 +8141,8 @@ async function monitorPositions() {
             capitalWithdrawnAt: price,
             tpDisabled:         true,
           };
-          await updatePosition(pos.id, capUpdates);
           Object.assign(pos, capUpdates);
+          await savePositionSafe(pos.id, capUpdates);
         }
       }
     }
@@ -8152,11 +8232,19 @@ async function monitorPositions() {
         moonBagEnteredAt: Date.now(),
         moonBagPeakGain: gainPct,       // gainPct when moon bag started (exhaustion reference)
       };
-      const _tp2Sell = await realPartialSell(pos, tp2Frac, tp2FillPrice);
-      if (_tp2Sell.ok) {
-        await updatePosition(pos.id, tp2Updates);
-        await updateDailyStats(tp2PnL, true, isManual, calcExitFeeUsd(pos, price, tp2FillPrice, tp2Frac, _tp2Sell.exitImpactPct), pos.strategyId ?? null);
+      // Dec-11: claim TP2 before the first await (same once-only rule as TP1)
+      let _tp2Sell = { ok: false };
+      const _tp2Claimed = claimStage(pos.id, 'tp2');
+      if (_tp2Claimed) {
+        try { _tp2Sell = await realPartialSell(pos, tp2Frac, tp2FillPrice); }
+        catch (e) { console.warn(`[TP2] ${pos.symbol} sell error: ${e.message}`); }
+        if (!_tp2Sell.ok) releaseStage(pos.id, 'tp2');
+      }
+      if (_tp2Claimed && _tp2Sell.ok) {
         Object.assign(pos, tp2Updates);
+        await savePositionSafe(pos.id, tp2Updates);
+        try { await updateDailyStats(tp2PnL, true, isManual, calcExitFeeUsd(pos, price, tp2FillPrice, tp2Frac, _tp2Sell.exitImpactPct), pos.strategyId ?? null); }
+        catch (e) { console.warn(`[TP2] ${pos.symbol} stats write failed: ${e.message}`); }
         alertMsg = `💰 *PROFIT SECURED — TP2*\n\n` +
           `*${pos.symbol}* ${pos.strategyLabel}\n` +
           `📥 Entry: $${fmtPrice(pos.entryPrice)} | Now: +${gainPct.toFixed(1)}% (Tier ${pos.tier||1})\n` +
@@ -8393,7 +8481,7 @@ async function monitorPositions() {
           updates.tightenBase = ATH;
           pos.trailPct        = gapPct;
           pos.tightenBase     = ATH;
-          sendTelegram(`📐 *SL TIGHTENED — ${pos.symbol}*\n` +
+          if (alertOnce(`${pos.id}:tighten:${gapPct}`)) sendTelegram(`📐 *SL TIGHTENED — ${pos.symbol}*\n` +
             `Gap: ${prevGapPct}% → *${gapPct}%* | Floor: 5%\n` +
             `ATH: $${fmtPrice(ATH)} | Gain: +${ATHGainPct.toFixed(1)}%\n🔗 [Chart](${pos.dexUrl})`
           ).catch(() => {});
@@ -8592,7 +8680,7 @@ async function monitorPositions() {
       }
     }
 
-    if (Object.keys(updates).length > 0) await updatePosition(pos.id, updates);
+    if (Object.keys(updates).length > 0) await savePositionSafe(pos.id, updates); // Dec-11: never throws; failed saves are retried in the background
     if (alertMsg) await sendTelegram(alertMsg);
 
     // ── BACKGROUND SLOT MANAGEMENT ─────────────────────────────────────────────
