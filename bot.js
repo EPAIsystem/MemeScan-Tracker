@@ -1839,6 +1839,8 @@ async function getOpenPositions() {
   const { positions } = await getCollections();
   const snap  = await db.collection(positions).where('status','==','open').get();
   _posCache   = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  // Dec-11: overlay writes still waiting in the buffer so a cache refresh never rolls back newer in-memory values
+  for (const p of _posCache) { const _b = _posWriteBuf.get(p.id); if (_b) Object.assign(p, _b.data); }
   _posCacheAt = now;
   return _posCache;
 }
@@ -2504,19 +2506,67 @@ async function getCollections() {
   };
 }
 
+// Dec-11: Firestore free plan allows 20,000 writes/day. Volatile per-tick position fields (price, stop level,
+// trail flags, EPS grace flags…) are patched into the in-memory cache at once but written to Firestore at most
+// once per POS_WRITE_MIN_MS per position. Anything else (TP/withdraw/pnl/etc.) is still written immediately.
+const POS_WRITE_MIN_MS = 30000;
+const _POS_DEFER_KEYS = new Set([
+  'currentPrice','priceUpdatedAt','peakPrice','currentSL','trailingActive','trailPct','tightenBase',
+  'rangeLow','rangeHigh','rangeHoldAlert','preTrailActive','postTrailActive','moonBagTrailPct',
+  'hhhlExhausted','rsiTightenPending','lhTightened','lhPrevPeak','epsTightened','epsGraceStart',
+  'epsGraceActivated','epsGraceLevel','epsMaxScore','activeFloor','floorMilestoneIdx',
+]);
+const _posWriteBuf = new Map(); // id → { data, timer }
+let _lastQuotaAlert = 0;
+function noteFirestoreError(e, what) {
+  const msg = String(e && e.message || e);
+  if (/RESOURCE_EXHAUSTED|quota/i.test(msg) && Date.now() - _lastQuotaAlert > 3600000) {
+    _lastQuotaAlert = Date.now();
+    sendTelegram(`⚠️ *Firestore write quota reached* (${what}). Saves are failing until the daily reset (about 08:00 Ghana time) — don't trust trade logs or reports from now until then.`).catch(() => {});
+  }
+}
+async function _flushPosWrite(id) {
+  const b = _posWriteBuf.get(id);
+  if (!b) return;
+  clearTimeout(b.timer);
+  _posWriteBuf.delete(id);
+  try {
+    const { positions } = await getCollections();
+    await db.collection(positions).doc(id).update(b.data);
+  } catch (e) { console.warn(`[WRITE-BUF] flush failed for ${id}: ${e.message}`); noteFirestoreError(e, 'position update'); }
+}
 async function updatePosition(id, data) {
+  const keys = Object.keys(data || {});
+  if (keys.length && keys.every(k => _POS_DEFER_KEYS.has(k))) {
+    // deferred: cache now, Firestore later (coalesced)
+    if (_posCache) { const p = _posCache.find(p => p.id === id); if (p) Object.assign(p, data); }
+    const b = _posWriteBuf.get(id) || { data: {}, timer: null };
+    Object.assign(b.data, data);
+    if (!b.timer) b.timer = setTimeout(() => { _flushPosWrite(id); }, POS_WRITE_MIN_MS);
+    _posWriteBuf.set(id, b);
+    return;
+  }
+  // immediate: fold in anything buffered so nothing is lost
+  let payload = data;
+  const buffered = _posWriteBuf.get(id);
+  if (buffered) { clearTimeout(buffered.timer); _posWriteBuf.delete(id); payload = { ...buffered.data, ...data }; }
   const { positions } = await getCollections();
-  await db.collection(positions).doc(id).update(data);
+  try { await db.collection(positions).doc(id).update(payload); }
+  catch (e) { noteFirestoreError(e, 'position update'); throw e; }
   // Patch cache in-place so TP/SL logic sees current state without re-querying
   if (_posCache) {
     const p = _posCache.find(p => p.id === id);
     if (p) Object.assign(p, data);
   }
 }
+async function flushAllPosWrites() {
+  for (const id of Array.from(_posWriteBuf.keys())) await _flushPosWrite(id);
+}
 
 async function closePosition(id, data) {
   const { positions, history } = await getCollections();
   const closeData = { ...data, status: 'closed', closedAt: Date.now() };
+  { const _b = _posWriteBuf.get(id); if (_b) { clearTimeout(_b.timer); _posWriteBuf.delete(id); } } // Dec-11: drop buffered writes for a closing position
   // Track address for partial-auto (trend-confirmed re-entry in manual mode)
   if (_posCache) {
     const closing = _posCache.find(p => p.id === id);
@@ -2528,7 +2578,8 @@ async function closePosition(id, data) {
   // and fire a second close / duplicate notification.
   if (_posCache) _posCache = _posCache.filter(p => p.id !== id);
   // Always update the position status — this is the critical write
-  await db.collection(positions).doc(id).update(closeData);
+  try { await db.collection(positions).doc(id).update(closeData); }
+  catch (e) { noteFirestoreError(e, 'closing a position'); throw e; }
   // Write history entry — wrapped so a failure doesn't revert the close.
   // Nov-12: added retry + Telegram alert so silent failures are visible.
   // Nov-19: skip in diagnostic mode — full exit data is in diagnostic_trades; no history duplication needed.
@@ -9822,6 +9873,10 @@ main().catch(e => {
   sendTelegram(`🔴 *BOT FATAL ERROR*\n\`${e.message}\`\n\nProcess staying alive — restart manually if needed.`)
     .catch(() => {});
   setInterval(() => {}, 60000); // keepalive — prevents Node.js from exiting
+  // Dec-11: write any buffered position fields before the process stops (Fly sends SIGINT/SIGTERM on deploy)
+  for (const _sig of ['SIGTERM', 'SIGINT']) {
+    process.on(_sig, () => { flushAllPosWrites().catch(() => {}).finally(() => process.exit(0)); setTimeout(() => process.exit(0), 4000).unref(); });
+  }
 });
 
 // ─── HELPERS ──────────────────────────────────────────────────────────────────
