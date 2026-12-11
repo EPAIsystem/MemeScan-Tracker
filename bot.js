@@ -3378,8 +3378,28 @@ async function getDailyStats() {
 
 // strategyId: 0=BB, 1=AM, 2=SC, 3=OR, 4=PS  (null = unknown/legacy)
 const STRATEGY_KEYS = ['bb', 'am', 'sc', 'or', 'ps'];
+// Dec-11: burst detector — an hourly report once showed 838 'trades' and +$12k from only 2 entries, so some exit/partial
+// block must have re-run every tick. More than 20 P&L records in 60s is never legitimate: ignore the extras and
+// tell Telegram which line of code called it, so the loop can be found and fixed.
+const _dsCalls = [];
+let _dsBurstAlertAt = 0;
+function _dsBurstCheck(pnl, strategyId) {
+  const now = Date.now();
+  while (_dsCalls.length && now - _dsCalls[0] > 60000) _dsCalls.shift();
+  _dsCalls.push(now);
+  if (_dsCalls.length <= 20) return false;
+  if (now - _dsBurstAlertAt > 600000) {
+    _dsBurstAlertAt = now;
+    const where = (new Error().stack || '').split('\n').slice(2, 6).map(l => l.trim().replace(/^at /, '')).join(' ← ');
+    console.error(`[STATS-BURST] ${_dsCalls.length} stat updates in 60s — last pnl ${Number(pnl).toFixed(2)} strat ${strategyId} — ${where}`);
+    sendTelegram(`🚨 *Stats burst*: ${_dsCalls.length} P&L records in 60s (last pnl ${Number(pnl).toFixed(2)}, strategy ${strategyId}). Extra records are being ignored.\nCaller: ${where}`).catch(() => {});
+  }
+  return true;
+}
+
 async function updateDailyStats(pnl, isWin, isManual = false, exitFeeUsd = 0, strategyId = null) {
   if (diagnosticMode && !diagnosticReal) return; // Nov-23: paper diag skips daily stats; real diag flows through
+  if (_dsBurstCheck(pnl, strategyId)) return;
   const today = new Date().toISOString().slice(0,10);
   const { stats } = await getCollections();
   const base = {
