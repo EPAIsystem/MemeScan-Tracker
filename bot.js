@@ -2818,7 +2818,10 @@ function buildDiagReasoning(trades, liqG, mcG, ageG) {
 async function generateDiagnosticReport(isFinalReport = false) {
   try {
     // ── 1. Closed trades from Firestore (cached 5 min to stay inside Spark quota) ──
-    const closed = await getDiagTrades();
+    // Dec-11: manual closes (clear-all, close command, tap-close) are not strategy results — leave them out of the report
+    const _allDiag = await getDiagTrades();
+    const closed = _allDiag.filter(t => !String(t.exitReason || '').toUpperCase().startsWith('MANUAL'));
+    const _manualExcluded = _allDiag.length - closed.length;
 
     // ── 2. Still-open diagnostic positions (unrealized) ──────────────────────
     let openDiag = [];
@@ -3206,6 +3209,7 @@ async function generateDiagnosticReport(isFinalReport = false) {
     const msg = [
       headerLine,
       `Win Rate (>+5%): *${pct(profitableTotal,total)}* | Avg Gain: *${avg(allGains)}%*`,
+      _manualExcluded > 0 ? `_${_manualExcluded} manual close(s) excluded from these stats_` : null,
       ``,
       pnlSection,
       ``,
