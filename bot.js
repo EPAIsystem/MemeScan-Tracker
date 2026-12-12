@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-eps-ta';
+const BUILD_TAG = 'dec2base-newta';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -1279,6 +1279,7 @@ async function saveBypassFlags() {
       diagnosticReal:   diagnosticReal,
       diagTradeCount:   diagnosticTradeCount,
       slTrailMode:      slTrailMode,
+      newScoreEnabled:  newScoreEnabled,
     }, { merge: true });
   } catch(e) {
     console.warn('[BOT] Could not persist bypass flags:', e.message);
@@ -2015,7 +2016,32 @@ function checkSLReentryCooldown(coin) {
   return (coin.ch1 || 0) > SL_REENTRY_H1_PCT;
 }
 
+// Dec-12: DUPLICATE-ENTRY GUARD. The address is claimed synchronously (before any await) so two entry paths can never
+// run for the same coin at once, and an already-open position on the coin blocks a second one. Re-entry AFTER an exit is
+// unchanged. Manual / tracked / moon-bag / reinvest entries are exempt.
+const _entryClaims = new Set();
 async function enterPosition(coin, overrides = {}) {
+  const addr = coin?.addr || coin?.address;
+  if (!addr || overrides.isTracked || overrides.isMoonBag || overrides.isReinvest || overrides.isManual) return _enterPositionInner(coin, overrides);
+  if (_entryClaims.has(addr)) {
+    console.log(`[DUP-GUARD] ⛔ ${coin.symbol || addr.slice(0, 8)} — an entry for this coin is already in progress, skipped`);
+    nsStats.dupBlocked++;
+    return null;
+  }
+  _entryClaims.add(addr);
+  try {
+    if ((_posCache || []).some(p => (p.address === addr || p.mint === addr) && p.status !== 'closed')) {
+      console.log(`[DUP-GUARD] ⛔ ${coin.symbol || addr.slice(0, 8)} — position already open on this coin, second entry blocked`);
+      nsStats.dupBlocked++;
+      return null;
+    }
+    return await _enterPositionInner(coin, overrides);
+  } finally {
+    _entryClaims.delete(addr);
+  }
+}
+
+async function _enterPositionInner(coin, overrides = {}) {
   const { positions } = await getCollections();
   const ref  = db.collection(positions).doc();
   const s    = coin.strategy;
@@ -2213,6 +2239,11 @@ async function enterPosition(coin, overrides = {}) {
     atrAtEntry: coinSwingState.get(coin.addr)?.atr ?? null,
     // TA total score at entry — used by 15-min re-entry gate to require originalScore+1
     taTotalScoreAtEntry: coinSwingState.get(coin.addr)?.totalScore ?? null,
+    // Dec-12: which scoring model produced this entry + its raw scores (null for the old model / non-scan entry paths)
+    scoreModel:        coinSwingState.get(coin.addr)?.scoreModel ?? 'old',
+    taInternalAtEntry: coinSwingState.get(coin.addr)?.taInternal ?? null,
+    taCatsAtEntry:     coinSwingState.get(coin.addr)?.taCats ?? null,
+    epsStageAtEntry:   nsEntryEps.get(coin.addr)?.stage ?? null,
     // Universal progressive trail state — gap % of ATH gain given back (Phase 3)
     slTrailMode: slTrailMode,            // locked at entry — never changes after ('30' or '50')
     trailPct:    slTrailMode === '50' ? 50 : 30,  // current gap integer % (50→5 or 30→5)
@@ -2285,6 +2316,11 @@ async function enterPosition(coin, overrides = {}) {
       taTotalScore: coinSwingState.get(coin.addr)?.totalScore       ?? null,
       taDirScore:   coinSwingState.get(coin.addr)?.directionScore   ?? null,
       taStrScore:   coinSwingState.get(coin.addr)?.strengthScore    ?? null,
+      // Dec-12: new-model detail for the diag report
+      scoreModel:   coinSwingState.get(coin.addr)?.scoreModel       ?? 'old',
+      taInternal:   coinSwingState.get(coin.addr)?.taInternal       ?? null,
+      taCats:       coinSwingState.get(coin.addr)?.taCats           ?? null,
+      epsStage:     nsEntryEps.get(coin.addr)?.stage                ?? null,
     },
   };
   // Nov-20 safety: wrap Firestore write — if it fails after a real swap, sell
@@ -2698,6 +2734,7 @@ async function realClose(pos, exitPrice, exitReason, pnl, extraData = {}) {
     await sendTelegram(`🧮 *${pos.symbol}* exit gates — ${String(exitReason).replace(/_/g, ' ')}: TA at entry *${pos.taTotalScoreAtEntry ?? 'n/a'}* → at exit *${_exitTA ?? 'n/a'}* · EPS at exit *${_exitEPS ?? 'n/a'}* (peak ${pos.epsMaxScore || 0})`);
   } catch (_e) { /* non-fatal */ }
   posEpsLast.delete(pos.id);
+  nsForgetPosition(pos.id);
   // Dec-1: log trade journal for ALL paper-mode closes (diagnostic_trades is the paper trade history)
   if (pos.tradingMode !== 'real') {
     logDiagnosticTrade(pos, exitPrice, exitReason, pnl).catch(e => console.warn('[PAPER-LOG] log error:', e.message));
@@ -2808,6 +2845,10 @@ async function logDiagnosticTrade(pos, exitPrice, exitReason, pnl) {
       epsMaxScore:       pos.epsMaxScore         ?? 0,    // highest EPS score reached
       taDirScore:        de.taDirScore         ?? null,
       taStrScore:        de.taStrScore         ?? null,
+      scoreModel:        de.scoreModel         ?? 'old', // Dec-12
+      taInternal:        de.taInternal         ?? null,
+      taCats:            de.taCats             ?? null,
+      epsStageEntry:     de.epsStage           ?? null,
       taAtExit:          pos.taAtExit          ?? null,
       epsAtExit:         pos.epsAtExit         ?? null,
     };
@@ -3141,8 +3182,22 @@ async function generateDiagnosticReport(isFinalReport = false) {
         const r_ = _row(`Exit ${tl} + ${el}`, withExit.filter(t => tf(t) && ef(t)));
         if (r_) exitRows.push(r_);
       }
+      // Dec-12: new-model breakdown (entry TA band, entry EPS stage) vs trades from the old model
+      const _newT = closedOnly.filter(t => t.scoreModel === 'new');
+      const _oldT = closedOnly.filter(t => t.scoreModel !== 'new');
+      const _newRows = [];
+      if (_newT.length) {
+        const net = (a) => a.reduce((x, t) => x + (t.pnl || 0), 0).toFixed(2);
+        if (_oldT.length) _newRows.push(_row('OLD model (all)', _oldT) + ` | net $${net(_oldT)}`);
+        _newRows.push(_row('NEW model (all)', _newT) + ` | net $${net(_newT)}`);
+        const bandF = [['TA 65–69', t => t.taInternal >= 65 && t.taInternal < 70], ['TA 70–74', t => t.taInternal >= 70 && t.taInternal < 75],
+                       ['TA 75–79', t => t.taInternal >= 75 && t.taInternal < 80], ['TA 80+', t => t.taInternal >= 80]];
+        for (const [l, f] of bandF) { const r_ = _row('  ' + l, _newT.filter(f)); if (r_) _newRows.push(r_); }
+        for (const st_ of [0, 1]) { const r_ = _row(`  entry EPS stage ${st_}`, _newT.filter(t => t.epsStageEntry === st_)); if (r_) _newRows.push(r_); }
+      }
+      if (_newRows.length) taEpsSection = ['', '🆕 *NEW TA/EPS model vs old*', ..._newRows].join('\n');
       if (entryRows.length || exitRows.length) {
-        taEpsSection = ['', '🧮 *TA / EPS level analysis*', entryRows.length ? '  _Entry TA:_' : null, ...entryRows,
+        taEpsSection = (taEpsSection || '') + ['', '🧮 *TA / EPS level analysis*', entryRows.length ? '  _Entry TA:_' : null, ...entryRows,
           exitRows.length ? '  _Exit TA × EPS (trades closed after Dec-10 only):_' : null, ...exitRows].filter(Boolean).join('\n');
       }
     }
@@ -4339,6 +4394,460 @@ function calcBBWidthExpanding(candles, period = 20) {
   return widthNow > widthPrev * 1.05;
 }
 
+// ═════════════════════════════════════════════════════════════════════════════
+// NEW SCORING MODEL (Dec-12) — Master Reference v0.7 §3A (TA) and §3B (EPS)
+// EXPERIMENTAL. Switch with /newta on|off (off = the old TA/EPS, unchanged).
+//
+//   TA  0–100 = Direction 20 + Momentum 20 + Strength 15 + Buying pressure 25 + Sustainability 20
+//   EPS 0–100 = Exhaustion 15 + Momentum decay 20 + Selling pressure 25 + Divergence 15 + Reversal 25
+//   EPS stage 0–5 from the smoothed score: upward bounds 10/20/40/60/80, downward hysteresis 7/16/34/52.
+//
+// Data limits (the bot only has DexScreener snapshots): buying/selling pressure uses buy/sell
+// TRANSACTION COUNTS (not dollars, not wallets). Unavailable components get ZERO credit:
+//   TA : unique buyers (5 pts).      EPS: whale sales (4 pts).
+// Every numeric scale not fixed by the spec is a first guess — logged so it can be calibrated.
+// ═════════════════════════════════════════════════════════════════════════════
+let newScoreEnabled = true;                 // /newta on|off  (persisted in paper_config/control)
+const NS_TA_ENTRY_MIN       = 65;           // internal TA needed to enter (spec compares 60–80)
+const NS_EPS_ENTRY_MAX_STAGE = 1;           // entry needs EPS stage 0–1
+const NS_MIN_CANDLES_TA     = 22;           // EMA21 needs 21+ candles
+const NS_MIN_CANDLES_EPS    = 8;            // open positions: score with what exists, else fall back to old EPS
+const NS_MIN_FLOW           = 10;           // min buy+sell transactions before flow ratios are trusted
+const NS_UP   = [10, 20, 40, 60, 80];       // upward stage boundaries
+const NS_DOWN = [null, 7, 16, 34, 52, 70];  // downward thresholds by current stage (5→4 at 70 is our choice)
+
+const nsClip = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
+const nsN = (x, L, U) => (U === L ? 0 : nsClip((x - L) / (U - L), 0, 1));
+function nsPiece(x, pts) {                  // piecewise-linear; 0 outside the listed range
+  if (!(x >= pts[0][0] && x <= pts[pts.length - 1][0])) return 0;
+  for (let i = 1; i < pts.length; i++) {
+    if (x <= pts[i][0]) {
+      const [x0, y0] = pts[i - 1], [x1, y1] = pts[i];
+      return x1 === x0 ? y1 : y0 + (y1 - y0) * (x - x0) / (x1 - x0);
+    }
+  }
+  return 0;
+}
+const nsMean = (a) => (a.length ? a.reduce((s, x) => s + x, 0) / a.length : 0);
+
+// ── Candles with flow/liquidity levels (buys/sells/vol are rolling 5-min LEVELS, not per-candle sums) ──
+function nsBuildCandles(addr, candleMs) {
+  const hist = priceHistory.get(addr) || [];
+  const out = [];
+  for (const s of hist) {
+    if (!(s.price > 0)) continue;
+    const start = Math.floor(s.ts / candleMs) * candleMs;
+    const last = out[out.length - 1];
+    if (last && last.ts === start) {
+      if (s.price > last.high) last.high = s.price;
+      if (s.price < last.low)  last.low = s.price;
+      last.close = s.price; last.vol = s.vol || 0; last.buys = s.buys || 0; last.sells = s.sells || 0;
+      if (s.liq > 0) last.liq = s.liq;
+    } else {
+      out.push({ ts: start, open: s.price, high: s.price, low: s.price, close: s.price,
+                 vol: s.vol || 0, buys: s.buys || 0, sells: s.sells || 0, liq: s.liq > 0 ? s.liq : 0 });
+    }
+  }
+  return out;
+}
+
+// ── Indicator primitives (recursive / Wilder) ────────────────────────────────
+function nsEma(vals, p) {
+  const k = 2 / (p + 1), out = [];
+  let e = null;
+  for (const v of vals) {
+    if (!isFinite(v)) { out.push(e); continue; }
+    e = e === null ? v : v * k + e * (1 - k);
+    out.push(e);
+  }
+  return out;
+}
+function nsAtr(c, p) {
+  const n = c.length, out = new Array(n).fill(null);
+  if (n < 2) return out;
+  p = Math.min(p, n - 1);
+  const tr = c.map((x, i) => i === 0 ? x.high - x.low
+    : Math.max(x.high - x.low, Math.abs(x.high - c[i - 1].close), Math.abs(x.low - c[i - 1].close)));
+  let a = 0;
+  for (let i = 0; i < p; i++) a += tr[i];
+  a /= p; out[p - 1] = a;
+  for (let i = p; i < n; i++) { a = (a * (p - 1) + tr[i]) / p; out[i] = a; }
+  return out;
+}
+function nsRsi(closes, p) {
+  const n = closes.length, out = new Array(n).fill(null);
+  if (n < p + 1) return out;
+  let g = 0, l = 0;
+  for (let i = 1; i <= p; i++) { const d = closes[i] - closes[i - 1]; if (d > 0) g += d; else l -= d; }
+  g /= p; l /= p;
+  out[p] = l === 0 ? (g === 0 ? 50 : 100) : 100 - 100 / (1 + g / l);
+  for (let i = p + 1; i < n; i++) {
+    const d = closes[i] - closes[i - 1];
+    g = (g * (p - 1) + (d > 0 ? d : 0)) / p;
+    l = (l * (p - 1) + (d < 0 ? -d : 0)) / p;
+    out[i] = l === 0 ? (g === 0 ? 50 : 100) : 100 - 100 / (1 + g / l);
+  }
+  return out;
+}
+function nsDmi(c, p) {
+  const n = c.length;
+  const diP = new Array(n).fill(null), diM = new Array(n).fill(null), adx = new Array(n).fill(null);
+  if (n < p + 2) return { diP, diM, adx };
+  const tr = [], pdm = [], mdm = [];
+  for (let i = 1; i < n; i++) {
+    const up = c[i].high - c[i - 1].high, dn = c[i - 1].low - c[i].low;
+    pdm[i] = (up > dn && up > 0) ? up : 0;
+    mdm[i] = (dn > up && dn > 0) ? dn : 0;
+    tr[i] = Math.max(c[i].high - c[i].low, Math.abs(c[i].high - c[i - 1].close), Math.abs(c[i].low - c[i - 1].close));
+  }
+  let trS = 0, pS = 0, mS = 0;
+  for (let i = 1; i <= p; i++) { trS += tr[i]; pS += pdm[i]; mS += mdm[i]; }
+  const dx = [];
+  const setDI = (i) => {
+    diP[i] = trS > 0 ? 100 * pS / trS : 0; diM[i] = trS > 0 ? 100 * mS / trS : 0;
+    const s = diP[i] + diM[i];
+    dx[i] = s > 0 ? 100 * Math.abs(diP[i] - diM[i]) / s : 0;
+  };
+  setDI(p);
+  for (let i = p + 1; i < n; i++) { trS = trS - trS / p + tr[i]; pS = pS - pS / p + pdm[i]; mS = mS - mS / p + mdm[i]; setDI(i); }
+  if (n >= 2 * p) {
+    let a = 0;
+    for (let i = p; i < 2 * p; i++) a += dx[i];
+    a /= p; adx[2 * p - 1] = a;
+    for (let i = 2 * p; i < n; i++) { a = (a * (p - 1) + dx[i]) / p; adx[i] = a; }
+  }
+  return { diP, diM, adx };
+}
+function nsKama(closes, er = 10, fast = 2, slow = 30) {
+  const n = closes.length, out = new Array(n).fill(null);
+  if (n <= er) return out;
+  const fs = 2 / (fast + 1), ss = 2 / (slow + 1);
+  out[er - 1] = closes[er - 1];
+  for (let i = er; i < n; i++) {
+    const change = Math.abs(closes[i] - closes[i - er]);
+    let vol = 0;
+    for (let j = i - er + 1; j <= i; j++) vol += Math.abs(closes[j] - closes[j - 1]);
+    const ef = vol > 0 ? change / vol : 0;
+    const sc = Math.pow(ef * (fs - ss) + ss, 2);
+    out[i] = out[i - 1] + sc * (closes[i] - out[i - 1]);
+  }
+  return out;
+}
+function nsSupertrend(c, mult = 3, per = 10) {                 // dir: 1 up / -1 down; flipIdx = last flip
+  const n = c.length, atr = nsAtr(c, per), dir = new Array(n).fill(0);
+  let fu = null, fl = null, d = 1, flipIdx = -1;
+  for (let i = 0; i < n; i++) {
+    if (atr[i] === null) continue;
+    const hl2 = (c[i].high + c[i].low) / 2;
+    const bu = hl2 + mult * atr[i], bl = hl2 - mult * atr[i];
+    if (fu === null) { fu = bu; fl = bl; d = c[i].close >= bl ? 1 : -1; dir[i] = d; continue; }
+    const pc = c[i - 1].close;
+    const nfu = (bu < fu || pc > fu) ? bu : fu;
+    const nfl = (bl > fl || pc < fl) ? bl : fl;
+    fu = nfu; fl = nfl;
+    let nd = d;
+    if (d === 1 && c[i].close < fl) nd = -1;
+    else if (d === -1 && c[i].close > fu) nd = 1;
+    if (nd !== d) flipIdx = i;
+    d = nd; dir[i] = d;
+  }
+  return { dir, flipIdx };
+}
+function nsPivots(c, m = 2) {                                   // confirmed swing points only (m candles each side exist)
+  const highs = [], lows = [];
+  for (let i = m; i < c.length - m; i++) {
+    let h = true, l = true;
+    for (let j = 1; j <= m; j++) {
+      if (!(c[i].high > c[i - j].high && c[i].high >= c[i + j].high)) h = false;
+      if (!(c[i].low  < c[i - j].low  && c[i].low  <= c[i + j].low))  l = false;
+    }
+    if (h) highs.push(i);
+    if (l) lows.push(i);
+  }
+  return { highs, lows };
+}
+function nsVwap(c, win = 30) {
+  let pv = 0, v = 0;
+  for (const x of c.slice(-win)) { const tp = (x.high + x.low + x.close) / 3; pv += tp * x.vol; v += x.vol; }
+  return v > 0 ? pv / v : null;
+}
+const nsRocAt = (closes, k, i) => (i - k >= 0 && closes[i - k] > 0 ? 100 * (closes[i] / closes[i - k] - 1) : null);
+// EMA ordering key; ties resolved CONSERVATIVELY (longer period ranks higher on a tie)
+function nsEmaOrder(a5, a9, a21) {
+  const arr = [{ p: 5, v: a5 }, { p: 9, v: a9 }, { p: 21, v: a21 }]
+    .sort((x, y) => (y.v - x.v) || (y.p - x.p));
+  return arr.map(x => x.p).join('>');
+}
+// Per-candle flow from transaction COUNTS at candle close (null when too thin to trust)
+function nsFlowOf(x) {
+  const tot = (x.buys || 0) + (x.sells || 0);
+  if (tot < NS_MIN_FLOW) return null;
+  return { b: x.buys, s: x.sells, tot, bvi: (x.buys - x.sells) / tot };
+}
+
+// ── Shared features (computed once per candle set; used by both TA and EPS) ──
+function nsFeatures(c) {
+  const n = c.length, closes = c.map(x => x.close), P = closes[n - 1];
+  const atrS = nsAtr(c, 14);
+  const A = Math.max(atrS[n - 1] || 0, P * 0.002);               // floor: 0.2% of price (quiet candles)
+  const atrPct = 100 * A / P;
+  const e5 = nsEma(closes, 5), e9 = nsEma(closes, 9), e21 = nsEma(closes, 21);
+  const rsiP = n >= 29 ? 14 : 7;
+  const rsi = nsRsi(closes, rsiP);
+  const m5 = nsEma(closes, 5), m13 = nsEma(closes, 13);
+  const macd = closes.map((_, i) => m5[i] - m13[i]);
+  const sig = nsEma(macd, 4);
+  const hist = macd.map((v, i) => v - sig[i]);
+  const dmi = nsDmi(c, n >= 29 ? 14 : 7);
+  const kama = nsKama(closes);
+  const vwap = nsVwap(c, 30);
+  const vols = c.map(x => ((x.buys || 0) + (x.sells || 0) > 0 ? x.vol : 0));   // own snapshots only (same units); seeded OHLCV candles use a different volume unit
+  const prior = vols.slice(Math.max(0, n - 11), n - 1).filter(v => v > 0);
+  const rvol = (prior.length >= 6 && vols[n - 1] > 0) ? vols[n - 1] / nsMean(prior) : null;
+  const flows = c.map(nsFlowOf);
+  return { n, closes, P, A, atrPct, e5, e9, e21, rsi, rsiP, hist, dmi, kama, vwap, rvol, flows,
+           pivots: nsPivots(c.slice(-40), 2), pivOffset: Math.max(0, n - 40) };
+}
+
+// ── TA 0–100 ─────────────────────────────────────────────────────────────────
+function nsScoreTA(c, F, ageMinutes) {
+  const n = F.n, P = F.P, A = F.A, atrPct = F.atrPct, cl = F.closes;
+  // Direction (20)
+  const emaPts = ({ '5>9>21': 8, '9>5>21': 5, '5>21>9': 4, '9>21>5': 2, '21>5>9': 1, '21>9>5': 0 })[nsEmaOrder(F.e5[n - 1], F.e9[n - 1], F.e21[n - 1])] ?? 0;
+  const slope = (F.e9[n - 1] - F.e9[n - 4]) / (3 * A);
+  const slopePts = 4 * nsN(slope, 0, 0.25);
+  const vwapPts = F.vwap ? nsPiece((P - F.vwap) / A, [[-1, 0], [0, 2], [0.5, 4], [2.5, 5], [3, 3], [5, 0]]) : 0;
+  const k = F.kama;
+  const kamaPts = k[n - 1] !== null && k[n - 4] !== null ? 1.5 * (P > k[n - 1] ? 1 : 0) + 1.5 * (k[n - 1] > k[n - 4] ? 1 : 0) : 0;
+  const D = emaPts + slopePts + vwapPts + kamaPts;
+  // Momentum (20)
+  const z = (kk) => { const r = nsRocAt(cl, kk, n - 1); return r === null ? 0 : r / (atrPct * Math.sqrt(kk)); };
+  const rocPts = 7 * (0.40 * nsN(z(3), 0, 1) + 0.35 * nsN(z(5), 0, 1) + 0.25 * nsN(z(10), 0, 1));
+  const r3 = nsRocAt(cl, 3, n - 1), r3p = nsRocAt(cl, 3, n - 4);
+  const accPts = (r3 !== null && r3p !== null && r3 > 0) ? 5 * nsN((r3 - r3p) / atrPct, 0, 1.5) : 0;
+  const rsiNow = F.rsi[n - 1];
+  const rsiPts = rsiNow === null ? 0 : nsPiece(rsiNow, [[0, 0], [30, 0], [40, 0.5], [50, 1.5], [60, 3.5], [65, 4], [75, 4], [80, 3], [90, 1], [100, 0]]);
+  const h = F.hist[n - 1], hp = F.hist[n - 2];
+  const macdPts = h > 0 ? 4 * nsN(h / A, 0, 0.25) * (h > hp ? 1 : 0.5) : 0;
+  const M = rocPts + accPts + rsiPts + macdPts;
+  // Strength (15) — all conditioned on bullish direction (+DI > −DI / net rise)
+  const diP = F.dmi.diP[n - 1], diM = F.dmi.diM[n - 1], adx = F.dmi.adx[n - 1];
+  const bull = diP !== null && diP > diM;
+  const adxPts = (adx !== null && bull) ? nsPiece(adx, [[15, 0], [20, 1], [25, 2.5], [35, 4], [45, 5], [300, 5]]) : 0;
+  const dmiPts = (diP !== null && diP + diM > 0) ? 5 * nsN((diP - diM) / (diP + diM), 0, 0.6) : 0;
+  let kerPts = 0;
+  if (n > 10) {
+    const net = cl[n - 1] - cl[n - 11]; let sa = 0;
+    for (let i = n - 10; i < n; i++) sa += Math.abs(cl[i] - cl[i - 1]);
+    if (net > 0 && sa > 0) kerPts = 5 * nsN(net / sa, 0.2, 0.7);
+  }
+  const S = adxPts + dmiPts + kerPts;
+  // Buying pressure (25) — transaction counts only
+  const fl = F.flows;
+  const last3 = fl.slice(-3).filter(Boolean);
+  const bviPts = last3.length ? 8 * Math.max(0, nsMean(last3.map(f => f.bvi))) : 0;
+  const w8 = fl.slice(-8).filter(Boolean);
+  let cvdPts = 0;
+  if (w8.length >= 3) {
+    const m = nsMean(w8.map(f => f.b - f.s)) / nsMean(w8.map(f => f.tot));
+    const w5 = fl.slice(-5).filter(Boolean);
+    const persist = w5.length ? w5.filter(f => f.b > f.s).length / w5.length : 0;
+    cvdPts = 7 * (0.6 * nsN(m, 0, 0.4) + 0.4 * persist);
+  }
+  let bAccPts = 0;
+  const fNow = fl[n - 1], fPrev = fl[n - 4];
+  if (fNow && fPrev) bAccPts = 5 * nsN(((fNow.b - fPrev.b) / Math.max(fPrev.b, 1)) - ((fNow.s - fPrev.s) / Math.max(fPrev.s, 1)), 0, 0.5);
+  const B = bviPts + cvdPts + bAccPts;                            // unique buyers (5) unavailable → 0
+  // Sustainability (20) — structure by split windows (a clean trend has no confirmed pivots to count)
+  let structPts = 0;
+  if (n >= 12) {
+    const a = c.slice(n - 12, n - 6), b = c.slice(n - 6);
+    const hh = Math.max(...b.map(x => x.high)) > Math.max(...a.map(x => x.high));
+    const hl = Math.min(...b.map(x => x.low))  > Math.min(...a.map(x => x.low));
+    structPts = 3.5 * (hh ? 1 : 0) + 3.5 * (hl ? 1 : 0);
+  }
+  const rv = F.rvol;
+  const rvolPts = rv === null ? 0 : rv < 0.5 ? 0 : rv < 1 ? 1 : rv < 2 ? 3 : rv <= 4 ? 4 : 2;
+  const liqNow = c[n - 1].liq;
+  const liqOld = c.slice(Math.max(0, n - 11), n - 1).map(x => x.liq).filter(v => v > 0)[0] || 0;
+  const minLiq = ageMinutes < 60 ? 15000 : ageMinutes < 1440 ? 25000 : ageMinutes < 4320 ? 30000 : 50000;
+  const liqPts = (liqNow > 0 ? (liqOld > 0 && liqNow >= liqOld * 0.98 ? 2 : 0) + (liqNow >= minLiq ? 2 : 0) : 0);
+  const persPts = 5 * (c.slice(-5).filter((x, i, a) => x.close > F.e9[n - a.length + i]).length / 5);
+  const T = structPts + rvolPts + liqPts + persPts;
+  const total = D + M + S + B + T;
+  const r1 = (x) => Math.round(x * 10) / 10;
+  return { ta: r1(total), cats: { D: r1(D), M: r1(M), S: r1(S), B: r1(B), T: r1(T) },
+           parts: { ema: r1(emaPts), slope: r1(slopePts), vwap: r1(vwapPts), kama: r1(kamaPts), roc: r1(rocPts), acc: r1(accPts),
+                    rsi: r1(rsiPts), macd: r1(macdPts), adx: r1(adxPts), dmi: r1(dmiPts), ker: r1(kerPts), bvi: r1(bviPts),
+                    cvd: r1(cvdPts), bacc: r1(bAccPts), struct: r1(structPts), rvol: r1(rvolPts), liq: r1(liqPts), pers: r1(persPts) } };
+}
+
+// ── EPS raw 0–100 ────────────────────────────────────────────────────────────
+function nsScoreEPS(c, F) {
+  const n = F.n, P = F.P, A = F.A, atrPct = F.atrPct, cl = F.closes, fl = F.flows;
+  const rsiV = F.rsi;
+  const lastRsi = rsiV[n - 1];
+  // Exhaustion (15)
+  let exRsi = 0, exStoch = 0;
+  if (lastRsi !== null) {
+    const H = Math.max(...rsiV.slice(-10).filter(v => v !== null));
+    exRsi = 4 * nsN(H, 65, 85) * nsN(H - lastRsi, 2, 15);
+    const rs = rsiV.filter(v => v !== null);
+    const sw = Math.min(14, rs.length - 4);
+    if (sw >= 6) {
+      const raw = [];
+      for (let i = sw - 1; i < rs.length; i++) {
+        const w = rs.slice(i - sw + 1, i + 1), lo = Math.min(...w), hi = Math.max(...w);
+        raw.push(hi > lo ? 100 * (rs[i] - lo) / (hi - lo) : 50);
+      }
+      const sma3 = (a) => a.map((_, i) => (i < 2 ? null : (a[i] + a[i - 1] + a[i - 2]) / 3));
+      const K = sma3(raw), Kc = K.filter(v => v !== null), D = sma3(Kc), Dc = D.filter(v => v !== null);
+      if (Dc.length >= 2) {
+        const Kpeak = Math.max(...Kc.slice(-5));
+        exStoch = 3 * nsN(Kpeak, 70, 95) * nsN(Dc[Dc.length - 1] - Kc[Kc.length - 1], 0, 25);
+      }
+    }
+  }
+  const xv = F.vwap ? (P - F.vwap) / A : 0;
+  const exVwap = xv <= 0 ? 0 : xv >= 6 ? 4 : nsPiece(xv, [[0, 0], [1, 0], [2, 0.5], [3, 1.5], [4, 2.5], [5, 3.5], [6, 4]]);
+  let exClimax = 0;
+  if (n >= 3 && F.rvol !== null) {
+    const k = c[n - 2], rng = k.high - k.low;
+    if (rng > 0) exClimax = 4 * nsN(F.rvol, 2, 6) * nsN((k.high - Math.max(k.open, k.close)) / rng, 0.2, 0.7);
+  }
+  const EX = exRsi + exStoch + exVwap + exClimax;
+  // Momentum decay (20)
+  const G = F.e9[n - 1] > F.e21[n - 1] ? 1 : 0;                   // still-bullish context gate for the ADX term
+  const r5 = nsRocAt(cl, 5, n - 1), r5p = nsRocAt(cl, 5, n - 4);
+  const mdRoc = (r5 !== null && r5p !== null) ? 6 * nsN((r5p - r5) / atrPct, 0, 3) : 0;
+  const mdMacd = n >= 5 ? 5 * nsN((F.hist[n - 4] - F.hist[n - 1]) / A, 0, 0.5) : 0;
+  const mdRsi = (rsiV[n - 4] !== null && lastRsi !== null) ? 4 * nsN((rsiV[n - 4] - lastRsi) / 3, 0, 4) : 0;
+  const sNow = (F.e9[n - 1] - F.e9[n - 4]) / (3 * A), sPrev = n >= 8 ? (F.e9[n - 4] - F.e9[n - 7]) / (3 * A) : sNow;
+  const mdSlope = 3 * nsN(sPrev - sNow, 0, 0.5);
+  const adxN = F.dmi.adx[n - 1], adxP = F.dmi.adx[n - 4];
+  const mdAdx = (adxN !== null && adxP !== null) ? 2 * nsN(adxP - adxN, 0, 10) * G : 0;
+  const MD = mdRoc + mdMacd + mdRsi + mdSlope + mdAdx;
+  // Selling pressure (25) — transaction counts only
+  const fN = fl[n - 1];
+  const spSvi = fN ? 7 * nsN((fN.s - fN.b) / fN.tot, 0, 0.6) : 0;
+  const w10 = fl.slice(-10).filter(Boolean);
+  const spCvd = w10.length >= 4 ? 6 * nsN(nsMean(w10.map(f => f.s - f.b)) / nsMean(w10.map(f => f.tot)), 0, 0.5) : 0;
+  const fP = fl[n - 2];
+  const spAcc = (fN && fP) ? 4 * nsN(((fN.s - fP.s) / Math.max(fP.s, 1)) - ((fN.b - fP.b) / Math.max(fP.b, 1)), 0, 0.2) : 0;
+  const liqs = c.slice(-10).map(x => x.liq).filter(v => v > 0);
+  const Lnow = c[n - 1].liq, Lref = liqs.length ? Math.max(...liqs) : 0;
+  const spLiq = (Lnow > 0 && Lref > 0) ? 4 * nsN((Lref - Lnow) / Lref, 0.02, 0.15) : 0;
+  const SP = spSvi + spCvd + spAcc + spLiq;                       // whale sales (4) unavailable → 0
+  // Bearish divergence (15) — last two CONFIRMED swing highs, price higher / indicator lower
+  let dvg = 0;
+  const hs = F.pivots.highs.map(i => i + F.pivOffset);
+  if (hs.length >= 2) {
+    const i1 = hs[hs.length - 2], i2 = hs[hs.length - 1];
+    if (i2 >= n - 16 && c[i2].high > c[i1].high) {
+      const Zp = nsN((c[i2].high - c[i1].high) / A, 0, 2);
+      const cum = []; let acc = 0;
+      for (let i = 0; i < n; i++) { if (fl[i]) acc += fl[i].b - fl[i].s; cum.push(acc); }
+      const totMean = nsMean(fl.filter(Boolean).map(f => f.tot));
+      const zi = (w, a, b, scale) => (a !== null && b !== null && scale > 0) ? w * Zp * nsN((a - b) / scale, 0, 1) : 0;
+      dvg += totMean > 0 ? zi(6, cum[i1], cum[i2], totMean * 3) : 0;
+      dvg += zi(4, rsiV[i1], rsiV[i2], 15);
+      dvg += zi(3, nsRocAt(cl, 5, i1), nsRocAt(cl, 5, i2), atrPct * 2);
+      dvg += zi(2, F.hist[i1], F.hist[i2], A * 0.3);
+    }
+  }
+  // Reversal confirmation (25)
+  const sl = c.slice(-30), pv = nsPivots(sl, 2);
+  const xPiv = pv.lows.length ? (sl[pv.lows[pv.lows.length - 1]].low - P) / A : -1;      // below last confirmed swing low
+  const xWin = n >= 12 ? (Math.min(...c.slice(n - 12, n - 5).map(x => x.low)) - P) / A : -1;  // below the support of the prior candles
+  const rvStruct = 9 * nsN(Math.max(xPiv, xWin), 0, 2);
+  const rvVwap = F.vwap ? 4 * nsN((F.vwap - P) / A, 0, 2) : 0;
+  const diP = F.dmi.diP[n - 1], diM = F.dmi.diM[n - 1];
+  const rvDmi = (diP !== null && diP + diM > 0) ? 4 * nsN((diM - diP) / (diP + diM), 0, 0.6) : 0;
+  const rvEma = ({ '5>9>21': 0, '9>5>21': 1, '5>21>9': 1, '9>21>5': 3, '21>5>9': 4, '21>9>5': 5 })[nsEmaOrder(F.e5[n - 1], F.e9[n - 1], F.e21[n - 1])] ?? 0;
+  const st = nsSupertrend(c);
+  const rvSt = st.dir[n - 1] === -1 ? (st.flipIdx >= n - 4 ? 3 : 1.5) : 0;
+  const RV = rvStruct + rvVwap + rvDmi + rvEma + rvSt;
+  const raw = EX + MD + SP + dvg + RV;
+  const r1 = (x) => Math.round(x * 10) / 10;
+  return { raw: r1(raw), cats: { EX: r1(EX), MD: r1(MD), SP: r1(SP), DV: r1(dvg), RV: r1(RV) } };
+}
+
+// ── EPS stage with asymmetric smoothing + hysteresis (state per coin / per position) ──
+const nsEpsState = new Map();   // key → { smoothed, stage, t }
+const nsEpsCache = new Map();   // key → { stage, t }  (4 s)
+const nsEpsDetail = new Map();  // key → last detail (for /epsdebug)
+function nsUpStage(x) { let s = 0; for (const b of NS_UP) if (x >= b) s++; return s; }
+function nsEpsStep(key, raw, now) {
+  let st = nsEpsState.get(key);
+  if (!st) {
+    st = { smoothed: raw, stage: nsUpStage(raw), t: now };
+    nsEpsState.set(key, st);
+    if (nsEpsState.size > 600) for (const [k, v] of nsEpsState) if (now - v.t > 30 * 60 * 1000) nsEpsState.delete(k);
+    return st;
+  }
+  const dt = now - st.t;
+  if (dt < 1000) return st;
+  const aEq = raw > st.smoothed ? 0.60 : 0.25;                    // spec: at equal intervals (here 5 s)
+  const alpha = 1 - Math.pow(1 - aEq, dt / 5000);
+  st.smoothed = alpha * raw + (1 - alpha) * st.smoothed;
+  st.t = now;
+  const up = nsUpStage(st.smoothed);
+  if (up > st.stage) st.stage = up;
+  else while (st.stage > 0 && st.smoothed < NS_DOWN[st.stage]) st.stage--;
+  return st;
+}
+
+// ── Public entry points ──────────────────────────────────────────────────────
+// TA: same return shape as the old computeTATrendScore so every consumer keeps working.
+//   totalScore = round(internal/10) (0–10 operational); taInternal keeps the 0–100 value.
+function computeTATrendScoreNew(addr, ageMinutes) {
+  const FAIL = (reason, extra = {}) => ({ directionScore: 0, strengthScore: 0, totalScore: 0, canEnter: false,
+    entryMode: reason, atr: null, details: { reason }, taInternal: 0, scoreModel: 'new', ...extra });
+  const c = nsBuildCandles(addr, getCandleMs(ageMinutes));
+  if (c.length < NS_MIN_CANDLES_TA) return FAIL('noHistory', { details: { reason: `noHistory ${c.length}/${NS_MIN_CANDLES_TA}`, candles: c.length } });
+  const F = nsFeatures(c);
+  const t = nsScoreTA(c, F, ageMinutes);
+  const canEnter = t.ta >= NS_TA_ENTRY_MIN;
+  return { directionScore: t.cats.D, strengthScore: t.cats.S, totalScore: Math.round(t.ta / 10), canEnter,
+           entryMode: canEnter ? 'new' : 'belowMin', atr: F.A, taInternal: t.ta, taCats: t.cats, scoreModel: 'new',
+           details: { candles: c.length, parts: t.parts, cats: t.cats, ta: t.ta } };
+}
+let _lastEpsModel = 'old';
+// Returns stage 0–5, or null when there is too little data (caller falls back to the old EPS).
+function computeExitPressureScoreNew(pos) {
+  const addr = pos.addr || pos.address;
+  if (!addr) return null;
+  const key = pos.id ? 'p:' + pos.id : 'c:' + addr;
+  const now = Date.now();
+  const cached = nsEpsCache.get(key);
+  if (cached && now - cached.t < 4000) return cached.stage;
+  let age = pos.ageMinutes || 0;
+  if (pos.enteredAt) age += (now - new Date(pos.enteredAt).getTime()) / 60000;
+  const c = nsBuildCandles(addr, getCandleMs(age));
+  if (c.length < NS_MIN_CANDLES_EPS) return null;
+  const F = nsFeatures(c);
+  const e = nsScoreEPS(c, F);
+  const st = nsEpsStep(key, e.raw, now);
+  nsEpsCache.set(key, { stage: st.stage, t: now });
+  nsEpsDetail.set(key, { raw: e.raw, smoothed: Math.round(st.smoothed * 10) / 10, stage: st.stage, cats: e.cats, n: c.length, t: now });
+  if (nsEpsCache.size > 800) for (const [k, v] of nsEpsCache) if (now - v.t > 600000) { nsEpsCache.delete(k); nsEpsDetail.delete(k); }
+  return st.stage;
+}
+function nsForgetPosition(id) { nsEpsState.delete('p:' + id); nsEpsCache.delete('p:' + id); nsEpsDetail.delete('p:' + id); }
+
+// ── New-model evaluation counters (shown by /newta) — lets us see the TA distribution even if no trade opens ──
+const nsStats = { since: Date.now(), evaluated: 0, noHistory: 0, bands: { lt40: 0, b40: 0, b50: 0, b60: 0, b65: 0, b70: 0, b80: 0 }, epsBlocked: 0, entered: 0, dupBlocked: 0 };
+function nsRecordEval(state) {
+  try {
+    if (!state || state.scoreModel !== 'new') return;
+    nsStats.evaluated++;
+    if (state.entryMode === 'noHistory') { nsStats.noHistory++; return; }
+    const t = state.taInternal || 0, b = nsStats.bands;
+    if (t < 40) b.lt40++; else if (t < 50) b.b40++; else if (t < 60) b.b50++; else if (t < 65) b.b60++; else if (t < 70) b.b65++; else if (t < 80) b.b70++; else b.b80++;
+  } catch (_e) { /* non-fatal */ }
+}
+const nsEntryEps = new Map();   // addr → { stage, raw, model, t } captured at the entry gate, read by enterPosition
+
 // ─── COMPUTE TA TREND SCORE (Nov-30 — primary entry gate) ────────────────────
 // Replaces computeHHHL + all experimental filters.
 // Groups: A = Direction (5 indicators), B = Strength (4 indicators).
@@ -4383,9 +4892,9 @@ async function seedHistoryFromOHLCV(result) {
   } catch (e) { return 0; }
 }
 
-function computeTATrendScore(addr, ageMinutes, result) {
+function computeTATrendScoreOld(addr, ageMinutes, result) {
   const cached = taTrendCache.get(addr);
-  if (cached && (Date.now() - cached.ts) < TA_TREND_TTL) return cached.state;
+  if (cached && !cached.state.scoreModel && (Date.now() - cached.ts) < TA_TREND_TTL) return cached.state;
 
   const FAIL = (reason) => {
     const state = { directionScore: 0, strengthScore: 0, totalScore: 0,
@@ -4581,6 +5090,22 @@ function computeTATrendScore(addr, ageMinutes, result) {
   }
 }
 
+// Dec-12: switchable wrapper — new 0–100 TA when /newta is on, otherwise the old scorer (unchanged).
+function computeTATrendScore(addr, ageMinutes, result) {
+  if (!newScoreEnabled) return computeTATrendScoreOld(addr, ageMinutes, result);
+  const cached = taTrendCache.get(addr);
+  if (cached && cached.state.scoreModel === 'new' && (Date.now() - cached.ts) < TA_TREND_TTL) return cached.state;
+  let state;
+  try { state = computeTATrendScoreNew(addr, ageMinutes); }
+  catch (e) {
+    console.log(`[NEWTA] error ${addr}: ${e.message}`);
+    state = { directionScore: 0, strengthScore: 0, totalScore: 0, canEnter: false, entryMode: 'error', atr: null,
+              details: { reason: 'error' }, taInternal: 0, scoreModel: 'new' };
+  }
+  taTrendCache.set(addr, { state, ts: Date.now() });
+  return state;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // PARABOLIC SAR HELPER (Dec-1)
 // Returns { trend, sar } where trend is 'up'|'down' and sar is the current
@@ -4664,7 +5189,7 @@ function computeParabolicSAR(candles) {
 //   2 → Medium tighten (×0.96); 3 → Hard tighten (×0.95);
 //   4 → Ultra tighten (×0.93); 5 → FORCE EXIT
 // ─────────────────────────────────────────────────────────────────────────────
-function computeExitPressureScore(pos, currentPrice, allPositions) {
+function computeExitPressureScoreOld(pos, currentPrice, allPositions) {
   let score = 0;
   const addr = pos.addr || pos.address;   // Dec-10: open positions store 'address' (was undefined → EPS never fired)
 
@@ -4776,11 +5301,30 @@ function computeExitPressureScore(pos, currentPrice, allPositions) {
   return Math.min(score, 5);  // cap at 5
 }
 
+// Dec-12: switchable wrapper — new 0–5 EPS stage when /newta is on (falls back to the old EPS when data is too thin).
+let _nsEpsErrAt = 0;
+function computeExitPressureScore(pos, currentPrice, allPositions) {
+  if (newScoreEnabled) {
+    try {
+      const st = computeExitPressureScoreNew(pos);
+      if (st !== null) { _lastEpsModel = 'new'; return st; }
+    } catch (e) {
+      if (Date.now() - _nsEpsErrAt > 60000) { _nsEpsErrAt = Date.now(); console.log(`[NEWEPS] error: ${e.message}`); }
+    }
+  }
+  _lastEpsModel = 'old';
+  return computeExitPressureScoreOld(pos, currentPrice, allPositions);
+}
+
 // Dec-10: one-line TA + EPS summary for entry alerts
 function entryGateLine(addr, symbol) {
   try {
     const ta  = coinSwingState.get(addr);
     const eps = computeExitPressureScore({ addr, symbol, entryTime: null }, 0, []);
+    if (ta && ta.scoreModel === 'new' && ta.taCats) {
+      const c = ta.taCats;
+      return `🧮 NEW TA *${ta.taInternal}* (D${c.D} M${c.M} S${c.S} B${c.B} T${c.T}) · EPS stage *${eps}* · build \`${BUILD_LABEL}\`\n`;
+    }
     const taTxt = ta ? `TA *${ta.totalScore}* (dir ${ta.directionScore} · str ${ta.strengthScore} · ${ta.entryMode})` : 'TA n/a';
     return `🧮 ${taTxt} · EPS *${eps}* · build \`${BUILD_LABEL}\`\n`;
   } catch (_e) { return ''; }
@@ -5796,6 +6340,30 @@ async function pollTelegramCommands() {
       }
 
       // ── /skiplp — toggle LP lock bypass ─────────────────────────────────────────
+      if (text === '/newta' || text.startsWith('/newta ')) {
+        // Dec-12: switch / inspect the new 0–100 TA + EPS-stage model. OFF = the old TA/EPS exactly as before.
+        try {
+          const arg = text.split(/\s+/)[1] || '';
+          if (arg === 'on' || arg === 'off') {
+            newScoreEnabled = arg === 'on';
+            taTrendCache.clear(); nsEpsCache.clear();
+            await saveBypassFlags();
+          }
+          const b = nsStats.bands, ev = nsStats.evaluated, scored = ev - nsStats.noHistory;
+          const hrs = ((Date.now() - nsStats.since) / 3600000).toFixed(1);
+          await sendTelegram(
+            `🧮 *NEW TA/EPS MODEL: ${newScoreEnabled ? '✅ ON' : '⛔ OFF (old TA/EPS)'}*\n` +
+            `Entry: TA ≥ ${NS_TA_ENTRY_MIN}/100 and EPS stage ≤ ${NS_EPS_ENTRY_MAX_STAGE} · build \`${BUILD_LABEL}\`\n\n` +
+            `_Since restart (${hrs}h):_\n` +
+            `Evaluated: *${ev}* · too little history: *${nsStats.noHistory}* · scored: *${scored}*\n` +
+            `TA bands — <40: ${b.lt40} · 40–49: ${b.b40} · 50–59: ${b.b50} · 60–64: ${b.b60} · *65–69: ${b.b65} · 70–79: ${b.b70} · 80+: ${b.b80}*\n` +
+            `Blocked by EPS stage: ${nsStats.epsBlocked} · duplicate entries blocked: ${nsStats.dupBlocked}\n\n` +
+            `Use \`/newta on\` or \`/newta off\` to switch. /epsdebug shows live scores on open positions.`
+          );
+        } catch (e) { await sendTelegram(`⚠️ /newta error: ${e.message}`); }
+        return;
+      }
+
       if (text === '/epsdebug') {
         // Dec-11: read-only — shows live TA + EPS for every open position, and the latest EPS changes
         try {
@@ -5804,11 +6372,15 @@ async function pollTelegramCommands() {
           for (const pos of _open.slice(0, 12)) {
             const _age = (pos.ageMinutes || 0) + (Date.now() - new Date(pos.enteredAt).getTime()) / 60000;
             const ta   = computeTATrendScore(pos.address, _age, null);
-            const taTxt = ta && !ta.details?.reason ? `TA *${ta.totalScore}* (dir ${ta.directionScore}/str ${ta.strengthScore})` : `TA n/a (${ta?.details?.reason || 'no data'})`;
+            const taTxt = ta && !ta.details?.reason
+              ? (ta.scoreModel === 'new' ? `TA *${ta.taInternal}* (D${ta.taCats?.D} M${ta.taCats?.M} S${ta.taCats?.S} B${ta.taCats?.B} T${ta.taCats?.T})` : `TA *${ta.totalScore}* (dir ${ta.directionScore}/str ${ta.strengthScore})`)
+              : `TA n/a (${ta?.details?.reason || 'no data'})`;
             const eps  = computeExitPressureScore(pos, pos.currentPrice || pos.entryPrice, _open);
+            const _nd  = _lastEpsModel === 'new' ? nsEpsDetail.get('p:' + pos.id) : null;
+            const _ndTxt = _nd ? ` [new: raw ${_nd.raw} · smoothed ${_nd.smoothed} · EX${_nd.cats.EX} MD${_nd.cats.MD} SP${_nd.cats.SP} DV${_nd.cats.DV} RV${_nd.cats.RV}]` : (_lastEpsModel === 'old' ? ' [old EPS — too little history]' : '');
             const hist = (priceHistory.get(pos.address) || []).length;
             const gain = pos.currentPrice ? ((pos.currentPrice - pos.entryPrice) / pos.entryPrice * 100).toFixed(1) : '?';
-            lines.push(`*${pos.symbol}* ${pos.strategyLabel || ''}\n  entry TA ${pos.taTotalScoreAtEntry ?? 'n/a'} → ${taTxt}\n  EPS now *${eps}* (peak ${pos.epsMaxScore || 0}) · gain ${gain}% · price points ${hist}`);
+            lines.push(`*${pos.symbol}* ${pos.strategyLabel || ''}\n  entry TA ${pos.taInternalAtEntry ?? pos.taTotalScoreAtEntry ?? 'n/a'} → ${taTxt}\n  EPS now *${eps}* (peak ${pos.epsMaxScore || 0})${_ndTxt} · gain ${gain}% · price points ${hist}`);
           }
           if (_open.length === 0) lines.push('_No open positions._');
           lines.push('', '*Latest EPS changes:*', epsTraceLog.length ? epsTraceLog.slice(-10).join('\n') : '_none since restart_');
@@ -6369,10 +6941,10 @@ async function openSurgeReinvest(pos, exitPrice, totalPnL) {
 }
 
 // ─── PRICE HISTORY HELPERS ────────────────────────────────────────────────────
-function recordPriceHistory(addr, price, score, vol = 0, buys = 0, sells = 0) {
+function recordPriceHistory(addr, price, score, vol = 0, buys = 0, sells = 0, liq = 0) {
   if (!price || price <= 0) return;
   const hist = priceHistory.get(addr) || [];
-  hist.push({ price, score, ts: Date.now(), vol, buys, sells });
+  hist.push({ price, score, ts: Date.now(), vol, buys, sells, liq: liq > 0 ? liq : 0 });
   if (hist.length > PRICE_HIST_MAX) hist.shift();
   priceHistory.set(addr, hist);
 }
@@ -7301,7 +7873,7 @@ async function monitorPositions() {
         if (Date.now() - _lastTs >= 12000) {
           const _pc = priceCache.get(pos.address);
           const _lastVol = _ph && _ph.length ? _ph[_ph.length - 1].vol : 0;
-          recordPriceHistory(pos.address, price, 0, (_pc?.m5Vol ?? _lastVol) || 0, _pc?.m5Buys || 0, _pc?.m5Sells || 0);
+          recordPriceHistory(pos.address, price, 0, (_pc?.m5Vol ?? _lastVol) || 0, _pc?.m5Buys || 0, _pc?.m5Sells || 0, _pc?.liq ?? currentLiq ?? 0);
         }
       }
     } catch (_e) { /* non-fatal */ }
@@ -8575,6 +9147,7 @@ async function monitorPositions() {
     if (!closingNow.has(pos.id)) {
       try {
         const epsScore     = computeExitPressureScore(pos, price, remaining_positions);
+        const _epsModelUsed = _lastEpsModel;   // Dec-12: grace period was built for the old EPS; the new stage 4 tightens immediately
         // Dec-10: EPS trace — log every change so we can verify it fires
         const _epsPrev = posEpsLast.get(pos.id);
         if (!_epsPrev || _epsPrev.score !== epsScore) {
@@ -8653,7 +9226,7 @@ async function monitorPositions() {
             console.log(`[EPS-GRACE] ⏳ ${pos.symbol} EPS=${epsScore} TA=${entryTAScore} — observing (${minsLeft}min remaining)`);
           }
 
-        } else if (epsScore === 4 && entryTAScore >= 7) {
+        } else if (epsScore === 4 && entryTAScore >= 7 && _epsModelUsed !== 'new') {
           // ── GRACE TRIGGER — EPS=4 but entry TA was strong ──────────────
           // Don't tighten yet; give the position 10 min to show which force wins.
           updates.epsGraceStart     = new Date().toISOString();
@@ -9225,13 +9798,14 @@ async function scanForEntries() {
         // Record price snapshot for trend/rebound tracking (also store volume/buys for TA indicators)
         const price = parseFloat(pair.priceUsd || 0);
         const m5Sells = (result.m5Txns || 0) - (result.m5Buys || 0);
-        recordPriceHistory(result.addr, price, result.score, result.m5Vol || 0, result.m5Buys || 0, Math.max(0, m5Sells));
+        recordPriceHistory(result.addr, price, result.score, result.m5Vol || 0, result.m5Buys || 0, Math.max(0, m5Sells), result.liq || 0);
 
         // ── TA TREND GATE (Nov-30) ────────────────────────────────────────────
         // Primary entry gate: multi-indicator TA scoring replaces HH/HL + RSI.
         // Dir(≥2) + Str(≥1-2) required; thresholds scale with candle count.
         await seedHistoryFromOHLCV(result);
         const taState = computeTATrendScore(result.addr, result.ageMinutes || 0, result);
+        nsRecordEval(taState);
         if (!taState.canEnter) {
           gateStats.hhhl++;
           if (diagnosticMode) {
@@ -9240,6 +9814,7 @@ async function scanForEntries() {
           }
           continue;
         }
+        if (taState.scoreModel === 'new') console.log(`[NEWTA] ✅ ${result.symbol} TA=${taState.taInternal} ${JSON.stringify(taState.taCats)} parts=${JSON.stringify(taState.details.parts)}`);
         console.log(`[TA-GATE] ✅ ${result.symbol} dir:${taState.directionScore}/str:${taState.strengthScore}=${taState.totalScore} [${taState.entryMode}] atr:${taState.atr?.toFixed(8) ?? 'n/a'} | ema:${taState.details.ema} macd:${taState.details.macd} slope:${taState.details.linSlope} obv:${taState.details.obv} rsi:${taState.details.rsi}`);
         coinSwingState.set(result.addr, { ...taState, updatedAt: Date.now() });
 
@@ -9277,15 +9852,20 @@ async function scanForEntries() {
         // Correlation defense is excluded at entry (no position exists yet).
         // We pass an empty array for allPositions to skip that signal naturally.
         {
-          const _epsEntryStub  = { addr: result.addr, symbol: result.symbol, entryTime: null };
+          const _epsEntryStub  = { addr: result.addr, symbol: result.symbol, entryTime: null, ageMinutes: result.ageMinutes || 0 };
           const _epsEntryScore = computeExitPressureScore(_epsEntryStub, result.price || 0, []);
-          if (_epsEntryScore >= 3) {
-            console.log(`[EPS-GATE] ❌ ${result.symbol} EPS=${_epsEntryScore}/4 bearish signals at entry — exhaustion/reversal, skipped`);
+          const _epsModelNow   = _lastEpsModel;
+          // Dec-12: new model = stage 0–1 only (spec); old model keeps its original "block at 3"
+          const _epsBlockAt    = _epsModelNow === 'new' ? NS_EPS_ENTRY_MAX_STAGE + 1 : 3;
+          nsEntryEps.set(result.addr, { stage: _epsEntryScore, raw: nsEpsDetail.get('c:' + result.addr)?.smoothed ?? null, model: _epsModelNow, t: Date.now() });
+          if (_epsEntryScore >= _epsBlockAt) {
+            console.log(`[EPS-GATE] ❌ ${result.symbol} EPS=${_epsEntryScore}/${_epsModelNow === 'new' ? 5 : 4} [${_epsModelNow}] at entry — exhaustion/reversal, skipped`);
             gateStats.hhhl++;
+            nsStats.epsBlocked++;
             continue;
           }
           if (_epsEntryScore >= 1) {
-            console.log(`[EPS-GATE] ⚠️ ${result.symbol} EPS=${_epsEntryScore}/4 at entry — proceeding with caution`);
+            console.log(`[EPS-GATE] ⚠️ ${result.symbol} EPS=${_epsEntryScore}/${_epsModelNow === 'new' ? 5 : 4} [${_epsModelNow}] at entry — proceeding with caution`);
           }
         }
 
@@ -9906,6 +10486,7 @@ async function main() {
   strategyFiltersActive = !(startCfg.stratsSkipped ?? true); // Nov-19: default OFF — only age/mcap guards active
   autoEntryPaused          = !!startCfg.autoEntryPaused;
   slTrailMode              = startCfg.slTrailMode || '30';
+  if (typeof startCfg.newScoreEnabled === 'boolean') newScoreEnabled = startCfg.newScoreEnabled; // Dec-12: default ON
   diagnosticMode           = false; // Dec-1: permanently disabled — paper mode IS the diagnostic
   diagnosticReal           = false;
   diagnosticTradeCount     = startCfg.diagTradeCount || 0;
@@ -9956,6 +10537,7 @@ async function main() {
     `${slotLines}\n\n` +
     `💰 Dynamic sizing (liq × 1%, $10–$${POSITION_SIZE} cap) · 🛑 Daily limit: 30%\n` +
     `🎛 Mode: *${startMode}*\n` +
+    `🧮 Scoring: *${newScoreEnabled ? `NEW TA≥${NS_TA_ENTRY_MIN} · EPS stage≤${NS_EPS_ENTRY_MAX_STAGE}` : 'OLD'}* (/newta)\n` +
     `${walletLine}\n` +
     `⏱ Scanning every 15 seconds\n\n` +
     `_/help for all commands_`
