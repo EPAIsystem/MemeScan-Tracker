@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-newta3';
+const BUILD_TAG = 'dec2base-newta4';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -1396,6 +1396,71 @@ async function heliusRpc(method, params = []) {
   }
 }
 
+// ── Helius Tier A: on-chain token safety check (Dec-13) ─────────────────────────────────────────
+// Runs ONLY for coins that already passed the TA and EPS gates (a handful a day) — ~3 credits each.
+// ENFORCED (blocks entry): mint authority present, freeze authority present, dangerous Token-2022
+// extensions (permanent delegate, transfer hook, non-transferable), the mint can't be read, or the
+// check itself fails (error / timeout / budget) — fail-CLOSED by owner instruction (Dec-13).
+// RECORDED ONLY (never blocks): top-1 / top-10 holder share. Not enforced because pool vaults and
+// bonding curves are usually the biggest "holder" and we do not yet exclude them.
+const HELIUS_DAILY_CREDIT_CAP = 25000;                       // our own cap (free plan = 1M/month ≈ 33k/day)
+const HELIUS_SEC_PASS_TTL = 30 * 60 * 1000, HELIUS_SEC_FAIL_TTL = 60 * 1000;
+const heliusSecCache = new Map();                            // addr → { t, res }
+const heliusSecStats = { checked: 0, passed: 0, blockedAuth: 0, blockedExt: 0, blockedError: 0, cacheHits: 0, day: '', creditsToday: 0 };
+const heliusSecByAddr = new Map();                           // addr → last result (read by enterPosition)
+function heliusBudgetOk() {
+  const day = new Date().toISOString().slice(0, 10);
+  if (heliusSecStats.day !== day) { heliusSecStats.day = day; heliusSecStats.creditsToday = 0; }
+  return heliusSecStats.creditsToday < HELIUS_DAILY_CREDIT_CAP;
+}
+async function heliusSecurityCheck(addr) {
+  const c = heliusSecCache.get(addr);
+  if (c && Date.now() - c.t < (c.res.ok ? HELIUS_SEC_PASS_TTL : HELIUS_SEC_FAIL_TTL)) { heliusSecStats.cacheHits++; return c.res; }
+  heliusSecStats.checked++;
+  const out = { ok: false, block: [], mintAuth: null, freezeAuth: null, program: null, ext: [], top1Pct: null, top10Pct: null, t: Date.now() };
+  try {
+    if (!heliusBudgetOk()) throw new Error('daily Helius credit cap reached');
+    heliusSecStats.creditsToday++;
+    const acc = await heliusRpc('getAccountInfo', [addr, { encoding: 'jsonParsed' }]);
+    const info = acc && acc.value && acc.value.data && acc.value.data.parsed && acc.value.data.parsed.info;
+    if (!info || (acc.value.data.parsed.type !== 'mint')) throw new Error('not a readable token mint');
+    out.program = acc.value.owner;
+    out.mintAuth = info.mintAuthority || null;
+    out.freezeAuth = info.freezeAuthority || null;
+    out.ext = Array.isArray(info.extensions) ? info.extensions.map(e => e.extension) : [];
+    if (out.mintAuth) out.block.push('mint authority present');
+    if (out.freezeAuth) out.block.push('freeze authority present');
+    const badExt = out.ext.filter(e => ['permanentDelegate', 'transferHook', 'nonTransferable'].includes(e));
+    if (badExt.length) out.block.push('token-2022 ext: ' + badExt.join(','));
+    // Holder concentration — record only
+    try {
+      if (heliusBudgetOk()) {
+        heliusSecStats.creditsToday++;
+        const big = await heliusRpc('getTokenLargestAccounts', [addr]);
+        const supply = parseFloat(info.supply) / Math.pow(10, info.decimals || 0);
+        const amts = ((big && big.value) || []).map(v => Number(v.uiAmount) || 0);
+        if (supply > 0 && amts.length) {
+          out.top1Pct = Math.round(1000 * amts[0] / supply) / 10;
+          out.top10Pct = Math.round(1000 * amts.slice(0, 10).reduce((s, x) => s + x, 0) / supply) / 10;
+        }
+      }
+    } catch (_) { /* concentration is informational only */ }
+    out.ok = true;
+  } catch (e) {
+    out.ok = false;
+    out.block.push('check failed: ' + String(e.message).slice(0, 80));
+  }
+  if (out.ok && out.block.length === 0) heliusSecStats.passed++;
+  else if (!out.ok) heliusSecStats.blockedError++;
+  else if (out.block.some(b => b.startsWith('token-2022'))) heliusSecStats.blockedExt++;
+  else heliusSecStats.blockedAuth++;
+  out.blocked = out.block.length > 0;
+  heliusSecCache.set(addr, { t: Date.now(), res: out });
+  heliusSecByAddr.set(addr, out);
+  if (heliusSecCache.size > 500) for (const [k, v] of heliusSecCache) if (Date.now() - v.t > 3600000) heliusSecCache.delete(k);
+  return out;
+}
+
 // ─── JITO BUNDLE CONFIG ──────────────────────────────────────────────────────
 // Jito bundles submit transactions directly to the block leader, bypassing the
 // public mempool. This prevents front-running and sandwich attacks entirely —
@@ -2270,6 +2335,7 @@ async function _enterPositionInner(coin, overrides = {}) {
     taInternalAtEntry: coinSwingState.get(coin.addr)?.taInternal ?? null,
     taCatsAtEntry:     coinSwingState.get(coin.addr)?.taCats ?? null,
     epsStageAtEntry:   nsEntryEps.get(coin.addr)?.stage ?? null,
+    heliusSec:         heliusSecByAddr.has(coin.addr) ? (({ ok, mintAuth, freezeAuth, program, ext, top1Pct, top10Pct }) => ({ ok, mintAuth, freezeAuth, program, ext, top1Pct, top10Pct }))(heliusSecByAddr.get(coin.addr)) : null,
     // Universal progressive trail state — gap % of ATH gain given back (Phase 3)
     slTrailMode: slTrailMode,            // locked at entry — never changes after ('30' or '50')
     trailPct:    slTrailMode === '50' ? 50 : 30,  // current gap integer % (50→5 or 30→5)
@@ -6387,6 +6453,8 @@ async function pollTelegramCommands() {
             `_Since restart (${hrs}h):_ calls *${heliusStats.calls}* · errors *${heliusStats.errors}*\n` +
             `${per}\n` +
             `${heliusStats.lastError ? 'Last error: ' + heliusStats.lastError + '\n' : ''}` +
+            `\n*Safety gate* (mint check, blocks entry on fail): checked *${heliusSecStats.checked}* · passed *${heliusSecStats.passed}* · blocked authority *${heliusSecStats.blockedAuth}* · token-2022 *${heliusSecStats.blockedExt}* · failed check *${heliusSecStats.blockedError}* · cache hits ${heliusSecStats.cacheHits}\n` +
+            `Credits used today (est.): *${heliusSecStats.creditsToday}* of our ${HELIUS_DAILY_CREDIT_CAP} cap\n\n` +
             `Free plan: 1M credits/month (~33k/day), 10 requests/sec. Standard RPC calls are billed ~1 credit each (per Helius docs, to be confirmed against the dashboard).`
           );
         } catch (e) { await sendTelegram(`⚠️ /helius failed: ${String(e.message).slice(0, 200)}`); }
@@ -9920,6 +9988,18 @@ async function scanForEntries() {
           if (_epsEntryScore >= 1) {
             console.log(`[EPS-GATE] ⚠️ ${result.symbol} EPS=${_epsEntryScore}/${_epsModelNow === 'new' ? 5 : 4} [${_epsModelNow}] at entry — proceeding with caution`);
           }
+        }
+
+        // ── HELIUS SAFETY GATE (Dec-13) — on-chain mint check, fail-closed ───────────────────────────
+        // Only coins that already cleared TA + EPS reach here, so this costs ~3 credits for a handful of coins a day.
+        {
+          const _hs = await heliusSecurityCheck(result.addr);
+          if (_hs.blocked) {
+            console.log(`[HELIUS-GATE] ❌ ${result.symbol} blocked: ${_hs.block.join('; ')}`);
+            gateStats.hhhl++;
+            continue;
+          }
+          console.log(`[HELIUS-GATE] ✅ ${result.symbol} mint/freeze revoked · top1 ${_hs.top1Pct ?? '?'}% top10 ${_hs.top10Pct ?? '?'}% (info only)`);
         }
 
         // Track strategy distribution for period stats
