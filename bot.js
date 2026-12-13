@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-newta2';
+const BUILD_TAG = 'dec2base-newta3';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -1369,6 +1369,32 @@ async function checkAddFunds(cfg) {
 
 const SOL_MINT  = 'So11111111111111111111111111111111111111112'; // Wrapped SOL
 const SOL_RPC   = process.env.SOLANA_RPC || 'https://api.mainnet-beta.solana.com';
+
+// ── Helius (Dec-13) — free-plan test client. READ-ONLY: nothing in trading or scoring uses it yet. ──
+// Key lives only in the Fly secret HELIUS_API_KEY. It is never logged or sent to Telegram (errors are scrubbed).
+const HELIUS_KEY = process.env.HELIUS_API_KEY || '';
+const heliusStats = { calls: 0, errors: 0, since: Date.now(), lastMs: null, lastError: null, byMethod: {} };
+async function heliusRpc(method, params = []) {
+  if (!HELIUS_KEY) throw new Error('HELIUS_API_KEY is not set');
+  const t0 = Date.now();
+  heliusStats.calls++;
+  heliusStats.byMethod[method] = (heliusStats.byMethod[method] || 0) + 1;
+  try {
+    const res = await fetch('https://mainnet.helius-rpc.com/?api-key=' + encodeURIComponent(HELIUS_KEY), {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      signal: AbortSignal.timeout(8000),
+    });
+    const body = await res.json().catch(() => ({}));
+    heliusStats.lastMs = Date.now() - t0;
+    if (!res.ok || body.error) throw new Error(`HTTP ${res.status}${body.error ? ' ' + (body.error.message || JSON.stringify(body.error)) : ''}`);
+    return body.result;
+  } catch (e) {
+    heliusStats.errors++;
+    heliusStats.lastError = String(e.message || e).split(HELIUS_KEY).join('***').slice(0, 160);
+    throw new Error(heliusStats.lastError);
+  }
+}
 
 // ─── JITO BUNDLE CONFIG ──────────────────────────────────────────────────────
 // Jito bundles submit transactions directly to the block leader, bypassing the
@@ -6346,6 +6372,27 @@ async function pollTelegramCommands() {
       }
 
       // ── /skiplp — toggle LP lock bypass ─────────────────────────────────────────
+      if (text === '/helius') {
+        // Dec-13: read-only check that the Helius key works + running call counter (nothing else in the bot uses Helius yet).
+        try {
+          if (!HELIUS_KEY) { await sendTelegram('⚠️ HELIUS_API_KEY is not set in Fly secrets.'); return; }
+          const slot = await heliusRpc('getSlot');
+          const sup = await heliusRpc('getTokenSupply', ['So11111111111111111111111111111111111111112']);
+          const hrs = ((Date.now() - heliusStats.since) / 3600000).toFixed(1);
+          const per = Object.entries(heliusStats.byMethod).map(([m, n]) => `${m}: ${n}`).join(' · ');
+          await sendTelegram(
+            `🔑 *HELIUS: ✅ key works*\n` +
+            `Current slot: ${slot} · wSOL supply read OK (${sup && sup.value ? sup.value.uiAmountString : '?'})\n` +
+            `Last call: ${heliusStats.lastMs} ms\n\n` +
+            `_Since restart (${hrs}h):_ calls *${heliusStats.calls}* · errors *${heliusStats.errors}*\n` +
+            `${per}\n` +
+            `${heliusStats.lastError ? 'Last error: ' + heliusStats.lastError + '\n' : ''}` +
+            `Free plan: 1M credits/month (~33k/day), 10 requests/sec. Standard RPC calls are billed ~1 credit each (per Helius docs, to be confirmed against the dashboard).`
+          );
+        } catch (e) { await sendTelegram(`⚠️ /helius failed: ${String(e.message).slice(0, 200)}`); }
+        return;
+      }
+
       if (text === '/newta' || text.startsWith('/newta ')) {
         // Dec-12: switch / inspect the new 0–100 TA + EPS-stage model. OFF = the old TA/EPS exactly as before.
         try {
