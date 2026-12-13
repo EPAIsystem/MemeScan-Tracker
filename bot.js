@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-newta';
+const BUILD_TAG = 'dec2base-newta2';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -4417,7 +4417,7 @@ const NS_UP   = [10, 20, 40, 60, 80];       // upward stage boundaries
 const NS_DOWN = [null, 7, 16, 34, 52, 70];  // downward thresholds by current stage (5→4 at 70 is our choice)
 
 const nsClip = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
-const nsN = (x, L, U) => (U === L ? 0 : nsClip((x - L) / (U - L), 0, 1));
+const nsN = (x, L, U) => (U > L ? nsClip((x - L) / (U - L), 0, 1) : null);   // spec MATH-02: invalid bounds → null (invalid), never 0
 function nsPiece(x, pts) {                  // piecewise-linear; 0 outside the listed range
   if (!(x >= pts[0][0] && x <= pts[pts.length - 1][0])) return 0;
   for (let i = 1; i < pts.length; i++) {
@@ -4452,12 +4452,15 @@ function nsBuildCandles(addr, candleMs) {
 }
 
 // ── Indicator primitives (recursive / Wilder) ────────────────────────────────
+// EMA seeded with the SMA of the first p values (spec MATH-03: [1,2,3], n=3 → seed 2, next price 4 → 3).
+// Before p values exist we use the running mean (warm-up) so short histories keep working.
 function nsEma(vals, p) {
   const k = 2 / (p + 1), out = [];
-  let e = null;
+  let e = null, cnt = 0, sum = 0;
   for (const v of vals) {
-    if (!isFinite(v)) { out.push(e); continue; }
-    e = e === null ? v : v * k + e * (1 - k);
+    if (v === null || v === undefined || !isFinite(v)) { out.push(e); continue; }
+    if (cnt < p) { cnt++; sum += v; e = sum / cnt; }       // cnt===p → exactly the SMA seed
+    else e = v * k + e * (1 - k);
     out.push(e);
   }
   return out;
@@ -4781,6 +4784,7 @@ function nsEpsStep(key, raw, now) {
   let st = nsEpsState.get(key);
   if (!st) {
     st = { smoothed: raw, stage: nsUpStage(raw), t: now };
+    if (key.startsWith('p:') && st.stage === 5) st.latched = true;
     nsEpsState.set(key, st);
     if (nsEpsState.size > 600) for (const [k, v] of nsEpsState) if (now - v.t > 30 * 60 * 1000) nsEpsState.delete(k);
     return st;
@@ -4794,6 +4798,8 @@ function nsEpsStep(key, raw, now) {
   const up = nsUpStage(st.smoothed);
   if (up > st.stage) st.stage = up;
   else while (st.stage > 0 && st.smoothed < NS_DOWN[st.stage]) st.stage--;
+  // Spec EPS-04: stage 5 on an open position is a latch — a later score fall cannot cancel it.
+  if (key.startsWith('p:')) { if (st.latched) st.stage = 5; else if (st.stage === 5) st.latched = true; }
   return st;
 }
 
