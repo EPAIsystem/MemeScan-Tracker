@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure1';
+const BUILD_TAG = 'dec2base-pure2';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -5134,6 +5134,7 @@ async function processPureReentry(positions) {
       if (!ph || !ph.length || now - ph[ph.length - 1].ts >= 12000) recordPriceHistory(addr, price, 0, pair.volume?.m5 || 0, buys, sells, liq);
 
       const age = (w.ageMinutes || 60) + (now - w.ageAt) / 60000;
+      await seedHistoryFromOHLCV({ addr, symbol: w.symbol, ageMinutes: age, pairAddress: pair.pairAddress, chain: w.chain });
       const needTa  = w.streak >= 2 ? PURE.WHIP2.ta  : PURE.TA_MIN;
       const needRqs = w.streak >= 2 ? PURE.WHIP2.rqs : PURE.RQS_MIN;
 
@@ -5223,7 +5224,9 @@ async function seedHistoryFromOHLCV(result) {
     const addr = result.addr;
     const age  = result.ageMinutes || 0;
     const have = buildCandlesFromHistory(addr, getCandleMs(age)).length;
-    if (have >= 5 || !result.pairAddress) return have;
+    // Dec-14: the new TA needs NS_MIN_CANDLES_TA (22) candles; the old limit of 5 left 5-21-candle coins (age > 60 min) unscorable and never seeded
+    const _needCandles = (newScoreEnabled || pureModeEnabled) ? NS_MIN_CANDLES_TA : 5;
+    if (have >= _needCandles || !result.pairAddress) return have;
     const last = _ohlcvSeeded.get(addr);
     if (last && Date.now() - last < 10 * 60 * 1000) return have;
     _ohlcvSeeded.set(addr, Date.now());
@@ -6727,7 +6730,7 @@ async function pollTelegramCommands() {
           const all = (await getOpenPositions()) || [];
           const open = all.filter(p => p.pure);
           const ps = pureStats, hrs = ((Date.now() - ps.since) / 3600000).toFixed(1);
-          const rj = (o) => Object.keys(o).length ? Object.entries(o).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${v}`).join(' · ') : 'none';
+          const rj = (o) => Object.keys(o).length ? Object.entries(o).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${String(k).replace(/[_*`\[\]]/g, ' ')} ${v}`).join(' · ') : 'none';
           await sendTelegram(
             `🧪 *PURE MODE: ${pureModeEnabled ? '✅ ON' : '⛔ OFF'}* · build \`${BUILD_LABEL}\`\n` +
             `Entry: TA ≥ ${PURE.TA_MIN}, floors D≥${PURE.FLOORS.D} M≥${PURE.FLOORS.M} S≥${PURE.FLOORS.S} B≥${PURE.FLOORS.B} T≥${PURE.FLOORS.T}, EPS stage ≤ ${PURE.EPS_MAX_STAGE} & raw < ${PURE.EPS_RAW_MAX}, Helius check\n` +
@@ -11131,11 +11134,12 @@ async function deleteTelegramMessage(chatId, messageId) {
   });
 }
 
-async function sendTelegram(text) {
+async function sendTelegram(text, _plain = false) {
   if (!TELEGRAM_TOKEN || !TELEGRAM_CHAT) return;
-  const body = JSON.stringify({ chat_id: TELEGRAM_CHAT, text,
-    parse_mode:'Markdown', disable_web_page_preview:true });
-  return new Promise(resolve => {
+  const payload = { chat_id: TELEGRAM_CHAT, text, disable_web_page_preview: true };
+  if (!_plain) payload.parse_mode = 'Markdown';
+  const body = JSON.stringify(payload);
+  const out = await new Promise(resolve => {
     const req = https.request({
       hostname:'api.telegram.org',
       path:`/bot${TELEGRAM_TOKEN}/sendMessage`,
@@ -11149,6 +11153,12 @@ async function sendTelegram(text) {
     req.on('timeout', () => { req.destroy(); resolve(null); });
     req.write(body); req.end();
   });
+  // Dec-14: Markdown parse failure used to drop the message silently — resend as plain text instead
+  if (!_plain && typeof out === 'string' && out.includes("can't parse entities")) {
+    console.log('[TG] Markdown parse error — resending as plain text');
+    return sendTelegram(text, true);
+  }
+  return out;
 }
 
 async function sendTelegramWithButtons(text, inlineKeyboard) {
