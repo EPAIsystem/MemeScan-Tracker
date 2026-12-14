@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure2';
+const BUILD_TAG = 'dec2base-pure3';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -622,6 +622,10 @@ function getTierConfig(tier) {
 // Returns { strategy, score, ...coin data } or null
 // ═════════════════════════════════════════════════════════════════════════════
 function detectStrategy(pair, openStrategies) {
+  // Dec-14: in pure mode OPEN MODE is set aside — the old strategy bands never apply and the basic safety gates always do.
+  const _sfa = strategyFiltersActive && !pureModeEnabled;
+  const _ggb = globalGatesBypass && !pureModeEnabled;
+  const _psg = pureModeEnabled && pureIsPaper();   // paper pure: the spec's basic gates replace the old ones (liquidity by age, sellability, supported venue)
   const now     = Date.now();
   const created = pair.pairCreatedAt || (now - 86400000 * 30);
   const ageDays    = (now - created) / 86400000;
@@ -747,10 +751,12 @@ function detectStrategy(pair, openStrategies) {
     if (mcLiqRatio > ANTI_MANIP_MC_LIQ_RATIO_MAX) gateSimStats.lpRatio++; // unlocked ratio gate
   }
 
-  if (!globalGatesBypass) {
+  if (_psg) {
+    if (liq < pureMinLiq(ageMinutes)) return rej('liqFloor');   // spec minimum liquidity by age (relaxed profile)
+  } else if (!_ggb) {
     if (liq < 3000) return rej('liqFloor'); // $3,000 absolute floor — below this, any position faces severe slippage (restored Nov-14)
   }
-  if ((diagnosticMode || globalGatesBypass) && liq < DIAG_MIN_LIQ) return rej('liqFloor'); // Nov-19: when gates bypassed, still enforce $8k floor
+  if (!_psg && (diagnosticMode || globalGatesBypass) && liq < DIAG_MIN_LIQ) return rej('liqFloor'); // Nov-19: when gates bypassed, still enforce $8k floor
   if (price <= 0)  return rej('price');  // always keep — zero price breaks arithmetic
   // Level 1 — Always-on honeypot guard (applies even in diagnostic/bypass mode).
   // ≥3 sell txns required: a real tradeable token will have had multiple sellers.
@@ -760,13 +766,13 @@ function detectStrategy(pair, openStrategies) {
   if (sells24 < honeyMinSells) return rej('honey');
   // Nov-30: age gate moved here — always enforced regardless of /skipgates
   // Sub-1-min coins have no price history and can't be evaluated by HH/HL
-  if (ageMinutes < 1) return rej('age');
-  if (!globalGatesBypass) {
+  if (!_psg && ageMinutes < 1) return rej('age');
+  if (!_ggb) {
     // (old sells24===0 check superseded by always-on sells24<3 above)
 
     // ── ANTI-MANIPULATION GLOBAL FILTER ────────────────────────────────────────
     // Only the extreme thin-pool gate remains — TA scoring handles txn/trade quality.
-    if (mcLiqRatio > ANTI_MANIP_MC_LIQ_RATIO_MAX_LOCKED) return rej('ratio');       // 40× hard cap
+    if (!_psg && mcLiqRatio > ANTI_MANIP_MC_LIQ_RATIO_MAX_LOCKED) return rej('ratio');       // 40× hard cap (not in the spec — off in paper pure)
   }
 
   // ageMinutes declared at top of function (after ageDays) — needed by honeyMinSells and dead coin guard
@@ -778,10 +784,10 @@ function detectStrategy(pair, openStrategies) {
   const dexId     = pair.dexId || '';
   const isPumpFun = dexId === 'pump-fun';
 
-  if (!globalGatesBypass) {
+  if (!_ggb) {
     // ── ACTIVITY RECENCY GATE (universal) ─────────────────────────────────────
     // m5Txns < 1 means the coin has gone completely quiet — skip it.
-    if (!m5Txns || m5Txns < 1) return rej('noAct');
+    if (!_psg && (!m5Txns || m5Txns < 1)) return rej('noAct');
 
     // ── GRADUATED-DEX GATE (universal) ────────────────────────────────────────
     if (!ALLOWED_DEXES.has(dexId)) {
@@ -836,7 +842,7 @@ function detectStrategy(pair, openStrategies) {
       // Nov-11: pump.fun/PumpSwap coins now allowed — all strategies compete freely.
       // BB is ONLY for genuine oversold recovery: coin crashed 20–85%,
       // h1 turning up, m5 actively bouncing NOW with strong buyer conviction.
-      if (strategyFiltersActive) {
+      if (_sfa) {
         if (s.minAgeDays != null && ageDays < s.minAgeDays) { match = false; } // ≥ 1h — PS takes the sub-1h coins
         if (match) match = ch24 <= s.maxCh24           // genuinely crashed (ch24 ≤ –20%)
              && ch24 >= s.minCh24           // not a dead coin (≥ –85%)
@@ -873,7 +879,7 @@ function detectStrategy(pair, openStrategies) {
       // Nov-19: always-on guards — apply even when strategy filters bypassed
       if (s.minAgeMinutes != null && ageMinutes < s.minAgeMinutes) { match = false; } // 1h floor — PS covers <1h
       if (s.maxMcap       != null && mcap       > s.maxMcap)       { match = false; } // 500k mcap cap (always-on)
-      if (strategyFiltersActive) {
+      if (_sfa) {
         if (s.minAgeDays    != null && ageDays    < s.minAgeDays)    { match = false; } // age lower cap
         if (s.maxAgeDays    != null && ageDays    > s.maxAgeDays)    { match = false; } // 6h upper cap
         if (m5Txns < s.minM5Txns)  { match = false; }
@@ -915,7 +921,7 @@ function detectStrategy(pair, openStrategies) {
       // Primary signal: m5 activity — catch it WHILE it's happening
       // Nov-19: always-on guard — apply even when strategy filters bypassed
       if (s.maxMcap != null && mcap > s.maxMcap) { match = false; } // $500k mcap cap
-      if (strategyFiltersActive) {
+      if (_sfa) {
         if (s.minAgeDays != null && ageDays < s.minAgeDays) { match = false; } // ≥ 1h — PS takes the sub-1h coins
         if (s.maxAgeDays != null && ageDays > s.maxAgeDays) { match = false; } // over 24h → AM
         if (m5Ch < s.minM5Ch)      { match = false; } // must be moving in last 5 min
@@ -954,7 +960,7 @@ function detectStrategy(pair, openStrategies) {
       // ── OLD RECOVERY ───────────────────────────────────────────────────────
       // Nov-11: pump.fun/PumpSwap coins now allowed — all strategies compete freely.
       // Nov-12: minAgeDays = 1 — any coin ≥ 1 day old qualifies for Old Recovery.
-      if (strategyFiltersActive) {
+      if (_sfa) {
         if (ageDays < s.minAgeDays)  { match = false; }
         if (ch24 < s.minCh24)        { match = false; }
         if (ch1 < s.minCh1)          { match = false; }
@@ -992,7 +998,7 @@ function detectStrategy(pair, openStrategies) {
       } else {
         // Nov-19: always-on guard — apply even when strategy filters bypassed
         if (s.minAgeMinutes != null && ageMinutes < s.minAgeMinutes) { match = false; } // 5-min rug-at-birth floor
-        if (strategyFiltersActive) {
+        if (_sfa) {
           // < 1 hour only — older coins route to SC/AM
           if (s.maxAgeDays    != null && ageDays    > s.maxAgeDays)    { match = false; }
           // h1 must be strongly up — confirms an uptrend is running
@@ -2145,11 +2151,11 @@ async function _enterPositionInner(coin, overrides = {}) {
   // stratCeiling: strategy-level cap (if set); all strategies currently use the global ceiling
   const stratCeiling = s.maxPositionSize ? Math.min(s.maxPositionSize, ceiling) : ceiling;
   // sizeFixed: for /track command — dollar value = price × token_qty, bypass dynamic sizing
-  const posSize      = overrides.sizeFixed != null
+  let posSize        = overrides.sizeFixed != null
     ? overrides.sizeFixed
     : calcDynamicPositionSize(coin.liq || 0, coin.mcap || 0, stratCeiling);
   const rawSize    = (coin.liq || 0) * 0.01;  // 1% of liq before MC multiplier & ceiling
-  const posSizeNote = posSize >= ceiling
+  let posSizeNote = posSize >= ceiling
     ? `$${posSize.toFixed(2)} _(capped — liq 1% = $${rawSize.toFixed(0)})_`
     : `$${posSize.toFixed(2)} _(liq × 1%)_`;
   // ── Bidirectional size advisory (stored in position doc; dashboard shows as toast) ──
@@ -2170,6 +2176,17 @@ async function _enterPositionInner(coin, overrides = {}) {
   const tradingMode = (diagnosticMode && diagnosticReal) ? 'real' : (cfg.tradingMode || 'paper');
   const coinChain  = normaliseChain(coin.chain);
   const wallet     = await selectWalletForChain(coinChain, cfg);
+  // Dec-14 PURE sizing (paper only): 1–2% of pool liquidity at entry by D/M/T strength; no $100 ceiling, no market-cap multiplier.
+  let _pureSizePctUsed = null;
+  if (tradingMode === 'paper' && overrides.sizeFixed == null && overrides.size == null && pureModeEnabled && !overrides.isManual && !overrides.isTracked && !overrides.isMoonBag && !overrides.isReinvest) {
+    const _snapS = pureEntrySnap.get(coin.addr);
+    if (_snapS && _snapS.t > Date.now() - 120000 && (coin.liq || 0) > 0) {
+      _pureSizePctUsed = pureSizePct(_snapS.cats);
+      posSize = Math.max(POS_FLOOR, (coin.liq || 0) * _pureSizePctUsed / 100);
+      posSizeNote = `$${posSize.toFixed(2)} _(${_pureSizePctUsed.toFixed(2)}% of liq $${((coin.liq || 0) / 1000).toFixed(0)}k)_`;
+      advisoryNote = null;
+    }
+  }
 
   // Real mode: execute swap (skipped for /track — user already holds the tokens)
   let realTx = null;
@@ -2357,7 +2374,7 @@ async function _enterPositionInner(coin, overrides = {}) {
     taCatsAtEntry:     coinSwingState.get(coin.addr)?.taCats ?? null,
     epsStageAtEntry:   nsEntryEps.get(coin.addr)?.stage ?? null,
     pure:              !!(pureModeEnabled && !overrides.isManual && !overrides.isTracked && !overrides.isMoonBag && !overrides.isReinvest && (pureEntrySnap.get(coin.addr)?.t > Date.now() - 120000)),
-    pureInfo:          (pureModeEnabled && pureEntrySnap.get(coin.addr)?.t > Date.now() - 120000) ? (({ ta, cats, eps, epsRaw, rqs, reentry, streak }) => ({ ta, cats, eps, epsRaw, rqs: rqs ?? null, reentry: !!reentry, streak: streak ?? 0 }))(pureEntrySnap.get(coin.addr)) : null,
+    pureInfo:          (pureModeEnabled && pureEntrySnap.get(coin.addr)?.t > Date.now() - 120000) ? (({ ta, cats, eps, epsRaw, rqs, reentry, streak, rt }) => ({ ta, cats, eps, epsRaw, rqs: rqs ?? null, reentry: !!reentry, streak: streak ?? 0, rtCostPct: rt ?? null }))(pureEntrySnap.get(coin.addr)) : null,
     heliusSec:         heliusSecByAddr.has(coin.addr) ? (({ ok, mintAuth, freezeAuth, program, ext, top1Pct, top10Pct }) => ({ ok, mintAuth, freezeAuth, program, ext, top1Pct, top10Pct }))(heliusSecByAddr.get(coin.addr)) : null,
     // Universal progressive trail state — gap % of ATH gain given back (Phase 3)
     slTrailMode: slTrailMode,            // locked at entry — never changes after ('30' or '50')
@@ -3585,7 +3602,7 @@ async function getDailyStats() {
   // $100 × 20 = $2,000 every day, regardless of paperBalance or /addfunds history
   const cfg         = await getTradingConfig();
   const posSize     = parseFloat(cfg.positionSize) || POSITION_SIZE;
-  const expectedBalance = posSize * MAX_POSITIONS;
+  const expectedBalance = pureModeEnabled ? PURE.PAPER_BALANCE : posSize * MAX_POSITIONS;   // Dec-14: pure mode paper balance $5,000 (display only — sizes follow liquidity)
   if (!doc.exists) {
     const init = {
       date: today, startBalance: expectedBalance,
@@ -3686,6 +3703,15 @@ async function updateDailyStatsEntry(posSize, entryFeeUsd) {
     capitalDeployed: FieldValue.increment(posSize),
     dailyFees:       FieldValue.increment(entryFeeUsd),
   }, { merge: true });
+  // Dec-14: daily loss-limit base = total size of the first N entries of the day (entryCount / capitalFirstN)
+  try {
+    const ref = db.collection(stats).doc(today);
+    await db.runTransaction(async (txn) => {
+      const snap = await txn.get(ref); const d = snap.exists ? snap.data() : {};
+      const n = d.entryCount || 0;
+      txn.set(ref, { entryCount: n + 1, capitalFirstN: (d.capitalFirstN || 0) + (n < PURE.DAILY_BASE_ENTRIES ? posSize : 0) }, { merge: true });
+    });
+  } catch (e) { console.warn('[STATS] first-N capital update failed:', e.message); }
   _statsCache = null; _statsCacheAt = 0;
   // Mirror into hourly stats
   _hourlyStats.capitalDeployed += posSize;
@@ -4970,7 +4996,7 @@ function computeExitPressureScoreNew(pos) {
   if (nsEpsCache.size > 800) for (const [k, v] of nsEpsCache) if (now - v.t > 600000) { nsEpsCache.delete(k); nsEpsDetail.delete(k); }
   return st.stage;
 }
-function nsForgetPosition(id) { nsEpsState.delete('p:' + id); nsEpsCache.delete('p:' + id); nsEpsDetail.delete('p:' + id); }
+function nsForgetPosition(id) { nsEpsState.delete('p:' + id); nsEpsCache.delete('p:' + id); nsEpsDetail.delete('p:' + id); try { pureDynState.delete(id); } catch (_e) {} }
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // PURE MODE (Dec-14) — the new spec's entry, re-entry and stop, with NO old decision layers.
@@ -4986,30 +5012,51 @@ function nsForgetPosition(id) { nsEpsState.delete('p:' + id); nsEpsCache.delete(
 let pureModeEnabled = true;
 const PURE = {
   TA_MIN: 70, FLOORS: { D: 10, M: 10, S: 6, B: 12.5, T: 10 }, EPS_MAX_STAGE: 1, EPS_RAW_MAX: 20,
-  STOP: { mult: [4, 3.5, 3, 2, 1], floors: [8, 6, 4, 2.5, 1], caps: [25, 20, 15, 10, 5], w: { v: 0.5, a: 0.75 }, VEL: 8, ACC: 3 },
+  STOP: { mult: [4, 3.5, 3, 2, 1], floors: [8, 6, 4, 2.5, 1], caps: [25, 20, 15, 10, 5], w: { v: 0.5, a: 0.75, q: 0.5, c: 0.25 }, VEL: 8, ACC: 3 },
+  // Registry DYNAMICS.* — computed from the EPS score (smoothed), NOT from price. BAR_MS = one execution bar (my gap-fill: 5 s, the same
+  // step the EPS smoothing already assumes). VLAG/ALAG = DYNAMICS.VELOCITY.LAG / ACCELERATION.LAG; DUR = DYNAMICS.DURATION.BARS per stage;
+  // CPE_* = DYNAMICS.CPE.BASELINE / TAU (seconds) / SCALE.
+  DYN: { BAR_MS: 5000, VLAG: 3, ALAG: 3, DUR: [0, 12, 8, 5, 2, 0], CPE_BASE: 20, CPE_TAU: 10, CPE_SCALE: 40 },
   RQS_MIN: 75, COOLDOWN_BARS: 3, CONFIRM_BARS: 3, ACC_MAX: 0.5,
-  WHIP2: { ta: 80, rqs: 85 }, WHIP3_SUSPEND: 3, WATCH_MS: 2 * 3600 * 1000, MAX_WATCH: 30,
+  WHIP2: { ta: 80, rqs: 85 }, WHIP3_SUSPEND: 3, MAX_WATCH: 30,   // no expiry on the re-entry watch (Dec-14); the cap only protects the API budget
+  SIZE: { MIN_PCT: 1, MAX_PCT: 2 },
+  PAPER_BALANCE: 5000, DAILY_BASE_ENTRIES: 30,   // daily loss limit base = total size of the first 30 entries of the day (Manny, Dec-14)
+  // Spec qualification profile (paper mode). Spec: "no production threshold selected" — RELAXED chosen by me (gap-fill, see DECISIONS.md).
+  PROFILE: { name: 'relaxed', LIQ_BY_AGE_MIN: [[60, 10000], [1440, 15000], [4320, 20000], [Infinity, 30000]], RT_COST_MAX_PCT: 5, FRESH_MS: 10000 },                              // position = 1–2% of pool liquidity at entry (Dec-14 decision; formula in DECISIONS.md)
 };
 const pureEntrySnap = new Map();     // addr → { ta, cats, eps, epsRaw, rqs?, reentry?, t } consumed when the position doc is built
 const pureReentryWatch = new Map();  // addr → watch state (see pureRegisterExit)
 const pureLossStreak = new Map();    // addr → { n, day }
 const pureSuspended = new Map();     // addr → day string (3 losing cycles → no more re-entries that day)
 const pureStats = { since: Date.now(), entryChecked: 0, entryPassed: 0, entryRejects: {}, reWatched: 0, reEntered: 0, reExpired: 0,
-                    reRejects: {}, reSuspended: 0, lastRqs: [] };
+                    reRejects: {}, reSuspended: 0, lastRqs: [], peakOpen: 0 };
 const pureDay = () => new Date().toISOString().slice(0, 10);
+const pureMinLiq = (ageMin) => { for (const [lim, v] of PURE.PROFILE.LIQ_BY_AGE_MIN) if (ageMin < lim) return v; return 30000; };
+function pureIsPaper() { return ((_tradingCfg && _tradingCfg.tradingMode) || 'paper') !== 'real' && !(diagnosticMode && diagnosticReal); }
+// Estimated round-trip cost (%) at the intended size, from the same fee + impact model the paper fills use.
+function pureRoundTripPct(size, liq) { const b = simulateFillPrice(1, size, liq, true), sl = simulateFillPrice(1, size, liq, false); return 100 * (1 - sl / b); }
+// Fresh pair data right before an entry (spec: stale data blocks entry). Returns { price, liq, mcap, m5Ch } or null.
+async function pureFreshPair(coin) {
+  try {
+    const r = await httpGet('api.dexscreener.com', `/latest/dex/tokens/${coin.addr}`);
+    const d = JSON.parse(r.body);
+    const pairs = (d.pairs || []).filter(p => p.chainId === (coin.chain || 'solana'));
+    if (!pairs.length) return null;
+    const same = coin.pairAddress ? pairs.find(p => p.pairAddress === coin.pairAddress) : null;
+    pairs.sort((a, b) => (b.liquidity?.usd || 0) - (a.liquidity?.usd || 0));
+    const pr = same || pairs[0];
+    const price = parseFloat(pr.priceUsd || 0);
+    if (!(price > 0)) return null;
+    return { price, liq: pr.liquidity?.usd || 0, mcap: pr.fdv || pr.marketCap || coin.mcap || 0, m5Ch: parseFloat(pr.priceChange?.m5 || 0), pairAddress: pr.pairAddress };
+  } catch (e) { return null; }
+}
 const pureRej = (obj, k) => { obj[k] = (obj[k] || 0) + 1; };
-
-// Adverse velocity / acceleration in %-per-bar (lag 3), from the last candles. 0 = not adverse.
-function pureDynamics(c) {
-  const n = c.length;
-  if (n < 8) return null;
-  const cl = c.map(x => x.close);
-  const r = (i) => (cl[i - 1] > 0 ? 100 * (cl[i] / cl[i - 1] - 1) : 0);
-  const velNow  = (r(n - 1) + r(n - 2) + r(n - 3)) / 3;
-  const velPrev = (r(n - 4) + r(n - 5) + r(n - 6)) / 3;
-  const vAdv = Math.max(0, -velNow);
-  const aAdv = Math.max(0, -(velNow - velPrev));
-  return { velNow, velPrev, vAdv, aAdv, vN: nsN(vAdv, 0, PURE.STOP.VEL), aN: nsN(aAdv, 0, PURE.STOP.ACC) };
+// Position size % of pool liquidity: 1% + 1% x average of (direction, momentum, trend-strength) each scaled floor→maximum (all three 20-pt categories).
+// Gap-fill by decision of Manny (Dec-14): the spec gives no sizing formula. Result is always 1–2%.
+function pureSizePct(cats) {
+  const f = (k) => nsClip(((cats?.[k] ?? PURE.FLOORS[k]) - PURE.FLOORS[k]) / (20 - PURE.FLOORS[k]), 0, 1);
+  const q = (f('D') + f('M') + f('T')) / 3;
+  return PURE.SIZE.MIN_PCT + (PURE.SIZE.MAX_PCT - PURE.SIZE.MIN_PCT) * q;
 }
 
 // Entry evaluation shared by scan entries and re-entries. minTa lets whipsaw rules raise the bar.
@@ -5029,7 +5076,51 @@ function pureEvalEntry(addr, ageMinutes, minTa = PURE.TA_MIN) {
   return { ok: true, ta: ta.taInternal, cats, parts: ta.details?.parts || null, eps: stage, epsRaw: raw };
 }
 
-// Spec DYNAMIC4 stop. Returns { stop, d, F, atrPct, H, stage } or null (too little data).
+// ── Stop dynamics from the EPS score (registry DYNAMICS.*). One state per open position, fed by the smoothed EPS each monitor tick. ──
+// Bars are PURE.DYN.BAR_MS long. Series holds the smoothed EPS sampled once per bar.
+const pureDynState = new Map();   // pos.id → { bars: [smoothed...], lastBar, stage, stageSince, cpe, lastT }
+function pureDynUpdate(id, smoothed, stage, now) {
+  const D = PURE.DYN;
+  let st = pureDynState.get(id);
+  if (!st) { st = { bars: [], lastBar: null, stage, stageSince: now, cpe: 0, lastT: now }; pureDynState.set(id, st); }
+  if (stage !== st.stage) { st.stage = stage; st.stageSince = now; }
+  // cumulative pressure: decayed integral of max(EPS - baseline, 0), seconds
+  const dt = Math.max(0, (now - st.lastT) / 1000);
+  if (dt > 0) {
+    const ex = Math.max(smoothed - D.CPE_BASE, 0);
+    const decay = Math.exp(-dt / D.CPE_TAU);
+    st.cpe = st.cpe * decay + ex * D.CPE_TAU * (1 - decay);   // exact integral of the decayed accumulator for a constant excess over dt
+    st.lastT = now;
+  }
+  const bar = Math.floor(now / D.BAR_MS);
+  if (st.lastBar === null || bar > st.lastBar) {
+    // fill skipped bars with the previous value so the series stays equally spaced
+    const prev = st.bars.length ? st.bars[st.bars.length - 1] : smoothed;
+    if (st.lastBar !== null) for (let b = st.lastBar + 1; b < bar && st.bars.length < 200; b++) st.bars.push(prev);
+    st.bars.push(smoothed); st.lastBar = bar;
+    if (st.bars.length > 60) st.bars.shift();
+  } else st.bars[st.bars.length - 1] = smoothed;           // same bar: keep the latest value
+  return st;
+}
+// v, a, q, c in 0..1 (adverse = EPS rising). Unavailable history → 0 (no extra tightening).
+function pureDynTerms(id, stage) {
+  const D = PURE.DYN, S = PURE.STOP, st = pureDynState.get(id);
+  if (!st) return { v: 0, a: 0, q: 0, c: 0, V: null, A: null };
+  const b = st.bars, n = b.length;
+  const Vat = (i) => (i - D.VLAG >= 0 ? (b[i] - b[i - D.VLAG]) / D.VLAG : null);          // points per bar
+  const V = n - 1 >= D.VLAG ? Vat(n - 1) : null;
+  const Vp = n - 1 - D.ALAG >= D.VLAG ? Vat(n - 1 - D.ALAG) : null;
+  const A = V !== null && Vp !== null ? (V - Vp) / D.ALAG : null;                         // points per bar²
+  const v = V === null ? 0 : nsN(Math.max(V, 0), 0, S.VEL);
+  const a = A === null ? 0 : nsN(Math.max(A, 0), 0, S.ACC);
+  const dur = D.DUR[Math.max(0, Math.min(5, stage))] || 0;
+  const barsIn = (Date.now() - st.stageSince) / D.BAR_MS;
+  const q = dur > 0 ? Math.min(1, barsIn / dur) : 0;
+  const c = Math.min(1, st.cpe / (D.CPE_SCALE * D.CPE_TAU));
+  return { v, a, q, c, V, A, barsIn };
+}
+
+// Spec DYNAMIC4 stop. Returns { stop, d, F, atrPct, H, stage, ...terms } or null (too little data).
 function pureStopCalc(pos, price, stage) {
   const S = PURE.STOP;
   const stg = Math.max(0, Math.min(4, stage | 0));
@@ -5039,9 +5130,8 @@ function pureStopCalc(pos, price, stage) {
   if (c.length < 8) return null;
   const F0 = nsFeatures(c);
   const atrPct = F0.atrPct;
-  const dyn = pureDynamics(c);
-  const vN = dyn?.vN ?? 0, aN = dyn?.aN ?? 0;
-  const F = 1 + S.w.v * vN + S.w.a * aN;                 // q (duration) and c (cumulative pressure) = 0 — ambiguous in spec
+  const T = pureDynTerms(pos.id, stg);
+  const F = 1 + S.w.v * T.v + S.w.a * T.a + S.w.q * T.q + S.w.c * T.c;   // F = 1 + .5v + .75a + .5q + .25c
   const L = S.floors[stg], U = S.caps[stg];
   const dbase = Math.min(U, Math.max(L, atrPct * S.mult[stg]));
   const d = Math.max(L, dbase / F);
@@ -5049,7 +5139,7 @@ function pureStopCalc(pos, price, stage) {
   const cand = H * (1 - d / 100);
   const initial = pos.sl || 0;
   const stop = Math.max(pos.currentSL || 0, initial, cand);   // ratchet: never loosens
-  return { stop, cand, d, F, atrPct, H, stage: stg, vN, aN };
+  return { stop, cand, d, F, atrPct, H, stage: stg, v: T.v, a: T.a, q: T.q, c: T.c, V: T.V, A: T.A };
 }
 
 // Called when a pure position closes. Decides whether the coin may come back and arms the re-entry watch.
@@ -5065,7 +5155,7 @@ function pureRegisterExit(pos, exitFillPrice, pnl, reason, rugLike) {
     if (n >= PURE.WHIP3_SUSPEND) { pureSuspended.set(addr, day); pureReentryWatch.delete(addr); pureStats.reSuspended++; return 'suspended-for-day'; }
     if (pureReentryWatch.size >= PURE.MAX_WATCH) {
       const oldest = [...pureReentryWatch.entries()].sort((a, b) => a[1].exitTime - b[1].exitTime)[0];
-      if (oldest) pureReentryWatch.delete(oldest[0]);
+      if (oldest) { pureReentryWatch.delete(oldest[0]); pureStats.reExpired++; }   // reExpired now = dropped by the API-budget cap
     }
     pureReentryWatch.set(addr, {
       symbol: pos.symbol, strategyId: pos.strategyId, strategyLabel: pos.strategyLabel, dexUrl: pos.dexUrl, chain: pos.chain,
@@ -5105,18 +5195,17 @@ function pureRqs(addr, ageMinutes, ev) {
   const rqs = taPart + epsPart + bviPart + structPart + recPart + liqPart;
   const r1 = (x) => Math.round(x * 10) / 10;
   return { rqs: r1(rqs), parts: { ta: r1(taPart), eps: r1(epsPart), bvi: r1(bviPart), struct: r1(structPart), rec: r1(recPart), liq: r1(liqPart) },
-           bvi: r1(bvi), cnt, rb, dyn: pureDynamics(c), candles: n, lastClosedTs: c[n - 2]?.ts ?? null, barsSinceStart: n };
+           bvi: r1(bvi), cnt, rb, candles: n, lastClosedTs: c[n - 2]?.ts ?? null, barsSinceStart: n };
 }
 
 async function processPureReentry(positions) {
   if (!pureModeEnabled || pureReentryWatch.size === 0) return;
   const now = Date.now();
+  for (const k of [...pureDynState.keys()]) if (k.startsWith('w:') && !pureReentryWatch.has(k.slice(2))) pureDynState.delete(k);
   for (const [addr, w] of [...pureReentryWatch]) {
     try {
-      if (now - w.exitTime > PURE.WATCH_MS) { pureReentryWatch.delete(addr); pureStats.reExpired++; continue; }
       if (positions.find(p => p.address === addr) || recentSLCoins.has(addr)) { pureReentryWatch.delete(addr); continue; }
       if (pureSuspended.get(addr) === pureDay()) { pureReentryWatch.delete(addr); continue; }
-      if (positions.length >= MAX_POSITIONS) continue;
 
       // fresh market data + keep price history alive (TA needs candles after the exit)
       const r = await httpGet('api.dexscreener.com', `/latest/dex/tokens/${addr}`);
@@ -5134,7 +5223,14 @@ async function processPureReentry(positions) {
       if (!ph || !ph.length || now - ph[ph.length - 1].ts >= 12000) recordPriceHistory(addr, price, 0, pair.volume?.m5 || 0, buys, sells, liq);
 
       const age = (w.ageMinutes || 60) + (now - w.ageAt) / 60000;
+      if (pureIsPaper() && liq < pureMinLiq(age)) { w.okBars = []; pureRej(pureStats.reRejects, 'liq'); continue; }   // spec minimum liquidity by age
       await seedHistoryFromOHLCV({ addr, symbol: w.symbol, ageMinutes: age, pairAddress: pair.pairAddress, chain: w.chain });
+      // EPS dynamics for the watched coin: feed the smoothed EPS every tick so velocity / acceleration have history by the time the other checks pass
+      try {
+        const _stW = computeExitPressureScoreNew({ address: addr, ageMinutes: age });
+        const _dW = nsEpsDetail.get('c:' + addr);
+        if (_stW !== null && _stW !== undefined && _dW) pureDynUpdate('w:' + addr, _dW.smoothed, _stW, now);
+      } catch (_e) { /* no EPS yet */ }
       const needTa  = w.streak >= 2 ? PURE.WHIP2.ta  : PURE.TA_MIN;
       const needRqs = w.streak >= 2 ? PURE.WHIP2.rqs : PURE.RQS_MIN;
 
@@ -5148,8 +5244,10 @@ async function processPureReentry(positions) {
       const q = pureRqs(addr, age, ev);
       pureStats.lastRqs.push({ sym: w.symbol, rqs: q.rqs, ta: ev.ta, t: now }); if (pureStats.lastRqs.length > 8) pureStats.lastRqs.shift();
       if (q.rqs < needRqs) { w.okBars = []; pureRej(pureStats.reRejects, 'rqs'); continue; }
-      if (!q.dyn) { pureRej(pureStats.reRejects, 'nodyn'); continue; }
-      if (q.dyn.vAdv > 0 || q.dyn.aAdv > PURE.ACC_MAX) { w.okBars = []; pureRej(pureStats.reRejects, 'dynamics'); continue; }
+      // spec re-entry dynamics, on the EPS score (REENTRY.VELOCITY.MAX = 0, REENTRY.ACCELERATION.MAX = 0.5; normalised adverse terms)
+      const dy = pureDynTerms('w:' + addr, ev.eps);
+      if (dy.V === null || dy.A === null) { pureRej(pureStats.reRejects, 'nodyn'); continue; }
+      if (dy.v > 0 || dy.a > PURE.ACC_MAX) { w.okBars = []; pureRej(pureStats.reRejects, 'dynamics'); continue; }
 
       // confirmation: conditions must hold on 3 successive completed bars
       const barId = Math.floor(now / cs);
@@ -5177,7 +5275,7 @@ async function processPureReentry(positions) {
       pureEntrySnap.set(addr, { ta: ev.ta, cats: ev.cats, eps: ev.eps, epsRaw: ev.epsRaw, rqs: q.rqs, reentry: true, streak: w.streak, t: Date.now() });
       const pos = await enterPosition(coin);
       if (!pos) { enteredToday.delete(addr); pureEntrySnap.delete(addr); continue; }
-      pureReentryWatch.delete(addr);
+      pureReentryWatch.delete(addr); pureDynState.delete('w:' + addr);
       pureStats.reEntered++;
       alertCooldown.set(addr, Date.now());
       positions.push(pos);
@@ -6735,13 +6833,15 @@ async function pollTelegramCommands() {
             `🧪 *PURE MODE: ${pureModeEnabled ? '✅ ON' : '⛔ OFF'}* · build \`${BUILD_LABEL}\`\n` +
             `Entry: TA ≥ ${PURE.TA_MIN}, floors D≥${PURE.FLOORS.D} M≥${PURE.FLOORS.M} S≥${PURE.FLOORS.S} B≥${PURE.FLOORS.B} T≥${PURE.FLOORS.T}, EPS stage ≤ ${PURE.EPS_MAX_STAGE} & raw < ${PURE.EPS_RAW_MAX}, Helius check\n` +
             `Re-entry: ${PURE.COOLDOWN_BARS}-bar cooldown, TA ≥ ${PURE.TA_MIN}, RQS ≥ ${PURE.RQS_MIN}, ${PURE.CONFIRM_BARS}-bar confirmation (2 losses → TA ≥ ${PURE.WHIP2.ta} / RQS ≥ ${PURE.WHIP2.rqs}; 3 → off for the day)\n` +
-            `Exits: initial ATR stop → DYNAMIC4 ratchet · EPS stage 5 exit · rug/liquidity safety nets. No TP, no old trails.\n\n` +
+            `Gates (paper): liquidity by age (${PURE.PROFILE.name} profile: 10k/15k/20k/30k), sellability (sells seen), supported pools, fresh data before entry, Helius mint check. Round-trip cost is logged, not enforced.\n` +
+            `Exits: initial stop → DYNAMIC4 ratchet (v/a/q/c from the EPS score) · EPS stage 5 exit · rug/liquidity safety nets · daily loss limit 30%. No TP, no old trails, no time limit.\n\n` +
             `_Since restart (${hrs}h):_\n` +
             `Entry checks: *${ps.entryChecked}* · passed: *${ps.entryPassed}* · rejected by: ${rj(ps.entryRejects)}\n` +
-            `Re-entry watching: *${pureReentryWatch.size}* now · armed ${ps.reWatched} · re-entered ${ps.reEntered} · expired ${ps.reExpired} · suspended ${ps.reSuspended}\n` +
+            `Re-entry watching: *${pureReentryWatch.size}* now · armed ${ps.reWatched} · re-entered ${ps.reEntered} · dropped by cap ${ps.reExpired} · suspended ${ps.reSuspended}\n` +
             `Re-entry blocked by: ${rj(ps.reRejects)}\n` +
             (ps.lastRqs.length ? `Recent RQS: ${ps.lastRqs.slice(-5).map(x => `${x.sym} ${x.rqs}`).join(' · ')}\n` : '') +
-            `Open pure positions: *${open.length}*\n` +
+            `Open pure positions: *${open.length}* · peak open at once since restart: *${ps.peakOpen}* (no slot cap)\n` +
+            `Size: ${PURE.SIZE.MIN_PCT}–${PURE.SIZE.MAX_PCT}% of pool liquidity by direction/momentum/trend (paper). OPEN MODE has no effect on pure trades.\n` +
             `Use \`/purenew on\` or \`/purenew off\`. Off = old logic for new entries (open pure positions keep the pure stop).`
           );
         } catch (e) { await sendTelegram(`⚠️ /purenew error: ${e.message}`); }
@@ -8210,7 +8310,8 @@ async function monitorPositions() {
   const stats = await getDailyStats();
   // Diagnostic mode runs outside the daily loss limit — bypassed entirely so the
   // 1,000-trade research trial is not interrupted by normal daily P&L boundaries.
-  if (!diagnosticMode && stats.realizedPnL / stats.startBalance <= DAILY_LOSS_LIMIT) {
+  const _dayBase = (pureModeEnabled && stats.capitalFirstN > 0) ? stats.capitalFirstN : stats.startBalance;   // Dec-14: pure — base = first 30 entries' capital
+  if (!diagnosticMode && stats.realizedPnL / _dayBase <= DAILY_LOSS_LIMIT) {
     if (!dayHaltedToday) {
       // First time crossing the limit this session — close all and notify
       console.log('[BOT] Daily loss limit hit — closing all positions');
@@ -8228,7 +8329,7 @@ async function monitorPositions() {
         await sendTelegram(`🚨 *DAILY LOSS LIMIT*\n*${pos.symbol}* ${pos.strategyLabel}\n${fmtTradeResult(pos.size, pnl)}` +
           `${_result.txHash ? `\n📡 [Tx](https://solscan.io/tx/${_result.txHash})` : ''}`);
       }
-      const lostPct = Math.abs((stats.realizedPnL / stats.startBalance) * 100).toFixed(1);
+      const lostPct = Math.abs((stats.realizedPnL / _dayBase) * 100).toFixed(1);
       await sendTelegram(
         `🛑 *BOT HALTED — Daily ${lostPct}% loss limit reached*\n\n` +
         `All positions closed. No new entries today.\n\n` +
@@ -8256,7 +8357,7 @@ async function monitorPositions() {
     if (rugExitedThisTick.has(pos.address)) continue;
 
     // Auto-close after 7 days
-    if (Date.now() - pos.enteredAt > 7 * 86400000) {
+    if (!pos.pure && Date.now() - pos.enteredAt > 7 * 86400000) {   // Dec-14: pure trades have no time limit (spec has none)
       const price   = (priceCache.get(pos.address)?.price) || pos.entryPrice;
       const exitFillPriceExp = pos.tradingMode === 'paper'
         ? simulateFillPrice(price, pos.size * pos.remaining, pos.liquidityAtEntry || 0, false)
@@ -8753,6 +8854,7 @@ async function monitorPositions() {
         try { _st = computeExitPressureScoreNew(pos); } catch (_e) { /* keep last stage */ }
         if (_st !== null && _st !== undefined) pos.pureStage = _st;
         const stage = pos.pureStage ?? 0;
+        { const _det = nsEpsDetail.get('p:' + pos.id); if (_det && _det.smoothed !== undefined) pureDynUpdate(pos.id, _det.smoothed, stage, Date.now()); }
         const _pClose = async (reason, label) => {
           closingNow.add(pos.id);
           try {
@@ -8761,9 +8863,8 @@ async function monitorPositions() {
             const _result = await realClose(pos, exitFillPrice, reason, pnl);
             if (!_result?.ok) return false;
             await updateDailyStats(exitPnl, pnl > 0, isManual, calcExitFeeUsd(pos, price, exitFillPrice, pos.remaining, _result.exitImpactPct), pos.strategyId ?? null);
-            const slip = pos.currentSL > 0 ? (pos.currentSL - exitFillPrice) / pos.currentSL : 0;
-            const rugLike = reason === 'STOP_LOSS' && slip > 0.10;
-            const note = pureRegisterExit(pos, exitFillPrice, pnl, reason, rugLike);
+            // Dec-14: no slippage-based "rug" rule. A real rug is handled by RUG_DETECTED / the Helius re-check; everything else re-enters on merit.
+            const note = pureRegisterExit(pos, exitFillPrice, pnl, reason, false);
             console.log(`[PURE] ${pos.symbol} ${reason} pnl $${pnl.toFixed(2)} stage ${stage} → re-entry: ${note}`);
             await sendTelegram(
               `${label}\n\n*${pos.symbol}* ${pos.strategyLabel} · _pure mode_\n` +
@@ -8780,7 +8881,7 @@ async function monitorPositions() {
         if (ds && ds.stop > (pos.currentSL || 0) * 1.001) {
           pos.currentSL = ds.stop; pos.trailingActive = true;
           updates.currentSL = ds.stop; updates.trailingActive = true; updates.pureH = pos.pureH;
-          console.log(`[PURE-STOP] ${pos.symbol} stage ${ds.stage} ATR ${ds.atrPct.toFixed(2)}% F ${ds.F.toFixed(2)} d ${ds.d.toFixed(2)}% H ${fmtPrice(ds.H)} → stop ${fmtPrice(ds.stop)}`);
+          console.log(`[PURE-STOP] ${pos.symbol} stage ${ds.stage} ATR ${ds.atrPct.toFixed(2)}% F ${ds.F.toFixed(2)} (v ${ds.v.toFixed(2)} a ${ds.a.toFixed(2)} q ${ds.q.toFixed(2)} c ${ds.c.toFixed(2)}) d ${ds.d.toFixed(2)}% H ${fmtPrice(ds.H)} → stop ${fmtPrice(ds.stop)}`);
         }
         if (price <= pos.currentSL) { await _pClose('STOP_LOSS', '🛑 *STOP HIT*'); continue; }   // includes a freshly tightened stop at/above price
         if (Object.keys(updates).length > 0) await savePositionSafe(pos.id, updates);
@@ -10144,7 +10245,9 @@ async function scanForEntries() {
   }
   await checkTradingPeriod();
   const positions = await getVisiblePositions();
-  const _maxPos = diagnosticMode ? DIAG_MAX_POSITIONS : MAX_POSITIONS;
+  const _pm = pureModeEnabled;   // Dec-14: pure mode — old slot caps, score threshold and old blocks are set aside
+  const _maxPos = _pm ? Infinity : (diagnosticMode ? DIAG_MAX_POSITIONS : MAX_POSITIONS);
+  if (_pm && positions.length > (pureStats.peakOpen || 0)) pureStats.peakOpen = positions.length;
   if (positions.length >= _maxPos) return;
 
   const vacantSlots = _maxPos - positions.length;
@@ -10154,7 +10257,7 @@ async function scanForEntries() {
   STRATEGIES.forEach(s => slotCount[s.id] = 0);
   positions.forEach(p => { if (p.strategyId != null) slotCount[p.strategyId]++; });
 
-  const openStrategies = STRATEGIES.filter(s => slotCount[s.id] < s.maxSlots);
+  const openStrategies = _pm ? STRATEGIES : STRATEGIES.filter(s => slotCount[s.id] < s.maxSlots);
   if (!openStrategies.length) return;
 
   // ── Score threshold — slight relief (−5) when 5+ slots empty, floor at 30 ──
@@ -10203,10 +10306,11 @@ async function scanForEntries() {
 
   for (const pair of candidates) {
     const addr = pair.baseToken?.address || '';
-    if (openAddrs.has(addr) || enteredToday.has(addr) || recentSLCoins.has(addr)) continue;
+    if (openAddrs.has(addr) || recentSLCoins.has(addr)) continue;
+    if (_pm ? (pureReentryWatch.has(addr) || pureSuspended.get(addr) === pureDay()) : enteredToday.has(addr)) continue;   // pure: exited coins return only through the spec re-entry watch
     // Re-entry block gate: skip coins recently exited (profit_trail/planned_tp/loss_sl_6h)
     // loss_sl_pending gets a pass here — it goes through to the TA gate for elevated-score eval.
-    const _rblk = reentryBlock.get(addr);
+    const _rblk = _pm ? null : reentryBlock.get(addr);
     if (_rblk && nowTs < _rblk.unblockAt && _rblk.reason !== 'loss_sl_pending') {
       if (diagnosticMode) {
         const minsLeft = Math.ceil((_rblk.unblockAt - nowTs) / 60000);
@@ -10226,7 +10330,7 @@ async function scanForEntries() {
       // Base: MIN_SCORE | On 1 platform: −4 | On 2+ platforms: −8 (always relative to base)
       const addrLower  = (result.addr || '').toLowerCase();
       const trendCount = scanTrendingMap.get(addrLower) || 0;
-      const effectiveThreshold = trendCount >= 2
+      const effectiveThreshold = _pm ? 0 : trendCount >= 2
         ? Math.max(30, scoreThreshold - 8)
         : trendCount === 1
         ? Math.max(34, scoreThreshold - 4)
@@ -10237,7 +10341,7 @@ async function scanForEntries() {
       // Only run when the coin is within striking distance (base score ≥ threshold - 20).
       // Virtual candles (PS/SC/AM <6h): instant in-memory — no API call.
       // GeckoTerminal fetch (BB/OR/AM ≥6h): async, 60-s cached to avoid repeat calls.
-      if (result.score >= effectiveThreshold - 20) {
+      if (!_pm && result.score >= effectiveThreshold - 20) {
         const taBonus = await computeTAScore(result);
         if (taBonus > 0) {
           result.score    = Math.min(result.score + taBonus, 120); // allow up to 120 with TA bonus
@@ -10274,7 +10378,7 @@ async function scanForEntries() {
         // Coins with an active loss_sl_pending block must rescore at originalScore+1.
         // Coins that pass are cleared and allowed to re-enter; those that fail stay
         // blocked until the 15-min window expires, then the cleanup upgrades to 6h.
-        const _pendingBlk = reentryBlock.get(result.addr);
+        const _pendingBlk = _pm ? null : reentryBlock.get(result.addr);
         if (_pendingBlk && _pendingBlk.reason === 'loss_sl_pending') {
           if (taState.totalScore >= _pendingBlk.requiredTAScore) {
             reentryBlock.delete(result.addr);
@@ -10291,7 +10395,7 @@ async function scanForEntries() {
         // PS (Pump Spec, id=4): requires totalScore ≥ 6 — weak trend filter.
         // AM gate (was ≥7) and age-weighted gate removed Dec-2 — EPS/TA signals
         // will govern those entries instead; data collection continues.
-        if (result.strategy.id === 4 && taState.totalScore < 6) {
+        if (!_pm && result.strategy.id === 4 && taState.totalScore < 6) {
           console.log(`[PS-GATE] ❌ ${result.symbol} TA score ${taState.totalScore}/6 required for PS — skipped`);
           gateStats.hhhl++;
           continue;
@@ -10303,7 +10407,7 @@ async function scanForEntries() {
         // SAR flip), entering now means buying into an already-reversing move.
         // Correlation defense is excluded at entry (no position exists yet).
         // We pass an empty array for allPositions to skip that signal naturally.
-        {
+        if (!_pm) {   // Dec-14: pure mode uses ONLY the new EPS (checked in the pure gate below); the old gate could fall back to the old EPS
           const _epsEntryStub  = { addr: result.addr, symbol: result.symbol, entryTime: null, ageMinutes: result.ageMinutes || 0 };
           const _epsEntryScore = computeExitPressureScore(_epsEntryStub, result.price || 0, []);
           const _epsModelNow   = _lastEpsModel;
@@ -10344,6 +10448,7 @@ async function scanForEntries() {
             continue;
           }
           pureStats.entryPassed++;
+          nsEntryEps.set(result.addr, { stage: _pe.eps, raw: _pe.epsRaw, model: 'new', t: Date.now() });
           pureEntrySnap.set(result.addr, { ta: _pe.ta, cats: _pe.cats, eps: _pe.eps, epsRaw: _pe.epsRaw, t: Date.now() });
           console.log(`[PURE-GATE] ✅ ${result.symbol} TA=${_pe.ta} ${JSON.stringify(_pe.cats)} EPS=${_pe.eps}/${_pe.epsRaw}`);
         }
@@ -10420,6 +10525,7 @@ async function scanForEntries() {
   // (all last 3 price points dropping). Trending, rebounding, stable, or new coins
   // all pass. High-confidence signals (score ≥ 85) always pass regardless.
   const qualityMatches = lockedMatches.filter(coin => {
+    if (_pm) return true;   // Dec-14: price-quality gate set aside in pure mode
     if (coin.score >= 85) return true; // always pass high-confidence signals
     if (isDeclining(coin.addr)) {
       console.log(`[QUALITY] ❌ ${coin.symbol} — ${priceQualityLabel(coin.addr)}, skipped`);
@@ -10488,7 +10594,7 @@ async function scanForEntries() {
     if (usedThisScan.has(coin.addr)) continue;
     // Entry cooldown: only blocks when NOT paused (paused path uses its own cooldown)
     const last = alertCooldown.get(coin.addr) || 0;
-    if (!autoEntryPaused && Date.now() - last < 30 * 60 * 1000) continue;
+    if (!_pm && !autoEntryPaused && Date.now() - last < 30 * 60 * 1000) continue;
     // Manual-mode window gate: max MANUAL_MAX_ALERTS per MANUAL_WINDOW_MS; resets after window expires
     if (autoEntryPaused) {
       const ms = manualAlertState.get(coin.addr);
@@ -10499,7 +10605,7 @@ async function scanForEntries() {
       }
     }
     // Check slot still available (may have been filled earlier in this loop) — bypassed in diagnostic mode
-    if (!diagnosticMode && slotCount[coin.strategy.id] >= coin.strategy.maxSlots) continue;
+    if (!_pm && !diagnosticMode && slotCount[coin.strategy.id] >= coin.strategy.maxSlots) continue;
 
     // ── Tiered entry gate (age + transaction rate by position size) ───────────
     // Uses the actual dynamic size (liq × 1% × MC multiplier, capped at ceiling)
@@ -10529,7 +10635,7 @@ async function scanForEntries() {
         if (_age < 20) _tierBlock = `age ${_age.toFixed(1)}min < 20 (tier $50+)`;
       }
 
-      if (_tierBlock && !diagnosticMode && !globalGatesBypass && !tierGateBypass) {
+      if (_tierBlock && !_pm && !diagnosticMode && !globalGatesBypass && !tierGateBypass) {
         console.log(`[TIER-GATE] BLOCKED ${coin.symbol} — ${_tierBlock} (dynSize=$${_sz.toFixed(2)} ceiling=$${_entryCeiling})`);
         usedThisScan.add(coin.addr);
         continue;
@@ -10540,7 +10646,7 @@ async function scanForEntries() {
     // If the bot has seen this coin ≥5 times AND its current price is in the top
     // 20% of the observed price range, the coin is ranging — we're about to buy
     // the top of a spike that will retrace.  Skip and wait for a lower entry.
-    if (coin.strategy.id === 1 || coin.strategy.id === 2) {
+    if (!_pm && (coin.strategy.id === 1 || coin.strategy.id === 2)) {
       const hist = priceHistory.get(coin.addr) || [];
       if (hist.length >= 5) {
         const prices  = hist.map(h => h.price);
@@ -10563,7 +10669,7 @@ async function scanForEntries() {
     //   within 15 min AND price > SL exit price (quick recovery / wick), OR
     //   after  15 min AND h1 > +2% (upward structure confirmed)
     // Nov-29: bypass-proof — globalGatesBypass no longer skips this gate.
-    if (!diagnosticMode && !coin._momentumReentry) {
+    if (!_pm && !diagnosticMode && !coin._momentumReentry) {
       if (!checkSLReentryCooldown(coin)) {
         const rec     = slReentryCooldown.get(coin.addr);
         const elapsed = rec ? Date.now() - rec.exitTime : 0;
@@ -10691,7 +10797,7 @@ async function scanForEntries() {
     // MACD removed as hard gate — soft signal only via TA scoring.
     // Manipulation spike check (gate.pass) runs only when globalGatesBypass is off.
     // Fails open on API errors (checkEntryGate returns pass:true on throw).
-    if (coin.pairAddress) {
+    if (coin.pairAddress && !_pm) {   // Dec-14: RSI/manipulation entry gate set aside in pure mode (TA scoring + EPS cover it)
       const gate = await checkEntryGate(coin.pairAddress, coin.ageMinutes || 60, coin.addr);
       // Store RSI snapshot for entry Telegram message (always, even on block)
       coin._entryRSI     = gate.rsi;
@@ -10708,6 +10814,20 @@ async function scanForEntries() {
       }
     }
 
+    // Dec-14 PURE: spec "stale data blocks entry" — re-read the pool right before buying (the candidate cache can be minutes old).
+    if (_pm) {
+      const _fr = await pureFreshPair(coin);
+      if (!_fr) { pureRej(pureStats.entryRejects, 'stale_data'); console.log(`[PURE-GATE] ❌ ${coin.symbol} no fresh pool data right before entry`); enteredToday.delete(coin.addr); continue; }
+      coin.price = _fr.price; coin.liq = _fr.liq; coin.mcap = _fr.mcap || coin.mcap; coin.m5Ch = _fr.m5Ch;
+      if (_fr.pairAddress) coin.pairAddress = _fr.pairAddress;
+      if (pureIsPaper() && coin.liq < pureMinLiq(coin.ageMinutes || 0)) { pureRej(pureStats.entryRejects, 'liq_fresh'); console.log(`[PURE-GATE] ❌ ${coin.symbol} liquidity $${coin.liq.toFixed(0)} below spec minimum on fresh data`); enteredToday.delete(coin.addr); continue; }
+      const _snapC = pureEntrySnap.get(coin.addr);
+      if (_snapC) {
+        const _sz = Math.max(POS_FLOOR, coin.liq * pureSizePct(_snapC.cats) / 100);
+        _snapC.rt = +pureRoundTripPct(_sz, coin.liq).toFixed(2);   // logged, NOT enforced (see DECISIONS.md: conflicts with 1–2% sizing)
+        console.log(`[PURE-COST] ${coin.symbol} est. round trip ${_snapC.rt}% at $${_sz.toFixed(0)} (spec ${PURE.PROFILE.name} cap ${PURE.PROFILE.RT_COST_MAX_PCT}% — not enforced)`);
+      }
+    }
     const pos = await enterPosition(coin);
     if (!pos) {
       enteredToday.delete(coin.addr); // no position created — release the reservation
@@ -10745,8 +10865,9 @@ async function scanForEntries() {
       `📊 Buy%: ${coin.buyPct.toFixed(0)}% | Liq: $${(coin.liq/1000).toFixed(0)}k\n` +
       `📈 Age: ${ageLabel} | m5: ${coin.m5Ch>0?'+':''}${coin.m5Ch.toFixed(1)}% | h1: ${coin.ch1!=null?(coin.ch1>0?'+':'')+coin.ch1.toFixed(1)+'%':'<1h'}\n` +
       `🧠 RSI@entry: ${coin._entryRSI ?? '—'} | MACD: ${coin._entryMACDDir ?? '—'} | ${getLiqBucket(coin.liq||0)} liq | ${getAgeBucket(coin.ageMinutes||0)}\n\n` +
-      tpInfo +
-      `🛑 SL: $${fmtPrice(pos.sl)} | Trail: ${pos.trailPct}% → floors at 5%\n\n` +
+      (pos.pure
+        ? `🧪 *Pure mode* · TA ${pos.pureInfo?.ta ?? '?'} · EPS stage ${pos.pureInfo?.eps ?? '?'} (raw ${pos.pureInfo?.epsRaw ?? '?'})\n🛑 Initial stop: $${fmtPrice(pos.sl)} (${((1 - pos.sl / pos.entryPrice) * 100).toFixed(1)}% below) · then the spec stop ratchets with EPS stage\n💸 Est. round-trip cost ${pos.pureInfo?.rtCostPct ?? '?'}% (spec cap ${PURE.PROFILE.RT_COST_MAX_PCT}%, not enforced)\n\n`
+        : tpInfo + `🛑 SL: $${fmtPrice(pos.sl)} | Trail: ${pos.trailPct}% → floors at 5%\n\n`) +
       `\`${coin.addr}\`\n🔗 [Chart](${coin.dexUrl})`
     );
     console.log(`[BOT] Entered ${coin.symbol} via ${s.label} at $${coin.price}`);
@@ -11018,7 +11139,7 @@ async function main() {
   await sendTelegram(
     `✅ *MemeScan PRO — 4-STRATEGY BOT LIVE*\n\n` +
     `${slotLines}\n\n` +
-    `💰 Dynamic sizing (liq × 1%, $10–$${POSITION_SIZE} cap) · 🛑 Daily limit: 30%\n` +
+    `💰 Sizing: pure trades ${PURE.SIZE.MIN_PCT}–${PURE.SIZE.MAX_PCT}% of liquidity (no cap) · other entries liq × 1% (max $${POSITION_SIZE}) · 🛑 Daily limit: 30%\n` +
     `🎛 Mode: *${startMode}*\n` +
     `🧪 Pure mode: *${pureModeEnabled ? 'ON' : 'OFF'}* (/purenew)\n` +
     `🧮 Scoring: *${newScoreEnabled ? `NEW TA≥${NS_TA_ENTRY_MIN} · EPS stage≤${NS_EPS_ENTRY_MAX_STAGE}` : 'OLD'}* (/newta)\n` +
