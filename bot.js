@@ -2246,10 +2246,12 @@ async function _enterPositionInner(coin, overrides = {}) {
   const entrySLPct  = tierCfg.entrySLPct;  // 50/40/30 for Tier 1/2/3
 
   let swingSL = null, skipEntry = false, lowerLowDetected = false;
+  // Dec-14: pure trades skip the old swing-range / lower-low entry vetoes (the spec gate already judged the entry)
+  const _pureNow = !!(pureModeEnabled && !overrides.isManual && !overrides.isTracked && !overrides.isMoonBag && !overrides.isReinvest && pureEntrySnap.get(coin.addr)?.t > Date.now() - 120000);
   if (diagnosticMode) {
     // Diagnostic mode: SL from entry based on tier (50/40/30%)
     swingSL = effectiveEntry * (1 - entrySLPct / 100);
-  } else if (overrides.sl == null) {
+  } else if (overrides.sl == null && !_pureNow) {
     const swingResult = await analyzeSwingData(coin.pairAddress, coin.ageMinutes, effectiveEntry, isGroupA);
     skipEntry        = swingResult.skipEntry;      // skip if price at top of recent range
     lowerLowDetected = swingResult.lowerLow;       // skip if downtrend (lower-low detected)
@@ -2286,7 +2288,25 @@ async function _enterPositionInner(coin, overrides = {}) {
     }
   }
 
-  const slFloor        = swingSL ?? fixedFloor;
+  let slFloor          = swingSL ?? fixedFloor;
+  // Dec-14 PURE MODE: initial stop = spec DYNAMIC4 stage-0 stop at entry (F=1): distance = clip(4 x ATR%, 8, 25)% below entry.
+  // Replaces the old "1-3% ATR stop or 30% fallback" for pure trades only.
+  let _pureInitD = null;
+  if (pureModeEnabled && overrides.sl == null && !overrides.isManual && !overrides.isTracked && !overrides.isMoonBag && !overrides.isReinvest
+      && pureEntrySnap.get(coin.addr)?.t > Date.now() - 120000) {
+    const _A = coinSwingState.get(coin.addr)?.atr;
+    const _px = coin.price || effectiveEntry;
+    const _atrP = (_A && _px > 0) ? 100 * _A / _px : null;
+    if (_atrP !== null) {
+      _pureInitD = Math.min(PURE.STOP.caps[0], Math.max(PURE.STOP.floors[0], _atrP * PURE.STOP.mult[0]));
+      slFloor = effectiveEntry * (1 - _pureInitD / 100);
+      console.log(`[PURE-SL] ${coin.symbol} initial stop ${_pureInitD.toFixed(2)}% below entry (ATR ${_atrP.toFixed(2)}% x ${PURE.STOP.mult[0]}, bounds ${PURE.STOP.floors[0]}-${PURE.STOP.caps[0]}%)`);
+    } else {
+      slFloor = effectiveEntry * (1 - PURE.STOP.floors[0] / 100);   // no ATR available → the spec's minimum distance
+      _pureInitD = PURE.STOP.floors[0];
+      console.log(`[PURE-SL] ${coin.symbol} no ATR — initial stop at spec minimum ${PURE.STOP.floors[0]}%`);
+    }
+  }
   const initialSLPrice = slFloor;
 
   const pos = {
@@ -5005,6 +5025,7 @@ function pureEvalEntry(addr, ageMinutes, minTa = PURE.TA_MIN) {
   if (stage === null || stage === undefined) return { ok: false, why: 'nodata_eps', ta: ta.taInternal, cats };
   const raw = nsEpsDetail.get('c:' + addr)?.smoothed ?? null;
   if (stage > PURE.EPS_MAX_STAGE || (raw !== null && raw >= PURE.EPS_RAW_MAX)) return { ok: false, why: 'eps', ta: ta.taInternal, cats, eps: stage, epsRaw: raw };
+  coinSwingState.set(addr, { ...ta, updatedAt: Date.now() });   // entry code reads ATR / model from here
   return { ok: true, ta: ta.taInternal, cats, parts: ta.details?.parts || null, eps: stage, epsRaw: raw };
 }
 
