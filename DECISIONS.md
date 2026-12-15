@@ -68,6 +68,7 @@ Security rule (owner): private keys and API keys only as Fly secrets; never in F
 18. **Paper balance $5,000** is a display/start-balance figure only. Sizes follow liquidity, and total open size can exceed it; it is not enforced.
 19. **Real mode** (not active): keeps the old sizing and old gates until the owner switches it, then everything from the spec moves over together.
 20. **Price history compaction (Dec-15, bug fix, no trading rule):** the last 300 snapshots (~60 min) stay in full; older ones are squeezed into 1-min buckets (5-min after 6 h) keeping first/low/high/last, so candles of every size rebuild exactly. Cap 3,000 points per coin; coins silent for 6 h are dropped from memory. Fixes coins older than ~1 h being unscorable ("nodata") for entry and re-entry.
+21. **Restart persistence (Dec-15, owner decision):** candle history of scored/open/watched coins is saved to Firestore (`ta_history`, every 10 min and on shutdown) and reloaded if its last point is <= 15 min old. The re-entry watch list, loss streaks and suspended-for-today coins are saved to `paper_config/pure_state` (every 60 s when changed, and on shutdown). 3-bar confirmation counters restart from zero after a restart; cooldown uses the real exit time. Also: SIGTERM/SIGINT now run the shutdown save on every deploy (the old handler existed only in the fatal-error path).
 
 ## D. Spec items not implemented (so far)
 

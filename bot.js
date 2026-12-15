@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure4';
+const BUILD_TAG = 'dec2base-pure5';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -4972,6 +4972,7 @@ function nsEpsStep(key, raw, now) {
 function computeTATrendScoreNew(addr, ageMinutes) {
   const FAIL = (reason, extra = {}) => ({ directionScore: 0, strengthScore: 0, totalScore: 0, canEnter: false,
     entryMode: reason, atr: null, details: { reason }, taInternal: 0, scoreModel: 'new', ...extra });
+  _phScored.set(addr, Date.now());
   const c = nsBuildCandles(addr, getCandleMs(ageMinutes));
   if (c.length < NS_MIN_CANDLES_TA) return FAIL('noHistory', { details: { reason: `noHistory ${c.length}/${NS_MIN_CANDLES_TA}`, candles: c.length } });
   const F = nsFeatures(c);
@@ -5132,6 +5133,7 @@ function pureStopCalc(pos, price, stage) {
   const stg = Math.max(0, Math.min(4, stage | 0));
   let age = pos.ageMinutes || 0;
   if (pos.enteredAt) age += (Date.now() - new Date(pos.enteredAt).getTime()) / 60000;
+  _phScored.set(pos.address, Date.now());
   const c = nsBuildCandles(pos.address, getCandleMs(age));
   if (c.length < 8) return null;
   const F0 = nsFeatures(c);
@@ -7490,6 +7492,92 @@ function recordPriceHistory(addr, price, score, vol = 0, buys = 0, sells = 0, li
     const lim = Date.now() - PRICE_HIST_STALE_MS;
     for (const [a, h] of priceHistory) if (!h.length || h[h.length - 1].ts < lim) priceHistory.delete(a);
   }
+}
+
+// ── Dec-15: candle history survives restarts ─────────────────────────────────
+// Coins the TA actually scored (plus open positions and re-entry watches) are saved to Firestore (collection ta_history, one doc per coin,
+// points as a JSON string) every 10 min and again on shutdown. On start-up the saved history is loaded back if it is fresh enough.
+// A gap between the last saved point and the restart makes the candle series jump, so history older than PH_LOAD_MAX_GAP_MS is not used.
+const _phScored = new Map();               // addr → last time the TA / stop scored this coin
+const _phSaved  = new Map();               // addr → ts of the last point already saved
+const PH_COLL = 'ta_history', PH_SAVE_MS = 10 * 60_000, PH_SAVE_MAX_COINS = 30, PH_SAVE_MIN_PTS = 60;
+const PH_SCORED_WINDOW_MS = 30 * 60_000, PH_LOAD_MAX_GAP_MS = 15 * 60_000, PH_DOC_MAX_CHARS = 900_000;
+let _phSaving = false;
+async function saveHistoryToFirestore(reason = 'timer') {
+  if (!db || _phSaving) return 0;
+  _phSaving = true;
+  try {
+    const now = Date.now();
+    const want = new Set([...pureReentryWatch.keys()]);
+    for (const [a, t] of [..._phScored.entries()].sort((x, y) => y[1] - x[1])) {
+      if (now - t > PH_SCORED_WINDOW_MS) break;
+      want.add(a); if (want.size >= PH_SAVE_MAX_COINS) break;
+    }
+    let n = 0; const jobs = [];
+    for (const a of want) {
+      const h = priceHistory.get(a);
+      if (!h || h.length < PH_SAVE_MIN_PTS) continue;
+      const lastTs = h[h.length - 1].ts;
+      if (_phSaved.get(a) === lastTs) continue;                       // nothing new since the last save
+      let pts = h.map(x => [x.ts, x.price, Math.round((x.vol || 0) * 100) / 100, x.buys || 0, x.sells || 0, Math.round(x.liq || 0)]);
+      let str = JSON.stringify(pts);
+      while (str.length > PH_DOC_MAX_CHARS) { pts = pts.slice(Math.floor(pts.length / 4)); str = JSON.stringify(pts); }
+      jobs.push(db.collection(PH_COLL).doc(a).set({ addr: a, savedAt: now, n: pts.length, data: str }).then(() => { _phSaved.set(a, lastTs); n++; }));
+    }
+    await Promise.all(jobs);
+    if (n) console.log(`[HIST-SAVE] ${reason}: saved ${n} coin histories`);
+    return n;
+  } catch (e) { console.log(`[HIST-SAVE] error: ${e.message}`); return 0; }
+  finally { _phSaving = false; }
+}
+// Re-entry watch list + loss streaks + suspended-for-the-day coins (paper_config/pure_state). Saved when changed (checked every 60 s) and on shutdown.
+// Confirmation counters (okBars) are not kept: after a restart every watched coin must confirm again; cooldown uses wall-clock exitTime so it carries over.
+let _pureStateSaved = '';
+async function savePureState(reason = 'timer') {
+  if (!db) return;
+  try {
+    const watch = [...pureReentryWatch.entries()].map(([a, w]) => [a, { ...w, okBars: [] }]);
+    const payload = JSON.stringify({ watch, streaks: [...pureLossStreak.entries()], suspended: [...pureSuspended.entries()] });
+    if (payload === _pureStateSaved) return;
+    await db.collection('paper_config').doc('pure_state').set({ savedAt: Date.now(), data: payload });
+    _pureStateSaved = payload;
+    if (reason !== 'timer') console.log(`[PURE-STATE] ${reason}: saved ${watch.length} watched coins`);
+  } catch (e) { console.log(`[PURE-STATE] save error: ${e.message}`); }
+}
+async function loadPureState() {
+  if (!db) return;
+  try {
+    const doc = await db.collection('paper_config').doc('pure_state').get();
+    if (!doc.exists) { console.log('[PURE-STATE] nothing saved yet'); return; }
+    const x = JSON.parse(doc.data().data || '{}');
+    const day = pureDay();
+    for (const [a, w] of (x.watch || [])) pureReentryWatch.set(a, { ...w, okBars: [] });
+    for (const [a, v] of (x.streaks || [])) if (v && v.day === day) pureLossStreak.set(a, v);
+    for (const [a, d] of (x.suspended || [])) if (d === day) pureSuspended.set(a, d);
+    _pureStateSaved = JSON.stringify({ watch: [...pureReentryWatch.entries()].map(([a, w]) => [a, { ...w, okBars: [] }]), streaks: [...pureLossStreak.entries()], suspended: [...pureSuspended.entries()] });
+    console.log(`[PURE-STATE] restored ${pureReentryWatch.size} watched coins, ${pureLossStreak.size} loss streaks, ${pureSuspended.size} suspended today`);
+  } catch (e) { console.log(`[PURE-STATE] load error: ${e.message}`); }
+}
+async function loadHistoryFromFirestore() {
+  if (!db) return;
+  try {
+    const snap = await db.collection(PH_COLL).get();
+    const now = Date.now();
+    let loaded = 0, stale = 0, pts = 0;
+    for (const d of snap.docs) {
+      const x = d.data() || {};
+      try {
+        if (!x.data || now - (x.savedAt || 0) > PRICE_HIST_STALE_MS) { await d.ref.delete(); stale++; continue; }
+        const arr = JSON.parse(x.data);
+        if (!Array.isArray(arr) || !arr.length) { await d.ref.delete(); stale++; continue; }
+        const lastTs = arr[arr.length - 1][0];
+        if (now - lastTs > PH_LOAD_MAX_GAP_MS) { stale++; continue; }   // too old: a gap would distort the candles (kept until 6 h, then deleted)
+        const hist = arr.map(r => ({ ts: r[0], price: r[1], score: 0, vol: r[2] || 0, buys: r[3] || 0, sells: r[4] || 0, liq: r[5] || 0 }));
+        if (!priceHistory.has(d.id)) { priceHistory.set(d.id, hist); _phSaved.set(d.id, lastTs); loaded++; pts += hist.length; }
+      } catch (_e) { /* skip bad doc */ }
+    }
+    console.log(`[HIST-LOAD] restored ${loaded} coin histories (${pts} points); ${stale} too old/removed; gap limit ${PH_LOAD_MAX_GAP_MS / 60000} min`);
+  } catch (e) { console.log(`[HIST-LOAD] error: ${e.message}`); }
 }
 
 // True = last N prices consistently rising (momentum confirmed)
@@ -11157,6 +11245,11 @@ async function main() {
     console.warn('[BOT] Could not restore today\'s history:', e.message);
   }
 
+  await loadHistoryFromFirestore();                      // Dec-15: candle history from before the restart
+  await loadPureState();                                 // Dec-15: re-entry watch list, loss streaks, suspended coins
+  setInterval(() => { saveHistoryToFirestore('timer').catch(() => {}); }, PH_SAVE_MS);
+  setInterval(() => { savePureState('timer').catch(() => {}); }, 60_000);
+
   if (globalGatesBypass || lpLockBypass || !strategyFiltersActive) {
     const active = [
       globalGatesBypass      ? '⚠️ Global gates: BYPASSED' : null,
@@ -11232,6 +11325,16 @@ main().catch(e => {
     process.on(_sig, () => { flushAllPosWrites().catch(() => {}).finally(() => process.exit(0)); setTimeout(() => process.exit(0), 4000).unref(); });
   }
 });
+
+// Dec-15: Fly sends SIGTERM on every deploy. Save candle history and buffered position writes first (the old handler only existed inside the fatal-error path).
+let _shuttingDown = false;
+for (const _sig of ['SIGTERM', 'SIGINT']) {
+  process.on(_sig, () => {
+    if (_shuttingDown) return; _shuttingDown = true;
+    Promise.allSettled([saveHistoryToFirestore('shutdown'), savePureState('shutdown'), flushAllPosWrites()]).finally(() => process.exit(0));
+    setTimeout(() => process.exit(0), 4500).unref();
+  });
+}
 
 // ─── HELPERS ──────────────────────────────────────────────────────────────────
 function fmtPrice(p) {
