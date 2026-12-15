@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure6';
+const BUILD_TAG = 'dec2base-pure7';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -4232,14 +4232,18 @@ function detectSwingPoints(candles, lookback = 2) {
  * limit     : up to 1000, default 50
  * Returns array of {ts, open, high, low, close, vol} oldest-first, or [].
  */
-const _ohlcvStats = { tries: 0, ok: 0, empty: 0, r429: 0, err: 0, paused: 0 };
+const _ohlcvStats = { tries: 0, ok: 0, empty: 0, r429: 0, err: 0, paused: 0, throttled: 0, status: {} };
+const OHLCV_MAX_PER_MIN = 20;          // Dec-15: own budget for candle calls (GeckoTerminal free limit is about 30/min)
+const _ohlcvCallTimes = [];
 let _ohlcvPauseUntil = 0;     // Dec-15: set when the free API answers 429 — no calls until then
 async function fetchOHLCV(pairAddress, network, timeframe, aggregate, limit = 50) {
   if (!pairAddress) return [];
   _ohlcvStats.tries++;
   try {
-    const path = `/api/v3/onchain/networks/${network}/pools/${pairAddress}/ohlcv/${timeframe}?aggregate=${aggregate}&limit=${limit}`;
-    const r = await httpGet('api.coingecko.com', path);
+    // Dec-15: moved from api.coingecko.com (shared with the trending / new-pool lists; 0 of 157 calls succeeded) to the public GeckoTerminal API
+    const path = `/api/v2/networks/${network}/pools/${pairAddress}/ohlcv/${timeframe}?aggregate=${aggregate}&limit=${limit}&currency=usd`;
+    const r = await httpGet('api.geckoterminal.com', path);
+    _ohlcvStats.status[r.status] = (_ohlcvStats.status[r.status] || 0) + 1;
     if (r.status === 429) { _ohlcvStats.r429++; _ohlcvPauseUntil = Date.now() + 45_000; return []; }
     if (r.status !== 200) { _ohlcvStats.err++; return []; }
     const d    = JSON.parse(r.body);
@@ -5350,6 +5354,9 @@ async function seedHistoryFromOHLCV(result) {
     const prev = _ohlcvSeeded.get(addr);                     // { next, fails } (or an old-style timestamp)
     if (prev && typeof prev === 'object' && Date.now() < prev.next) return have;
     if (Date.now() < _ohlcvPauseUntil) { _ohlcvStats.paused++; return have; }
+    { const _t = Date.now(); while (_ohlcvCallTimes.length && _t - _ohlcvCallTimes[0] > 60_000) _ohlcvCallTimes.shift();
+      if (_ohlcvCallTimes.length >= OHLCV_MAX_PER_MIN) { _ohlcvStats.throttled++; return have; }   // budget used: first coins in the scan order get it
+      _ohlcvCallTimes.push(_t); }
     const _fails = (prev && typeof prev === 'object') ? prev.fails : 0;
     _ohlcvSeeded.set(addr, { next: Date.now() + Math.min(600_000, 60_000 * Math.pow(2, _fails)), fails: _fails + 1 });
     const [tf, agg, lim] = age < 60 ? ['minute', 1, 60] : age < 360 ? ['minute', 5, 72] : age < 1440 ? ['minute', 15, 96] : ['hour', 1, 72];
@@ -6890,7 +6897,8 @@ async function pollTelegramCommands() {
             `_Since restart (${hrs}h):_\n` +
             `Evaluated: *${ev}* · too little history: *${nsStats.noHistory}* · scored: *${scored}*\n` +
             `Distinct coins: *${nsStats.coins.size}* · still without enough history now: *${nsStats.noHistCoins.size}*\n` +
-            `Candle backfill (GeckoTerminal): tries ${_ohlcvStats.tries} · ok ${_ohlcvStats.ok} · empty ${_ohlcvStats.empty} · rate-limited ${_ohlcvStats.r429} · errors ${_ohlcvStats.err} · skipped while paused ${_ohlcvStats.paused}\n` +
+            `Candle backfill (GeckoTerminal public API): tries ${_ohlcvStats.tries} · ok ${_ohlcvStats.ok} · empty ${_ohlcvStats.empty} · rate-limited ${_ohlcvStats.r429} · errors ${_ohlcvStats.err} · paused ${_ohlcvStats.paused} · over budget ${_ohlcvStats.throttled}\n` +
+            `Backfill HTTP status codes: ${Object.keys(_ohlcvStats.status).length ? Object.entries(_ohlcvStats.status).map(([k, v]) => `${k}×${v}`).join(' · ') : 'none yet'}\n` +
             `TA bands — <40: ${b.lt40} · 40–49: ${b.b40} · 50–59: ${b.b50} · 60–64: ${b.b60} · *65–69: ${b.b65} · 70–79: ${b.b70} · 80+: ${b.b80}*\n` +
             `Blocked by EPS stage: ${nsStats.epsBlocked} · duplicate entries blocked: ${nsStats.dupBlocked}\n\n` +
             `Use \`/newta on\` or \`/newta off\` to switch. /epsdebug shows live scores on open positions.`
