@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure7';
+const BUILD_TAG = 'dec2base-pure8';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -5050,6 +5050,22 @@ const pureEntrySnap = new Map();     // addr → { ta, cats, eps, epsRaw, rqs?, 
 const pureReentryWatch = new Map();  // addr → watch state (see pureRegisterExit)
 const pureLossStreak = new Map();    // addr → { n, day }
 const pureSuspended = new Map();     // addr → day string (3 losing cycles → no more re-entries that day)
+// Dec-15 diagnostics (no rule): how each category floor does ON ITS OWN, so the order of checks does not hide the binding one.
+const pureDiag = { n: 0, pass: { D: 0, M: 0, S: 0, B: 0, T: 0 }, all5: 0, sum: { D: 0, M: 0, S: 0, B: 0, T: 0 }, bHist: [0, 0, 0, 0, 0, 0], bParts: { bvi: 0, cvd: 0, bacc: 0 }, bMax: 0, mParts: { roc: 0, acc: 0, rsi: 0, macd: 0 }, top: new Map() };
+function pureDiagRecord(addr, ta) {
+  try {
+    const c = ta.taCats || {}, p = ta.details?.parts || {};
+    if (c.D === undefined) return;
+    const d = pureDiag; d.n++;
+    for (const k of ['D', 'M', 'S', 'B', 'T']) { d.sum[k] += c[k] || 0; if ((c[k] || 0) >= PURE.FLOORS[k]) d.pass[k]++; }
+    if (['D', 'M', 'S', 'B', 'T'].every(k => (c[k] || 0) >= PURE.FLOORS[k])) d.all5++;
+    d.bHist[Math.min(5, Math.floor((c.B || 0) / 2.5))]++;        // 0–2.5, 2.5–5, 5–7.5, 7.5–10, 10–12.5, 12.5+
+    for (const k of ['bvi', 'cvd', 'bacc']) d.bParts[k] += p[k] || 0;
+    for (const k of ['roc', 'acc', 'rsi', 'macd']) d.mParts[k] += p[k] || 0;
+    if ((c.B || 0) > d.bMax) d.bMax = c.B;
+    const prev = d.top.get(addr); if (!prev || (c.B || 0) > prev.B) { d.top.set(addr, { B: c.B || 0, ta: ta.taInternal, M: c.M || 0 }); if (d.top.size > 300) d.top.delete(d.top.keys().next().value); }
+  } catch (_e) {}
+}
 const pureStats = { bands: {}, since: Date.now(), entryChecked: 0, entryPassed: 0, entryRejects: {}, reWatched: 0, reEntered: 0, reExpired: 0,
                     reRejects: {}, reSuspended: 0, lastRqs: [], peakOpen: 0 };
 const pureDay = () => new Date().toISOString().slice(0, 10);
@@ -5085,6 +5101,7 @@ function pureSizePct(cats) {
 function pureEvalEntry(addr, ageMinutes, minTa = PURE.TA_MIN) {
   const ta = computeTATrendScoreNew(addr, ageMinutes);
   if (!ta || (ta.details?.reason || '').startsWith('noHistory')) return { ok: false, why: 'nodata' };
+  pureDiagRecord(addr, ta);
   if (ta.taInternal < minTa) return { ok: false, why: 'ta', ta: ta.taInternal };
   const cats = ta.taCats || {};
   for (const k of Object.keys(PURE.FLOORS)) {
@@ -6869,6 +6886,18 @@ async function pollTelegramCommands() {
             `Exits: initial stop → DYNAMIC4 ratchet (v/a/q/c from the EPS score) · EPS stage 5 exit · rug/liquidity safety nets · daily loss limit 30%. No TP, no old trails, no time limit.\n\n` +
             `_Since restart (${hrs}h):_\n` +
             `Entry checks: *${ps.entryChecked}* · passed: *${ps.entryPassed}* (floor–59: ${ps.bands.b50 || 0} · 60–69: ${ps.bands.b60 || 0} · 70+: ${ps.bands.b70 || 0}) · rejected by: ${rj(ps.entryRejects)}\n` +
+            (() => {
+              const d = pureDiag; if (!d.n) return '';
+              const pc = (x) => Math.round(100 * x / d.n), av = (x, dp = 1) => (x / d.n).toFixed(dp);
+              const top = [...d.top.values()].sort((a, b) => b.B - a.B).slice(0, 3).map(x => `B ${x.B} (TA ${x.ta}, M ${x.M})`).join(' · ');
+              return `\n🔎 *Floor diagnostics* (${d.n} scored evaluations, each floor on its own)\n` +
+                `Pass rate: D≥10 ${pc(d.pass.D)}% · M≥10 ${pc(d.pass.M)}% · S≥6 ${pc(d.pass.S)}% · B≥12.5 ${pc(d.pass.B)}% · T≥10 ${pc(d.pass.T)}% · all five: *${d.all5}*\n` +
+                `Average score: D ${av(d.sum.D)}/20 · M ${av(d.sum.M)}/20 · S ${av(d.sum.S)}/15 · B ${av(d.sum.B)}/25 · T ${av(d.sum.T)}/20\n` +
+                `Buying pressure B spread: 0–2.5: ${d.bHist[0]} · 2.5–5: ${d.bHist[1]} · 5–7.5: ${d.bHist[2]} · 7.5–10: ${d.bHist[3]} · 10–12.5: ${d.bHist[4]} · 12.5+: ${d.bHist[5]} · best ${d.bMax}\n` +
+                `B parts (avg of max): txn-ratio ${av(d.bParts.bvi)}/8 · net flow ${av(d.bParts.cvd)}/7 · acceleration ${av(d.bParts.bacc)}/5 · unique buyers 0/5 (no data)\n` +
+                `M parts (avg of max): roc ${av(d.mParts.roc)}/7 · accel ${av(d.mParts.acc)}/5 · RSI ${av(d.mParts.rsi)}/4 · MACD ${av(d.mParts.macd)}/4\n` +
+                (top ? `Highest B seen per coin: ${top}\n` : '') + '\n';
+            })() +
             `Re-entry watching: *${pureReentryWatch.size}* now · armed ${ps.reWatched} · re-entered ${ps.reEntered} · dropped by cap ${ps.reExpired} · suspended ${ps.reSuspended}\n` +
             `Re-entry blocked by: ${rj(ps.reRejects)}\n` +
             (ps.lastRqs.length ? `Recent RQS: ${ps.lastRqs.slice(-5).map(x => `${x.sym} ${x.rqs}`).join(' · ')}\n` : '') +
