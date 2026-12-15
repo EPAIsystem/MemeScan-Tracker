@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure3';
+const BUILD_TAG = 'dec2base-pure4';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -234,7 +234,13 @@ const hhhlBlacklist  = new Map(); // addr → {blacklistedAt, lastLH} — blocke
 // SC rug detection: 15s rolling price window per live position
 const scPriceWindow = new Map(); // addr → [{price, ts}, ...]
 const scRugSignals  = new Map(); // addr → number of rug signals fired this session
-const PRICE_HIST_MAX    = 300;  // keep last 300 scan snapshots per coin (~75 min at 15s scans; needed for TA indicators)
+const PRICE_HIST_MAX    = 300;  // raw (full-detail) snapshots kept per coin (~60 min at 12s ticks)
+// Dec-15: older snapshots are COMPACTED, not dropped. Each 1-min (older than 6 h: 5-min) bucket keeps its first, lowest, highest and last
+// snapshot, so every candle size (1, 5, 50, 60 min) is rebuilt with exact open/high/low/close and last vol/buys/sells/liq.
+// The new TA needs 22 candles; at 60-min candles that is 22 h of history, which 300 raw snapshots could never hold.
+const PRICE_HIST_TOTAL  = 3000;   // hard ceiling per coin after compaction (memory guard: Fly VM has 512 MB)
+const PRICE_HIST_MINB   = 60_000, PRICE_HIST_MAJB = 5 * 60_000, PRICE_HIST_MAJ_AFTER = 6 * 3600_000;
+const PRICE_HIST_STALE_MS = 6 * 3600_000;   // coins with no new snapshot for 6 h are dropped from memory (open/watched coins are updated every tick)
 const PRICE_HIST_TREND  = 3;    // consecutive rising points = confirmed uptrend
 const PRICE_HIST_REBOUND_PCT = 0.05; // 5% recovery from dip = rebound confirmed
 
@@ -5342,9 +5348,9 @@ async function seedHistoryFromOHLCV(result) {
                   { price: c.close, score: 0, ts: c.ts + 4000, vol: c.vol, buys: 0, sells: 0 });
     }
     if (!seeded.length) return have;
-    priceHistory.set(addr, seeded.concat(existing).slice(-PRICE_HIST_MAX));
+    priceHistory.set(addr, compactPriceHistory(seeded.concat(existing)));   // Dec-15: compact instead of cutting off the seeded candles
     taTrendCache.delete(addr);
-    console.log(`[TA-SEED] ${result.symbol} seeded ${cs.length} ${agg}${tf[0]} candles from OHLCV`);
+    console.log(`[TA-SEED] ${result.symbol} seeded ${cs.length} ${agg}${tf[0]} candles from OHLCV · history now ${(priceHistory.get(addr) || []).length} pts`);
     return buildCandlesFromHistory(addr, getCandleMs(age)).length;
   } catch (e) { return 0; }
 }
@@ -7449,12 +7455,41 @@ async function openSurgeReinvest(pos, exitPrice, totalPnL) {
 }
 
 // ─── PRICE HISTORY HELPERS ────────────────────────────────────────────────────
+// Keeps the newest PRICE_HIST_MAX snapshots untouched; squeezes everything older into per-bucket first/low/high/last points.
+function compactPriceHistory(hist) {
+  const n = hist.length;
+  if (n <= PRICE_HIST_MAX + 100) return hist;
+  const nowTs = hist[n - 1].ts, cut = n - PRICE_HIST_MAX;
+  const out = [];
+  let i = 0;
+  while (i < cut) {
+    const bms = (nowTs - hist[i].ts) > PRICE_HIST_MAJ_AFTER ? PRICE_HIST_MAJB : PRICE_HIST_MINB;
+    const b = Math.floor(hist[i].ts / bms);
+    let j = i;
+    while (j < cut && Math.floor(hist[j].ts / bms) === b) j++;
+    if (j - i <= 4) { for (let k = i; k < j; k++) out.push(hist[k]); }
+    else {
+      let hi = i, lo = i;
+      for (let k = i; k < j; k++) { if (hist[k].price > hist[hi].price) hi = k; if (hist[k].price < hist[lo].price) lo = k; }
+      const keep = [...new Set([i, lo, hi, j - 1])].sort((a, c) => a - c);
+      for (const k of keep) out.push(hist[k]);
+    }
+    i = j;
+  }
+  for (let k = cut; k < n; k++) out.push(hist[k]);
+  return out.length > PRICE_HIST_TOTAL ? out.slice(-PRICE_HIST_TOTAL) : out;
+}
+let _phCalls = 0;
 function recordPriceHistory(addr, price, score, vol = 0, buys = 0, sells = 0, liq = 0) {
   if (!price || price <= 0) return;
-  const hist = priceHistory.get(addr) || [];
+  let hist = priceHistory.get(addr) || [];
   hist.push({ price, score, ts: Date.now(), vol, buys, sells, liq: liq > 0 ? liq : 0 });
-  if (hist.length > PRICE_HIST_MAX) hist.shift();
+  if (hist.length > PRICE_HIST_MAX + 100) hist = compactPriceHistory(hist);
   priceHistory.set(addr, hist);
+  if (++_phCalls % 3000 === 0) {      // memory guard: drop coins that have gone quiet
+    const lim = Date.now() - PRICE_HIST_STALE_MS;
+    for (const [a, h] of priceHistory) if (!h.length || h[h.length - 1].ts < lim) priceHistory.delete(a);
+  }
 }
 
 // True = last N prices consistently rising (momentum confirmed)

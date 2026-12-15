@@ -67,6 +67,7 @@ Security rule (owner): private keys and API keys only as Fly secrets; never in F
 17. **Daily loss limit base:** the first 30 entries of the day set the capital (sum of their sizes). Early in the day this base is small, so one bad trade can reach 30% of it sooner than later in the day. Realised P&L of all trades (manual, old, pure) counts against it.
 18. **Paper balance $5,000** is a display/start-balance figure only. Sizes follow liquidity, and total open size can exceed it; it is not enforced.
 19. **Real mode** (not active): keeps the old sizing and old gates until the owner switches it, then everything from the spec moves over together.
+20. **Price history compaction (Dec-15, bug fix, no trading rule):** the last 300 snapshots (~60 min) stay in full; older ones are squeezed into 1-min buckets (5-min after 6 h) keeping first/low/high/last, so candles of every size rebuild exactly. Cap 3,000 points per coin; coins silent for 6 h are dropped from memory. Fixes coins older than ~1 h being unscorable ("nodata") for entry and re-entry.
 
 ## D. Spec items not implemented (so far)
 
