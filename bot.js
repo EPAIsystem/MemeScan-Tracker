@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure5';
+const BUILD_TAG = 'dec2base-pure6';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -2380,7 +2380,7 @@ async function _enterPositionInner(coin, overrides = {}) {
     taCatsAtEntry:     coinSwingState.get(coin.addr)?.taCats ?? null,
     epsStageAtEntry:   nsEntryEps.get(coin.addr)?.stage ?? null,
     pure:              !!(pureModeEnabled && !overrides.isManual && !overrides.isTracked && !overrides.isMoonBag && !overrides.isReinvest && (pureEntrySnap.get(coin.addr)?.t > Date.now() - 120000)),
-    pureInfo:          (pureModeEnabled && pureEntrySnap.get(coin.addr)?.t > Date.now() - 120000) ? (({ ta, cats, eps, epsRaw, rqs, reentry, streak, rt }) => ({ ta, cats, eps, epsRaw, rqs: rqs ?? null, reentry: !!reentry, streak: streak ?? 0, rtCostPct: rt ?? null }))(pureEntrySnap.get(coin.addr)) : null,
+    pureInfo:          (pureModeEnabled && pureEntrySnap.get(coin.addr)?.t > Date.now() - 120000) ? (({ ta, cats, eps, epsRaw, rqs, reentry, streak, rt }) => ({ ta, band: ta >= 70 ? '70+' : ta >= 60 ? '60-69' : 'floor-59', cats, eps, epsRaw, rqs: rqs ?? null, reentry: !!reentry, streak: streak ?? 0, rtCostPct: rt ?? null }))(pureEntrySnap.get(coin.addr)) : null,
     heliusSec:         heliusSecByAddr.has(coin.addr) ? (({ ok, mintAuth, freezeAuth, program, ext, top1Pct, top10Pct }) => ({ ok, mintAuth, freezeAuth, program, ext, top1Pct, top10Pct }))(heliusSecByAddr.get(coin.addr)) : null,
     // Universal progressive trail state — gap % of ATH gain given back (Phase 3)
     slTrailMode: slTrailMode,            // locked at entry — never changes after ('30' or '50')
@@ -3336,6 +3336,9 @@ async function generateDiagnosticReport(isFinalReport = false) {
         _newRows.push((_row('PURE spec mode (all)', _pureT) || 'PURE: no trades') + ` | net $${net0(_pureT)}`);
         const _pRe = _pureT.filter(t => t.pureInfo?.reentry), _pFirst = _pureT.filter(t => !t.pureInfo?.reentry);
         const r1_ = _row('  pure first entries', _pFirst); if (r1_) _newRows.push(r1_);
+        for (const [bl, bf] of [['  pure TA floor–59', t => t.pureInfo?.ta < 60], ['  pure TA 60–69', t => t.pureInfo?.ta >= 60 && t.pureInfo?.ta < 70], ['  pure TA 70+', t => t.pureInfo?.ta >= 70]]) {
+          const rb_ = _pureT.filter(bf); const rr_ = _row(bl, rb_); if (rr_) _newRows.push(rr_ + ` | net $${net0(rb_)}`);
+        }
         const r2_ = _row('  pure re-entries', _pRe); if (r2_) _newRows.push(r2_);
       }
       if (_newT.length) {
@@ -4229,14 +4232,19 @@ function detectSwingPoints(candles, lookback = 2) {
  * limit     : up to 1000, default 50
  * Returns array of {ts, open, high, low, close, vol} oldest-first, or [].
  */
+const _ohlcvStats = { tries: 0, ok: 0, empty: 0, r429: 0, err: 0, paused: 0 };
+let _ohlcvPauseUntil = 0;     // Dec-15: set when the free API answers 429 — no calls until then
 async function fetchOHLCV(pairAddress, network, timeframe, aggregate, limit = 50) {
   if (!pairAddress) return [];
+  _ohlcvStats.tries++;
   try {
     const path = `/api/v3/onchain/networks/${network}/pools/${pairAddress}/ohlcv/${timeframe}?aggregate=${aggregate}&limit=${limit}`;
     const r = await httpGet('api.coingecko.com', path);
-    if (r.status !== 200) return [];
+    if (r.status === 429) { _ohlcvStats.r429++; _ohlcvPauseUntil = Date.now() + 45_000; return []; }
+    if (r.status !== 200) { _ohlcvStats.err++; return []; }
     const d    = JSON.parse(r.body);
     const list = d?.data?.attributes?.ohlcv_list || [];
+    if (list.length) _ohlcvStats.ok++; else _ohlcvStats.empty++;
     // API returns newest-first → reverse to oldest-first for indicator maths
     return list.slice().reverse().map(c => ({
       ts:    (c[0] || 0) * 1000,
@@ -4247,6 +4255,7 @@ async function fetchOHLCV(pairAddress, network, timeframe, aggregate, limit = 50
       vol:   parseFloat(c[5]) || 0,
     })).filter(c => c.close > 0);
   } catch(e) {
+    _ohlcvStats.err++;
     return [];
   }
 }
@@ -5018,7 +5027,9 @@ function nsForgetPosition(id) { nsEpsState.delete('p:' + id); nsEpsCache.delete(
 // ═══════════════════════════════════════════════════════════════════════════════
 let pureModeEnabled = true;
 const PURE = {
-  TA_MIN: 70, FLOORS: { D: 10, M: 10, S: 6, B: 12.5, T: 10 }, EPS_MAX_STAGE: 1, EPS_RAW_MAX: 20,
+  // Dec-15 (Manny): first entries are scored from the MINIMUM FLOOR — no separate TA bar. TA_MIN = D+M+S+B+T floors = 48.5, so the five category floors decide.
+  // Every trade is tagged with its entry TA band (floor–59 / 60–69 / 70+) so the spec bar (70) can be judged separately. Re-entry keeps TA >= 70 (RE_TA_MIN).
+  TA_MIN: 48.5, RE_TA_MIN: 70, FLOORS: { D: 10, M: 10, S: 6, B: 12.5, T: 10 }, EPS_MAX_STAGE: 1, EPS_RAW_MAX: 20,
   STOP: { mult: [4, 3.5, 3, 2, 1], floors: [8, 6, 4, 2.5, 1], caps: [25, 20, 15, 10, 5], w: { v: 0.5, a: 0.75, q: 0.5, c: 0.25 }, VEL: 8, ACC: 3 },
   // Registry DYNAMICS.* — computed from the EPS score (smoothed), NOT from price. BAR_MS = one execution bar (my gap-fill: 5 s, the same
   // step the EPS smoothing already assumes). VLAG/ALAG = DYNAMICS.VELOCITY.LAG / ACCELERATION.LAG; DUR = DYNAMICS.DURATION.BARS per stage;
@@ -5035,7 +5046,7 @@ const pureEntrySnap = new Map();     // addr → { ta, cats, eps, epsRaw, rqs?, 
 const pureReentryWatch = new Map();  // addr → watch state (see pureRegisterExit)
 const pureLossStreak = new Map();    // addr → { n, day }
 const pureSuspended = new Map();     // addr → day string (3 losing cycles → no more re-entries that day)
-const pureStats = { since: Date.now(), entryChecked: 0, entryPassed: 0, entryRejects: {}, reWatched: 0, reEntered: 0, reExpired: 0,
+const pureStats = { bands: {}, since: Date.now(), entryChecked: 0, entryPassed: 0, entryRejects: {}, reWatched: 0, reEntered: 0, reExpired: 0,
                     reRejects: {}, reSuspended: 0, lastRqs: [], peakOpen: 0 };
 const pureDay = () => new Date().toISOString().slice(0, 10);
 const pureMinLiq = (ageMin) => { for (const [lim, v] of PURE.PROFILE.LIQ_BY_AGE_MIN) if (ageMin < lim) return v; return 30000; };
@@ -5239,7 +5250,7 @@ async function processPureReentry(positions) {
         const _dW = nsEpsDetail.get('c:' + addr);
         if (_stW !== null && _stW !== undefined && _dW) pureDynUpdate('w:' + addr, _dW.smoothed, _stW, now);
       } catch (_e) { /* no EPS yet */ }
-      const needTa  = w.streak >= 2 ? PURE.WHIP2.ta  : PURE.TA_MIN;
+      const needTa  = w.streak >= 2 ? PURE.WHIP2.ta  : PURE.RE_TA_MIN;
       const needRqs = w.streak >= 2 ? PURE.WHIP2.rqs : PURE.RQS_MIN;
 
       // cooldown: 3 completed candles after the exit
@@ -5299,12 +5310,14 @@ async function processPureReentry(positions) {
 }
 
 // ── New-model evaluation counters (shown by /newta) — lets us see the TA distribution even if no trade opens ──
-const nsStats = { since: Date.now(), evaluated: 0, noHistory: 0, bands: { lt40: 0, b40: 0, b50: 0, b60: 0, b65: 0, b70: 0, b80: 0 }, epsBlocked: 0, entered: 0, dupBlocked: 0 };
-function nsRecordEval(state) {
+const nsStats = { coins: new Set(), noHistCoins: new Set(), since: Date.now(), evaluated: 0, noHistory: 0, bands: { lt40: 0, b40: 0, b50: 0, b60: 0, b65: 0, b70: 0, b80: 0 }, epsBlocked: 0, entered: 0, dupBlocked: 0 };
+function nsRecordEval(state, addr) {
   try {
     if (!state || state.scoreModel !== 'new') return;
     nsStats.evaluated++;
-    if (state.entryMode === 'noHistory') { nsStats.noHistory++; return; }
+    if (addr && nsStats.coins.size < 5000) nsStats.coins.add(addr);
+    if (state.entryMode === 'noHistory') { nsStats.noHistory++; if (addr && nsStats.noHistCoins.size < 5000) nsStats.noHistCoins.add(addr); return; }
+    if (addr) nsStats.noHistCoins.delete(addr);
     const t = state.taInternal || 0, b = nsStats.bands;
     if (t < 40) b.lt40++; else if (t < 50) b.b40++; else if (t < 60) b.b50++; else if (t < 65) b.b60++; else if (t < 70) b.b65++; else if (t < 80) b.b70++; else b.b80++;
   } catch (_e) { /* non-fatal */ }
@@ -5333,12 +5346,16 @@ async function seedHistoryFromOHLCV(result) {
     // Dec-14: the new TA needs NS_MIN_CANDLES_TA (22) candles; the old limit of 5 left 5-21-candle coins (age > 60 min) unscorable and never seeded
     const _needCandles = (newScoreEnabled || pureModeEnabled) ? NS_MIN_CANDLES_TA : 5;
     if (have >= _needCandles || !result.pairAddress) return have;
-    const last = _ohlcvSeeded.get(addr);
-    if (last && Date.now() - last < 10 * 60 * 1000) return have;
-    _ohlcvSeeded.set(addr, Date.now());
+    // Dec-15: a failed or empty fetch no longer blocks retries for 10 min — retry after 60 s, doubling up to 10 min; calls pause while the API rate-limits us
+    const prev = _ohlcvSeeded.get(addr);                     // { next, fails } (or an old-style timestamp)
+    if (prev && typeof prev === 'object' && Date.now() < prev.next) return have;
+    if (Date.now() < _ohlcvPauseUntil) { _ohlcvStats.paused++; return have; }
+    const _fails = (prev && typeof prev === 'object') ? prev.fails : 0;
+    _ohlcvSeeded.set(addr, { next: Date.now() + Math.min(600_000, 60_000 * Math.pow(2, _fails)), fails: _fails + 1 });
     const [tf, agg, lim] = age < 60 ? ['minute', 1, 60] : age < 360 ? ['minute', 5, 72] : age < 1440 ? ['minute', 15, 96] : ['hour', 1, 72];
     const cs = await fetchOHLCV(result.pairAddress, (result.chain || 'solana').toLowerCase(), tf, agg, lim);
-    if (!cs.length) return have;
+    if (!cs.length) return have;                             // keeps the short retry timer set above
+    _ohlcvSeeded.set(addr, { next: Date.now() + 600_000, fails: 0 });   // fetched fine: wait 10 min before asking again
     const existing = priceHistory.get(addr) || [];
     const firstTs  = existing.length ? existing[0].ts : Infinity;
     const seeded = [];
@@ -6839,12 +6856,12 @@ async function pollTelegramCommands() {
           const rj = (o) => Object.keys(o).length ? Object.entries(o).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${String(k).replace(/[_*`\[\]]/g, ' ')} ${v}`).join(' · ') : 'none';
           await sendTelegram(
             `🧪 *PURE MODE: ${pureModeEnabled ? '✅ ON' : '⛔ OFF'}* · build \`${BUILD_LABEL}\`\n` +
-            `Entry: TA ≥ ${PURE.TA_MIN}, floors D≥${PURE.FLOORS.D} M≥${PURE.FLOORS.M} S≥${PURE.FLOORS.S} B≥${PURE.FLOORS.B} T≥${PURE.FLOORS.T}, EPS stage ≤ ${PURE.EPS_MAX_STAGE} & raw < ${PURE.EPS_RAW_MAX}, Helius check\n` +
-            `Re-entry: ${PURE.COOLDOWN_BARS}-bar cooldown, TA ≥ ${PURE.TA_MIN}, RQS ≥ ${PURE.RQS_MIN}, ${PURE.CONFIRM_BARS}-bar confirmation (2 losses → TA ≥ ${PURE.WHIP2.ta} / RQS ≥ ${PURE.WHIP2.rqs}; 3 → off for the day)\n` +
+            `Entry: floors only (TA from ${PURE.TA_MIN}; tagged floor–59 / 60–69 / 70+) — floors D≥${PURE.FLOORS.D} M≥${PURE.FLOORS.M} S≥${PURE.FLOORS.S} B≥${PURE.FLOORS.B} T≥${PURE.FLOORS.T}, EPS stage ≤ ${PURE.EPS_MAX_STAGE} & raw < ${PURE.EPS_RAW_MAX}, Helius check\n` +
+            `Re-entry: ${PURE.COOLDOWN_BARS}-bar cooldown, TA ≥ ${PURE.RE_TA_MIN}, RQS ≥ ${PURE.RQS_MIN}, ${PURE.CONFIRM_BARS}-bar confirmation (2 losses → TA ≥ ${PURE.WHIP2.ta} / RQS ≥ ${PURE.WHIP2.rqs}; 3 → off for the day)\n` +
             `Gates (paper): liquidity by age (${PURE.PROFILE.name} profile: 10k/15k/20k/30k), sellability (sells seen), supported pools, fresh data before entry, Helius mint check. Round-trip cost is logged, not enforced.\n` +
             `Exits: initial stop → DYNAMIC4 ratchet (v/a/q/c from the EPS score) · EPS stage 5 exit · rug/liquidity safety nets · daily loss limit 30%. No TP, no old trails, no time limit.\n\n` +
             `_Since restart (${hrs}h):_\n` +
-            `Entry checks: *${ps.entryChecked}* · passed: *${ps.entryPassed}* · rejected by: ${rj(ps.entryRejects)}\n` +
+            `Entry checks: *${ps.entryChecked}* · passed: *${ps.entryPassed}* (floor–59: ${ps.bands.b50 || 0} · 60–69: ${ps.bands.b60 || 0} · 70+: ${ps.bands.b70 || 0}) · rejected by: ${rj(ps.entryRejects)}\n` +
             `Re-entry watching: *${pureReentryWatch.size}* now · armed ${ps.reWatched} · re-entered ${ps.reEntered} · dropped by cap ${ps.reExpired} · suspended ${ps.reSuspended}\n` +
             `Re-entry blocked by: ${rj(ps.reRejects)}\n` +
             (ps.lastRqs.length ? `Recent RQS: ${ps.lastRqs.slice(-5).map(x => `${x.sym} ${x.rqs}`).join(' · ')}\n` : '') +
@@ -6872,6 +6889,8 @@ async function pollTelegramCommands() {
             `Entry: TA ≥ ${NS_TA_ENTRY_MIN}/100 and EPS stage ≤ ${NS_EPS_ENTRY_MAX_STAGE} · build \`${BUILD_LABEL}\`\n\n` +
             `_Since restart (${hrs}h):_\n` +
             `Evaluated: *${ev}* · too little history: *${nsStats.noHistory}* · scored: *${scored}*\n` +
+            `Distinct coins: *${nsStats.coins.size}* · still without enough history now: *${nsStats.noHistCoins.size}*\n` +
+            `Candle backfill (GeckoTerminal): tries ${_ohlcvStats.tries} · ok ${_ohlcvStats.ok} · empty ${_ohlcvStats.empty} · rate-limited ${_ohlcvStats.r429} · errors ${_ohlcvStats.err} · skipped while paused ${_ohlcvStats.paused}\n` +
             `TA bands — <40: ${b.lt40} · 40–49: ${b.b40} · 50–59: ${b.b50} · 60–64: ${b.b60} · *65–69: ${b.b65} · 70–79: ${b.b70} · 80+: ${b.b80}*\n` +
             `Blocked by EPS stage: ${nsStats.epsBlocked} · duplicate entries blocked: ${nsStats.dupBlocked}\n\n` +
             `Use \`/newta on\` or \`/newta off\` to switch. /epsdebug shows live scores on open positions.`
@@ -10484,8 +10503,8 @@ async function scanForEntries() {
         // Dir(≥2) + Str(≥1-2) required; thresholds scale with candle count.
         await seedHistoryFromOHLCV(result);
         const taState = computeTATrendScore(result.addr, result.ageMinutes || 0, result);
-        nsRecordEval(taState);
-        if (!taState.canEnter) {
+        nsRecordEval(taState, result.addr);
+        if (!taState.canEnter && !(pureModeEnabled && taState.scoreModel === 'new' && taState.entryMode !== 'noHistory')) {   // Dec-15: pure mode decides below-65 coins itself
           gateStats.hhhl++;
           if (diagnosticMode) {
             const d = taState.details;
@@ -10571,6 +10590,7 @@ async function scanForEntries() {
             continue;
           }
           pureStats.entryPassed++;
+          { const _b = _pe.ta >= 70 ? 'b70' : _pe.ta >= 60 ? 'b60' : 'b50'; pureStats.bands[_b] = (pureStats.bands[_b] || 0) + 1; }
           nsEntryEps.set(result.addr, { stage: _pe.eps, raw: _pe.epsRaw, model: 'new', t: Date.now() });
           pureEntrySnap.set(result.addr, { ta: _pe.ta, cats: _pe.cats, eps: _pe.eps, epsRaw: _pe.epsRaw, t: Date.now() });
           console.log(`[PURE-GATE] ✅ ${result.symbol} TA=${_pe.ta} ${JSON.stringify(_pe.cats)} EPS=${_pe.eps}/${_pe.epsRaw}`);
@@ -10989,7 +11009,7 @@ async function scanForEntries() {
       `📈 Age: ${ageLabel} | m5: ${coin.m5Ch>0?'+':''}${coin.m5Ch.toFixed(1)}% | h1: ${coin.ch1!=null?(coin.ch1>0?'+':'')+coin.ch1.toFixed(1)+'%':'<1h'}\n` +
       `🧠 RSI@entry: ${coin._entryRSI ?? '—'} | MACD: ${coin._entryMACDDir ?? '—'} | ${getLiqBucket(coin.liq||0)} liq | ${getAgeBucket(coin.ageMinutes||0)}\n\n` +
       (pos.pure
-        ? `🧪 *Pure mode* · TA ${pos.pureInfo?.ta ?? '?'} · EPS stage ${pos.pureInfo?.eps ?? '?'} (raw ${pos.pureInfo?.epsRaw ?? '?'})\n🛑 Initial stop: $${fmtPrice(pos.sl)} (${((1 - pos.sl / pos.entryPrice) * 100).toFixed(1)}% below) · then the spec stop ratchets with EPS stage\n💸 Est. round-trip cost ${pos.pureInfo?.rtCostPct ?? '?'}% (spec cap ${PURE.PROFILE.RT_COST_MAX_PCT}%, not enforced)\n\n`
+        ? `🧪 *Pure mode* · TA ${pos.pureInfo?.ta ?? '?'} (${pos.pureInfo?.band ?? '?'}) · EPS stage ${pos.pureInfo?.eps ?? '?'} (raw ${pos.pureInfo?.epsRaw ?? '?'})\n🛑 Initial stop: $${fmtPrice(pos.sl)} (${((1 - pos.sl / pos.entryPrice) * 100).toFixed(1)}% below) · then the spec stop ratchets with EPS stage\n💸 Est. round-trip cost ${pos.pureInfo?.rtCostPct ?? '?'}% (spec cap ${PURE.PROFILE.RT_COST_MAX_PCT}%, not enforced)\n\n`
         : tpInfo + `🛑 SL: $${fmtPrice(pos.sl)} | Trail: ${pos.trailPct}% → floors at 5%\n\n`) +
       `\`${coin.addr}\`\n🔗 [Chart](${coin.dexUrl})`
     );
