@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure8';
+const BUILD_TAG = 'dec2base-pure9';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -2860,7 +2860,7 @@ async function realClose(pos, exitPrice, exitReason, pnl, extraData = {}) {
   try {
     const _ageNow = (pos.ageMinutes || 0) + (Date.now() - new Date(pos.enteredAt).getTime()) / 60000;
     const _ls = computeTATrendScore(pos.address, _ageNow, null);
-    if (_ls && !_ls.details?.reason) _exitTA = _ls.totalScore;
+    if (_ls && !_ls.details?.reason) _exitTA = pos.pure ? _ls.taInternal : _ls.totalScore;   // Dec-15: pure trades show the real 0–100 TA, not the legacy 0–10 rounding
     const _last = posEpsLast.get(pos.id);
     _exitEPS = (_last && Date.now() - _last.t < 120000) ? _last.score : computeExitPressureScore(pos, exitPrice, null);
     extraData.taAtExit  = _exitTA;
@@ -2869,7 +2869,7 @@ async function realClose(pos, exitPrice, exitReason, pnl, extraData = {}) {
   } catch (_e) { /* non-fatal */ }
   await closePosition(pos.id, { exitPrice, exitReason, pnl, ...extraData });
   try {
-    await sendTelegram(`🧮 *${pos.symbol}* exit gates — ${String(exitReason).replace(/_/g, ' ')}: TA at entry *${pos.taTotalScoreAtEntry ?? 'n/a'}* → at exit *${_exitTA ?? 'n/a'}* · EPS at exit *${_exitEPS ?? 'n/a'}* (peak ${pos.epsMaxScore || 0})`);
+    await sendTelegram(`🧮 *${pos.symbol}* exit gates — ${String(exitReason).replace(/_/g, ' ')}: TA at entry *${pos.pure ? (pos.pureInfo?.ta ?? 'n/a') : (pos.taTotalScoreAtEntry ?? 'n/a')}* → at exit *${_exitTA ?? 'n/a'}* · EPS at exit *${_exitEPS ?? 'n/a'}* (peak ${pos.epsMaxScore || 0})`);
   } catch (_e) { /* non-fatal */ }
   posEpsLast.delete(pos.id);
   nsForgetPosition(pos.id);
@@ -10689,7 +10689,7 @@ async function scanForEntries() {
   // Filter by LP lock (batch GoPlus check per chain)
   if (matches.length > 0) console.log(`[SCAN] ${candidates.length} candidates → ${matches.length} scored matches`);
   let lockedMatches;
-  if (lpLockBypass) {
+  if (lpLockBypass || (pureModeEnabled && pureIsPaper())) {   // Dec-15: the old LP-lock gate is not part of the spec — off for paper pure trades even when OPEN MODE is off
     lockedMatches = matches;
     if (matches.length > 0) console.log(`[LP LOCK] ⚠️ BYPASSED — passing all ${matches.length} matches through (diagnostic mode)`);
   } else {
@@ -11031,20 +11031,14 @@ async function scanForEntries() {
     await sendTelegram(
       `${modeHeader}\n\n` +
       `*${coin.symbol}* — ${coin.name}\n` +
-      `${s.label} · Strategy score ${coin.score}/100\n` +
+      (pos.pure ? '' : `${s.label} · Strategy score ${coin.score}/100\n`) +      // Dec-15: old strategy label/score/badges are not shown on pure trades
       entryGateLine(coin.addr, coin.symbol) +
-      `${pumpBadge}` +
-      `${trendBadge}` +
-      `${pullbackBadge}` +
-      `${explosiveBadge}` +
-      `${rangeReentryBadge}` +
-      `${taBadge}` +
-      `💡 ${s.desc}\n\n` +
+      (pos.pure ? '' : `${pumpBadge}${trendBadge}${pullbackBadge}${explosiveBadge}${rangeReentryBadge}${taBadge}💡 ${s.desc}\n`) + '\n' +
       `💵 Entry: $${fmtPrice(coin.price)}\n` +
       `💰 Position: ${pos.sizeNote || '$'+pos.size}${pos.walletLabel ? ` · ${pos.walletLabel}` : ''}\n` +
       `📊 Buy%: ${coin.buyPct.toFixed(0)}% | Liq: $${(coin.liq/1000).toFixed(0)}k\n` +
       `📈 Age: ${ageLabel} | m5: ${coin.m5Ch>0?'+':''}${coin.m5Ch.toFixed(1)}% | h1: ${coin.ch1!=null?(coin.ch1>0?'+':'')+coin.ch1.toFixed(1)+'%':'<1h'}\n` +
-      `🧠 RSI@entry: ${coin._entryRSI ?? '—'} | MACD: ${coin._entryMACDDir ?? '—'} | ${getLiqBucket(coin.liq||0)} liq | ${getAgeBucket(coin.ageMinutes||0)}\n\n` +
+      (pos.pure ? '\n' : `🧠 RSI@entry: ${coin._entryRSI ?? '—'} | MACD: ${coin._entryMACDDir ?? '—'} | ${getLiqBucket(coin.liq||0)} liq | ${getAgeBucket(coin.ageMinutes||0)}\n\n`) +
       (pos.pure
         ? `🧪 *Pure mode* · TA ${pos.pureInfo?.ta ?? '?'} (${pos.pureInfo?.band ?? '?'}) · EPS stage ${pos.pureInfo?.eps ?? '?'} (raw ${pos.pureInfo?.epsRaw ?? '?'})\n🛑 Initial stop: $${fmtPrice(pos.sl)} (${((1 - pos.sl / pos.entryPrice) * 100).toFixed(1)}% below) · then the spec stop ratchets with EPS stage\n💸 Est. round-trip cost ${pos.pureInfo?.rtCostPct ?? '?'}% (spec cap ${PURE.PROFILE.RT_COST_MAX_PCT}%, not enforced)\n\n`
         : tpInfo + `🛑 SL: $${fmtPrice(pos.sl)} | Trail: ${pos.trailPct}% → floors at 5%\n\n`) +
