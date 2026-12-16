@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure10';
+const BUILD_TAG = 'dec2base-pure11';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -2380,7 +2380,7 @@ async function _enterPositionInner(coin, overrides = {}) {
     taCatsAtEntry:     coinSwingState.get(coin.addr)?.taCats ?? null,
     epsStageAtEntry:   nsEntryEps.get(coin.addr)?.stage ?? null,
     pure:              !!(pureModeEnabled && !overrides.isManual && !overrides.isTracked && !overrides.isMoonBag && !overrides.isReinvest && (pureEntrySnap.get(coin.addr)?.t > Date.now() - 120000)),
-    pureInfo:          (pureModeEnabled && pureEntrySnap.get(coin.addr)?.t > Date.now() - 120000) ? (({ ta, cats, eps, epsRaw, rqs, reentry, streak, rt }) => ({ ta, band: ta >= 70 ? '70+' : ta >= 60 ? '60-69' : ta >= 50 ? '50-59' : ta >= 40 ? '40-49' : '30-39', cats, eps, epsRaw, rqs: rqs ?? null, reentry: !!reentry, streak: streak ?? 0, rtCostPct: rt ?? null }))(pureEntrySnap.get(coin.addr)) : null,
+    pureInfo:          (pureModeEnabled && pureEntrySnap.get(coin.addr)?.t > Date.now() - 120000) ? (({ ta, cats, eps, epsRaw, rqs, reentry, streak, rt, ctx }) => ({ ctx: ctx ?? null, ta, band: ta >= 70 ? '70+' : ta >= 60 ? '60-69' : ta >= 50 ? '50-59' : ta >= 40 ? '40-49' : '30-39', cats, eps, epsRaw, rqs: rqs ?? null, reentry: !!reentry, streak: streak ?? 0, rtCostPct: rt ?? null }))(pureEntrySnap.get(coin.addr)) : null,
     heliusSec:         heliusSecByAddr.has(coin.addr) ? (({ ok, mintAuth, freezeAuth, program, ext, top1Pct, top10Pct }) => ({ ok, mintAuth, freezeAuth, program, ext, top1Pct, top10Pct }))(heliusSecByAddr.get(coin.addr)) : null,
     // Universal progressive trail state — gap % of ATH gain given back (Phase 3)
     slTrailMode: slTrailMode,            // locked at entry — never changes after ('30' or '50')
@@ -2987,6 +2987,7 @@ async function logDiagnosticTrade(pos, exitPrice, exitReason, pnl) {
       pure:              !!pos.pure,           // Dec-14: pure spec-mode trade
       pureInfo:          pos.pureInfo ?? null,
       pureStageAtExit:   pos.pureStage ?? null,
+      pureDbg:           pos.pure ? pureDbgTake(pos.id) : null,   // Dec-16: EPS path + stop trigger/seen/fill
       taInternal:        de.taInternal         ?? null,
       taCats:            de.taCats             ?? null,
       epsStageEntry:     de.epsStage           ?? null,
@@ -3337,6 +3338,13 @@ async function generateDiagnosticReport(isFinalReport = false) {
         const _pRe = _pureT.filter(t => t.pureInfo?.reentry), _pFirst = _pureT.filter(t => !t.pureInfo?.reentry);
         const r1_ = _row('  pure first entries', _pFirst); if (r1_) _newRows.push(r1_);
         for (const [bl, bf] of [['  pure TA 30–39', t => t.pureInfo?.ta < 40], ['  pure TA 40–49', t => t.pureInfo?.ta >= 40 && t.pureInfo?.ta < 50], ['  pure TA 50–59', t => t.pureInfo?.ta >= 50 && t.pureInfo?.ta < 60], ['  pure TA 60–69', t => t.pureInfo?.ta >= 60 && t.pureInfo?.ta < 70], ['  pure TA 70+', t => t.pureInfo?.ta >= 70]]) {
+          const rb_ = _pureT.filter(bf); const rr_ = _row(bl, rb_); if (rr_) _newRows.push(rr_ + ` | net $${net0(rb_)}`);
+        }
+        // Dec-16: does entry EPS, or how far the coin had already run / how far above VWAP, separate winners from losers?
+        const _cx = (f) => (t) => { const v = f(t.pureInfo?.ctx); return v !== null && v !== undefined && v; };
+        for (const [bl, bf] of [['  pure EPS stage 0 at entry', t => t.pureInfo?.eps === 0], ['  pure EPS stage 1 at entry', t => t.pureInfo?.eps === 1],
+            ['  pure ran <10% in 30m before', _cx(c => c?.chg30 != null && c.chg30 < 10)], ['  pure ran 10–30% in 30m before', _cx(c => c?.chg30 != null && c.chg30 >= 10 && c.chg30 < 30)], ['  pure ran 30%+ in 30m before', _cx(c => c?.chg30 != null && c.chg30 >= 30)],
+            ['  pure ≤5% above VWAP', _cx(c => c?.vwapD != null && c.vwapD <= 5)], ['  pure >5% above VWAP', _cx(c => c?.vwapD != null && c.vwapD > 5)]]) {
           const rb_ = _pureT.filter(bf); const rr_ = _row(bl, rb_); if (rr_) _newRows.push(rr_ + ` | net $${net0(rb_)}`);
         }
         const r2_ = _row('  pure re-entries', _pRe); if (r2_) _newRows.push(r2_);
@@ -4993,7 +5001,16 @@ function computeTATrendScoreNew(addr, ageMinutes) {
   const canEnter = t.ta >= NS_TA_ENTRY_MIN;
   return { directionScore: t.cats.D, strengthScore: t.cats.S, totalScore: Math.round(t.ta / 10), canEnter,
            entryMode: canEnter ? 'new' : 'belowMin', atr: F.A, taInternal: t.ta, taCats: t.cats, scoreModel: 'new',
-           details: { candles: c.length, parts: t.parts, cats: t.cats, ta: t.ta } };
+           details: { candles: c.length, parts: t.parts, cats: t.cats, ta: t.ta }, ctx: nsEntryCtx(addr, F) };
+}
+// Dec-16 diagnostics: what the coin was doing BEFORE the entry (price run-up over 15/30/60 min, distance above VWAP / EMA21, ATR%).
+function nsEntryCtx(addr, F) {
+  try {
+    const h = priceHistory.get(addr) || [], now = Date.now(), P = F.P;
+    const back = (m) => { const t = now - m * 60000; for (let i = h.length - 1; i >= 0; i--) if (h[i].ts <= t) return h[i].price > 0 ? Math.round((100 * (P / h[i].price - 1)) * 10) / 10 : null; return null; };
+    const r1 = (x) => (x === null || x === undefined || !isFinite(x)) ? null : Math.round(x * 10) / 10;
+    return { chg15: back(15), chg30: back(30), chg60: back(60), vwapD: F.vwap ? r1(100 * (P / F.vwap - 1)) : null, ema21D: F.e21?.[F.n - 1] ? r1(100 * (P / F.e21[F.n - 1] - 1)) : null, atrPct: r1(F.atrPct) };
+  } catch (_e) { return null; }
 }
 let _lastEpsModel = 'old';
 // Returns stage 0–5, or null when there is too little data (caller falls back to the old EPS).
@@ -5125,11 +5142,23 @@ function pureEvalEntry(addr, ageMinutes, minTa = PURE.TA_MIN) {
   const raw = nsEpsDetail.get('c:' + addr)?.smoothed ?? null;
   if (stage > PURE.EPS_MAX_STAGE || (raw !== null && raw >= PURE.EPS_RAW_MAX)) return { ok: false, why: 'eps', ta: ta.taInternal, cats, eps: stage, epsRaw: raw };
   coinSwingState.set(addr, { ...ta, updatedAt: Date.now() });   // entry code reads ATR / model from here
-  return { ok: true, ta: ta.taInternal, cats, parts: ta.details?.parts || null, eps: stage, epsRaw: raw };
+  return { ok: true, ta: ta.taInternal, cats, parts: ta.details?.parts || null, eps: stage, epsRaw: raw, ctx: ta.ctx || null };
 }
 
 // ── Stop dynamics from the EPS score (registry DYNAMICS.*). One state per open position, fed by the smoothed EPS each monitor tick. ──
 // Bars are PURE.DYN.BAR_MS long. Series holds the smoothed EPS sampled once per bar.
+// Dec-16 diagnostics: per-trade EPS path (sampled ≤ every 30 s and on stage change) + stop trigger / seen price / fill price.
+const pureDbg = new Map();   // pos.id → { samples: [[sec, stage, smoothed, gain%]], trigger, tick, fill, t0, last, lastStage }
+const pureDbgGet = (id) => { let g = pureDbg.get(id); if (!g) { g = { samples: [], trigger: null, tick: null, fill: null, t0: Date.now(), last: 0, lastStage: null }; pureDbg.set(id, g); } return g; };
+function pureDbgSample(pos, stage, sm, price) {
+  const g = pureDbgGet(pos.id), now = Date.now();
+  if (now - g.last < 30000 && stage === g.lastStage) return;
+  g.last = now; g.lastStage = stage;
+  g.samples.push([Math.round((now - g.t0) / 1000), stage, sm === null || sm === undefined ? null : Math.round(sm * 10) / 10, Math.round(1000 * (price / pos.entryPrice - 1)) / 10]);
+  if (g.samples.length > 90) g.samples.splice(1, 1);
+}
+const pureDbgPath = (id) => { const g = pureDbg.get(id); if (!g || !g.samples.length) return 'n/a'; return g.samples.slice(-8).map(x => `${Math.round(x[0] / 60)}m:s${x[1]}${x[2] !== null ? '/' + x[2] : ''}(${x[3] >= 0 ? '+' : ''}${x[3]}%)`).join(' → '); };
+const pureDbgTake = (id) => { const g = pureDbg.get(id); pureDbg.delete(id); return g ? { epsTrace: g.samples, stopTrigger: g.trigger, exitTickPrice: g.tick, exitFill: g.fill } : null; };
 const pureDynState = new Map();   // pos.id → { bars: [smoothed...], lastBar, stage, stageSince, cpe, lastT }
 function pureDynUpdate(id, smoothed, stage, now) {
   const D = PURE.DYN;
@@ -5256,6 +5285,7 @@ async function processPureReentry(positions) {
   const now = Date.now();
   for (const k of [...pureDynState.keys()]) if (k.startsWith('w:') && !pureReentryWatch.has(k.slice(2))) pureDynState.delete(k);
   for (const [addr, w] of [...pureReentryWatch]) {
+    const rej = (k) => { w.why = k; w.whyAt = Date.now(); pureRej(pureStats.reRejects, k); };
     try {
       if (positions.find(p => p.address === addr) || recentSLCoins.has(addr)) { pureReentryWatch.delete(addr); continue; }
       if (pureSuspended.get(addr) === pureDay()) { pureReentryWatch.delete(addr); continue; }
@@ -5276,7 +5306,8 @@ async function processPureReentry(positions) {
       if (!ph || !ph.length || now - ph[ph.length - 1].ts >= 12000) recordPriceHistory(addr, price, 0, pair.volume?.m5 || 0, buys, sells, liq);
 
       const age = (w.ageMinutes || 60) + (now - w.ageAt) / 60000;
-      if (pureIsPaper() && liq < pureMinLiq(age)) { w.okBars = []; pureRej(pureStats.reRejects, 'liq'); continue; }   // spec minimum liquidity by age
+      w.liqNow = liq; w.minLiq = pureMinLiq(age); w.ageNow = age; w.seenAt = now;
+      if (pureIsPaper() && liq < pureMinLiq(age)) { w.okBars = []; rej('liq'); continue; }   // spec minimum liquidity by age
       await seedHistoryFromOHLCV({ addr, symbol: w.symbol, ageMinutes: age, pairAddress: pair.pairAddress, chain: w.chain });
       // EPS dynamics for the watched coin: feed the smoothed EPS every tick so velocity / acceleration have history by the time the other checks pass
       try {
@@ -5290,17 +5321,18 @@ async function processPureReentry(positions) {
       // cooldown: 3 completed candles after the exit
       const cs = getCandleMs(age);
       const barsSince = Math.floor(now / cs) - Math.floor(w.exitTime / cs);
-      if (barsSince < PURE.COOLDOWN_BARS + 1) { pureRej(pureStats.reRejects, 'cooldown'); continue; }
+      if (barsSince < PURE.COOLDOWN_BARS + 1) { rej('cooldown'); continue; }
 
       const ev = pureEvalEntry(addr, age, needTa);
-      if (!ev.ok) { w.okBars = []; pureRej(pureStats.reRejects, ev.why); continue; }
+      if (ev.ta !== undefined) w.taNow = ev.ta;
+      if (!ev.ok) { w.okBars = []; rej(ev.why); continue; }
       const q = pureRqs(addr, age, ev);
-      pureStats.lastRqs.push({ sym: w.symbol, rqs: q.rqs, ta: ev.ta, t: now }); if (pureStats.lastRqs.length > 8) pureStats.lastRqs.shift();
-      if (q.rqs < needRqs) { w.okBars = []; pureRej(pureStats.reRejects, 'rqs'); continue; }
+      w.rqsNow = q.rqs; pureStats.lastRqs.push({ sym: w.symbol, rqs: q.rqs, ta: ev.ta, t: now }); if (pureStats.lastRqs.length > 8) pureStats.lastRqs.shift();
+      if (q.rqs < needRqs) { w.okBars = []; rej('rqs'); continue; }
       // spec re-entry dynamics, on the EPS score (REENTRY.VELOCITY.MAX = 0, REENTRY.ACCELERATION.MAX = 0.5; normalised adverse terms)
       const dy = pureDynTerms('w:' + addr, ev.eps);
-      if (dy.V === null || dy.A === null) { pureRej(pureStats.reRejects, 'nodyn'); continue; }
-      if (dy.v > 0 || dy.a > PURE.ACC_MAX) { w.okBars = []; pureRej(pureStats.reRejects, 'dynamics'); continue; }
+      if (dy.V === null || dy.A === null) { rej('nodyn'); continue; }
+      if (dy.v > 0 || dy.a > PURE.ACC_MAX) { w.okBars = []; rej('dynamics'); continue; }
 
       // confirmation: conditions must hold on 3 successive completed bars
       const barId = Math.floor(now / cs);
@@ -5308,12 +5340,12 @@ async function processPureReentry(positions) {
         if (w.okBars.length && barId - w.okBars[w.okBars.length - 1] > 1) w.okBars = [];
         w.okBars.push(barId);
       }
-      if (w.okBars.length < PURE.CONFIRM_BARS) { pureRej(pureStats.reRejects, 'confirming'); continue; }
+      if (w.okBars.length < PURE.CONFIRM_BARS) { rej('confirming'); continue; }
 
       // fresh on-chain safety check (Helius, fail-closed)
       const hs = await heliusSecurityCheck(addr);
       if (hs.blocked) {
-        pureRej(pureStats.reRejects, 'helius');
+        rej('helius');
         console.log(`[PURE-RE] ❌ ${w.symbol} Helius re-check blocked: ${(hs.block || []).join('; ')}`);
         continue;
       }
@@ -5325,7 +5357,7 @@ async function processPureReentry(positions) {
         buyPct: (buys + sells) > 0 ? buys / (buys + sells) * 100 : 50, chain: w.chain, strategy, dexUrl: w.dexUrl,
         ageMinutes: age, ageDays: age / 1440, score: w.score || 60, ch1: null, _pureReentry: true, _prevExitPrice: w.exitPrice,
       };
-      pureEntrySnap.set(addr, { ta: ev.ta, cats: ev.cats, eps: ev.eps, epsRaw: ev.epsRaw, rqs: q.rqs, reentry: true, streak: w.streak, t: Date.now() });
+      pureEntrySnap.set(addr, { ta: ev.ta, cats: ev.cats, eps: ev.eps, epsRaw: ev.epsRaw, rqs: q.rqs, reentry: true, streak: w.streak, ctx: ev.ctx || null, t: Date.now() });
       const pos = await enterPosition(coin);
       if (!pos) { enteredToday.delete(addr); pureEntrySnap.delete(addr); continue; }
       pureReentryWatch.delete(addr); pureDynState.delete('w:' + addr);
@@ -6891,7 +6923,7 @@ async function pollTelegramCommands() {
           const open = all.filter(p => p.pure);
           const ps = pureStats, hrs = ((Date.now() - ps.since) / 3600000).toFixed(1);
           const rj = (o) => Object.keys(o).length ? Object.entries(o).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${String(k).replace(/[_*`\[\]]/g, ' ')} ${v}`).join(' · ') : 'none';
-          await sendTelegram(
+          await sendTelegramLong(
             `🧪 *PURE MODE: ${pureModeEnabled ? '✅ ON' : '⛔ OFF'}* · build \`${BUILD_LABEL}\`\n` +
             `Entry: floors only (TA from ${PURE.TA_MIN}; tagged 30–39 / 40–49 / 50–59 / 60–69 / 70+) — floors D≥${PURE.FLOORS.D} M≥${PURE.FLOORS.M} S≥${PURE.FLOORS.S} B≥${PURE.FLOORS.B} T≥${PURE.FLOORS.T}, EPS stage ≤ ${PURE.EPS_MAX_STAGE} & raw < ${PURE.EPS_RAW_MAX}, Helius check\n` +
             `Re-entry: ${PURE.COOLDOWN_BARS}-bar cooldown, TA ≥ ${PURE.RE_TA_MIN}, RQS ≥ ${PURE.RQS_MIN}, ${PURE.CONFIRM_BARS}-bar confirmation (2 losses → TA ≥ ${PURE.WHIP2.ta} / RQS ≥ ${PURE.WHIP2.rqs}; 3 → off for the day)\n` +
@@ -6904,7 +6936,7 @@ async function pollTelegramCommands() {
               const pc = (x) => Math.round(100 * x / d.n), av = (x, dp = 1) => (x / d.n).toFixed(dp);
               const top = [...d.top.values()].sort((a, b) => b.B - a.B).slice(0, 3).map(x => `B ${x.B} (TA ${x.ta}, M ${x.M})`).join(' · ');
               return `\n🔎 *Floor diagnostics* (${d.n} scored evaluations, each floor on its own)\n` +
-                `Pass rate: D≥10 ${pc(d.pass.D)}% · M≥10 ${pc(d.pass.M)}% · S≥6 ${pc(d.pass.S)}% · B≥12.5 ${pc(d.pass.B)}% · T≥10 ${pc(d.pass.T)}% · all five: *${d.all5}*\n` +
+                `Pass rate: D≥${PURE.FLOORS.D} ${pc(d.pass.D)}% · M≥${PURE.FLOORS.M} ${pc(d.pass.M)}% · S≥${PURE.FLOORS.S} ${pc(d.pass.S)}% · B≥${PURE.FLOORS.B} ${pc(d.pass.B)}% · T≥${PURE.FLOORS.T} ${pc(d.pass.T)}% · all five: *${d.all5}*\n` +
                 `Average score: D ${av(d.sum.D)}/20 · M ${av(d.sum.M)}/20 · S ${av(d.sum.S)}/15 · B ${av(d.sum.B)}/25 · T ${av(d.sum.T)}/20\n` +
                 `Buying pressure B spread: 0–2.5: ${d.bHist[0]} · 2.5–5: ${d.bHist[1]} · 5–7.5: ${d.bHist[2]} · 7.5–10: ${d.bHist[3]} · 10–12.5: ${d.bHist[4]} · 12.5+: ${d.bHist[5]} · best ${d.bMax}\n` +
                 `B parts (avg of max): txn-ratio ${av(d.bParts.bvi)}/8 · net flow ${av(d.bParts.cvd)}/7 · acceleration ${av(d.bParts.bacc)}/5 · unique buyers 0/5 (no data)\n` +
@@ -6922,6 +6954,7 @@ async function pollTelegramCommands() {
             })() +
             `Re-entry watching: *${pureReentryWatch.size}* now · armed ${ps.reWatched} · re-entered ${ps.reEntered} · dropped by cap ${ps.reExpired} · suspended ${ps.reSuspended}\n` +
             `Re-entry blocked by: ${rj(ps.reRejects)}\n` +
+            (pureReentryWatch.size ? `Watch list (coin · mins since exit · age · liquidity vs minimum · TA · RQS · last block):\n` + [...pureReentryWatch.values()].slice(0, 12).map(w => `  ${w.symbol} · ${Math.round((Date.now() - w.exitTime) / 60000)}m · ${w.ageNow ? (w.ageNow < 120 ? Math.round(w.ageNow) + 'm' : (w.ageNow / 60).toFixed(1) + 'h') : '?'} · ${w.liqNow ? '$' + Math.round(w.liqNow / 1000) + 'k/$' + Math.round((w.minLiq || 0) / 1000) + 'k' : '?'} · TA ${w.taNow ?? '?'} · RQS ${w.rqsNow ?? '?'} · ${w.why || 'new'}\n`).join('') : '') +
             (ps.lastRqs.length ? `Recent RQS: ${ps.lastRqs.slice(-5).map(x => `${x.sym} ${x.rqs}`).join(' · ')}\n` : '') +
             `Open pure positions: *${open.length}* · peak open at once since restart: *${ps.peakOpen}* (no slot cap)\n` +
             `Size: ${PURE.SIZE.MIN_PCT}–${PURE.SIZE.MAX_PCT}% of pool liquidity by direction/momentum/trend (paper). OPEN MODE has no effect on pure trades.\n` +
@@ -9055,12 +9088,17 @@ async function monitorPositions() {
         try { _st = computeExitPressureScoreNew(pos); } catch (_e) { /* keep last stage */ }
         if (_st !== null && _st !== undefined) pos.pureStage = _st;
         const stage = pos.pureStage ?? 0;
+        // Dec-16: peak EPS for pure trades (the old exit code that tracked it is skipped) + a compact EPS path for the trade record
+        if (stage > (pos.epsMaxScore || 0)) { pos.epsMaxScore = stage; updates.epsMaxScore = stage; }
+        posEpsLast.set(pos.id, { score: stage, t: Date.now() });
+        { const _d0 = nsEpsDetail.get('p:' + pos.id); pureDbgSample(pos, stage, _d0 ? _d0.smoothed : null, price); }
         { const _det = nsEpsDetail.get('p:' + pos.id); if (_det && _det.smoothed !== undefined) pureDynUpdate(pos.id, _det.smoothed, stage, Date.now()); }
         const _pClose = async (reason, label) => {
           closingNow.add(pos.id);
           try {
             const exitPnl = fillGain * pos.size * pos.remaining;
             const pnl     = (pos.pnl || 0) + exitPnl;
+            { const _g = pureDbgGet(pos.id); _g.trigger = pos.currentSL; _g.tick = price; _g.fill = exitFillPrice; }   // Dec-16: stop level vs price seen vs fill
             const _result = await realClose(pos, exitFillPrice, reason, pnl);
             if (!_result?.ok) return false;
             await updateDailyStats(exitPnl, pnl > 0, isManual, calcExitFeeUsd(pos, price, exitFillPrice, pos.remaining, _result.exitImpactPct), pos.strategyId ?? null);
@@ -9070,7 +9108,8 @@ async function monitorPositions() {
             await sendTelegram(
               `${label}\n\n*${pos.symbol}* ${pos.strategyLabel} · _pure mode_\n` +
               `📥 Entry: $${fmtPrice(pos.entryPrice)} → Exit: $${fmtPrice(exitFillPrice)}\n` +
-              `🛑 Stop: $${fmtPrice(pos.currentSL)} · EPS stage ${stage} · peak $${fmtPrice(pos.pureH)}\n` +
+              `🛑 Stop: $${fmtPrice(pos.currentSL)} · price seen $${fmtPrice(price)} · fill $${fmtPrice(exitFillPrice)} (${((exitFillPrice / pos.currentSL - 1) * 100).toFixed(1)}% vs stop) · EPS stage ${stage} · peak $${fmtPrice(pos.pureH)}\n` +
+              `📈 EPS path: ${pureDbgPath(pos.id)}\n` +
               `${fmtTradeResult(pos.size, pnl)}\n🔁 Re-entry: ${note}\n🔗 [Chart](${pos.dexUrl})` +
               `${_result.txHash ? `\n📡 [Tx](https://solscan.io/tx/${_result.txHash})` : ''}`
             );
@@ -10651,7 +10690,7 @@ async function scanForEntries() {
           pureStats.entryPassed++;
           { const _b = _pe.ta >= 70 ? 'b70' : _pe.ta >= 60 ? 'b60' : _pe.ta >= 50 ? 'b50' : _pe.ta >= 40 ? 'b40' : 'b30'; pureStats.bands[_b] = (pureStats.bands[_b] || 0) + 1; }
           nsEntryEps.set(result.addr, { stage: _pe.eps, raw: _pe.epsRaw, model: 'new', t: Date.now() });
-          pureEntrySnap.set(result.addr, { ta: _pe.ta, cats: _pe.cats, eps: _pe.eps, epsRaw: _pe.epsRaw, t: Date.now() });
+          pureEntrySnap.set(result.addr, { ta: _pe.ta, cats: _pe.cats, eps: _pe.eps, epsRaw: _pe.epsRaw, ctx: _pe.ctx || null, t: Date.now() });
           console.log(`[PURE-GATE] ✅ ${result.symbol} TA=${_pe.ta} ${JSON.stringify(_pe.cats)} EPS=${_pe.eps}/${_pe.epsRaw}`);
         }
 
