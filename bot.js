@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure9';
+const BUILD_TAG = 'dec2base-pure10';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -2380,7 +2380,7 @@ async function _enterPositionInner(coin, overrides = {}) {
     taCatsAtEntry:     coinSwingState.get(coin.addr)?.taCats ?? null,
     epsStageAtEntry:   nsEntryEps.get(coin.addr)?.stage ?? null,
     pure:              !!(pureModeEnabled && !overrides.isManual && !overrides.isTracked && !overrides.isMoonBag && !overrides.isReinvest && (pureEntrySnap.get(coin.addr)?.t > Date.now() - 120000)),
-    pureInfo:          (pureModeEnabled && pureEntrySnap.get(coin.addr)?.t > Date.now() - 120000) ? (({ ta, cats, eps, epsRaw, rqs, reentry, streak, rt }) => ({ ta, band: ta >= 70 ? '70+' : ta >= 60 ? '60-69' : 'floor-59', cats, eps, epsRaw, rqs: rqs ?? null, reentry: !!reentry, streak: streak ?? 0, rtCostPct: rt ?? null }))(pureEntrySnap.get(coin.addr)) : null,
+    pureInfo:          (pureModeEnabled && pureEntrySnap.get(coin.addr)?.t > Date.now() - 120000) ? (({ ta, cats, eps, epsRaw, rqs, reentry, streak, rt }) => ({ ta, band: ta >= 70 ? '70+' : ta >= 60 ? '60-69' : ta >= 50 ? '50-59' : ta >= 40 ? '40-49' : '30-39', cats, eps, epsRaw, rqs: rqs ?? null, reentry: !!reentry, streak: streak ?? 0, rtCostPct: rt ?? null }))(pureEntrySnap.get(coin.addr)) : null,
     heliusSec:         heliusSecByAddr.has(coin.addr) ? (({ ok, mintAuth, freezeAuth, program, ext, top1Pct, top10Pct }) => ({ ok, mintAuth, freezeAuth, program, ext, top1Pct, top10Pct }))(heliusSecByAddr.get(coin.addr)) : null,
     // Universal progressive trail state — gap % of ATH gain given back (Phase 3)
     slTrailMode: slTrailMode,            // locked at entry — never changes after ('30' or '50')
@@ -3336,7 +3336,7 @@ async function generateDiagnosticReport(isFinalReport = false) {
         _newRows.push((_row('PURE spec mode (all)', _pureT) || 'PURE: no trades') + ` | net $${net0(_pureT)}`);
         const _pRe = _pureT.filter(t => t.pureInfo?.reentry), _pFirst = _pureT.filter(t => !t.pureInfo?.reentry);
         const r1_ = _row('  pure first entries', _pFirst); if (r1_) _newRows.push(r1_);
-        for (const [bl, bf] of [['  pure TA floor–59', t => t.pureInfo?.ta < 60], ['  pure TA 60–69', t => t.pureInfo?.ta >= 60 && t.pureInfo?.ta < 70], ['  pure TA 70+', t => t.pureInfo?.ta >= 70]]) {
+        for (const [bl, bf] of [['  pure TA 30–39', t => t.pureInfo?.ta < 40], ['  pure TA 40–49', t => t.pureInfo?.ta >= 40 && t.pureInfo?.ta < 50], ['  pure TA 50–59', t => t.pureInfo?.ta >= 50 && t.pureInfo?.ta < 60], ['  pure TA 60–69', t => t.pureInfo?.ta >= 60 && t.pureInfo?.ta < 70], ['  pure TA 70+', t => t.pureInfo?.ta >= 70]]) {
           const rb_ = _pureT.filter(bf); const rr_ = _row(bl, rb_); if (rr_) _newRows.push(rr_ + ` | net $${net0(rb_)}`);
         }
         const r2_ = _row('  pure re-entries', _pRe); if (r2_) _newRows.push(r2_);
@@ -5031,9 +5031,9 @@ function nsForgetPosition(id) { nsEpsState.delete('p:' + id); nsEpsCache.delete(
 // ═══════════════════════════════════════════════════════════════════════════════
 let pureModeEnabled = true;
 const PURE = {
-  // Dec-15 (Manny): first entries are scored from the MINIMUM FLOOR — no separate TA bar. TA_MIN = D+M+S+B+T floors = 48.5, so the five category floors decide.
-  // Every trade is tagged with its entry TA band (floor–59 / 60–69 / 70+) so the spec bar (70) can be judged separately. Re-entry keeps TA >= 70 (RE_TA_MIN).
-  TA_MIN: 48.5, RE_TA_MIN: 70, FLOORS: { D: 10, M: 10, S: 6, B: 12.5, T: 10 }, EPS_MAX_STAGE: 1, EPS_RAW_MAX: 20,
+  // Dec-15 (Manny): first entries are scored from the MINIMUM FLOOR — no separate TA bar. TA_MIN = D+M+S+B+T floors; Dec-16 (Manny) floors lowered to 6/6/4/8/6 = 30, so the five category floors decide.
+  // Every trade is tagged with its entry TA band (30–39 / 40–49 / 50–59 / 60–69 / 70+) so the spec bar (70) can be judged separately. Re-entry keeps TA >= 70 (RE_TA_MIN).
+  TA_MIN: 30, RE_TA_MIN: 70, FLOORS: { D: 6, M: 6, S: 4, B: 8, T: 6 }, EPS_MAX_STAGE: 1, EPS_RAW_MAX: 20,
   STOP: { mult: [4, 3.5, 3, 2, 1], floors: [8, 6, 4, 2.5, 1], caps: [25, 20, 15, 10, 5], w: { v: 0.5, a: 0.75, q: 0.5, c: 0.25 }, VEL: 8, ACC: 3 },
   // Registry DYNAMICS.* — computed from the EPS score (smoothed), NOT from price. BAR_MS = one execution bar (my gap-fill: 5 s, the same
   // step the EPS smoothing already assumes). VLAG/ALAG = DYNAMICS.VELOCITY.LAG / ACCELERATION.LAG; DUR = DYNAMICS.DURATION.BARS per stage;
@@ -5052,10 +5052,23 @@ const pureLossStreak = new Map();    // addr → { n, day }
 const pureSuspended = new Map();     // addr → day string (3 losing cycles → no more re-entries that day)
 // Dec-15 diagnostics (no rule): how each category floor does ON ITS OWN, so the order of checks does not hide the binding one.
 const pureDiag = { n: 0, pass: { D: 0, M: 0, S: 0, B: 0, T: 0 }, all5: 0, sum: { D: 0, M: 0, S: 0, B: 0, T: 0 }, bHist: [0, 0, 0, 0, 0, 0], bParts: { bvi: 0, cvd: 0, bacc: 0 }, bMax: 0, mParts: { roc: 0, acc: 0, rsi: 0, macd: 0 }, top: new Map() };
+// Dec-16: floor results BY TA BAND — shows why coins scoring 40–60 never enter (which floor stops them, and how many are one floor short).
+const pureBandDiag = {};
+for (const b of ['<30', '30-39', '40-49', '50-59', '60-69', '70+']) pureBandDiag[b] = { n: 0, pass: { D: 0, M: 0, S: 0, B: 0, T: 0 }, all5: 0, fails: [0, 0, 0, 0, 0, 0], only: { D: 0, M: 0, S: 0, B: 0, T: 0 }, miss: { D: 0, M: 0, S: 0, B: 0, T: 0 } };
+function pureBandRecord(ta, c) {
+  const t = ta.taInternal || 0, bk = t < 30 ? '<30' : t < 40 ? '30-39' : t < 50 ? '40-49' : t < 60 ? '50-59' : t < 70 ? '60-69' : '70+', b = pureBandDiag[bk];
+  b.n++;
+  const failed = [];
+  for (const k of ['D', 'M', 'S', 'B', 'T']) { if ((c[k] || 0) >= PURE.FLOORS[k]) b.pass[k]++; else { failed.push(k); b.miss[k] += PURE.FLOORS[k] - (c[k] || 0); } }
+  b.fails[failed.length]++;
+  if (!failed.length) b.all5++;
+  if (failed.length === 1) b.only[failed[0]]++;
+}
 function pureDiagRecord(addr, ta) {
   try {
     const c = ta.taCats || {}, p = ta.details?.parts || {};
     if (c.D === undefined) return;
+    pureBandRecord(ta, c);
     const d = pureDiag; d.n++;
     for (const k of ['D', 'M', 'S', 'B', 'T']) { d.sum[k] += c[k] || 0; if ((c[k] || 0) >= PURE.FLOORS[k]) d.pass[k]++; }
     if (['D', 'M', 'S', 'B', 'T'].every(k => (c[k] || 0) >= PURE.FLOORS[k])) d.all5++;
@@ -6880,12 +6893,12 @@ async function pollTelegramCommands() {
           const rj = (o) => Object.keys(o).length ? Object.entries(o).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${String(k).replace(/[_*`\[\]]/g, ' ')} ${v}`).join(' · ') : 'none';
           await sendTelegram(
             `🧪 *PURE MODE: ${pureModeEnabled ? '✅ ON' : '⛔ OFF'}* · build \`${BUILD_LABEL}\`\n` +
-            `Entry: floors only (TA from ${PURE.TA_MIN}; tagged floor–59 / 60–69 / 70+) — floors D≥${PURE.FLOORS.D} M≥${PURE.FLOORS.M} S≥${PURE.FLOORS.S} B≥${PURE.FLOORS.B} T≥${PURE.FLOORS.T}, EPS stage ≤ ${PURE.EPS_MAX_STAGE} & raw < ${PURE.EPS_RAW_MAX}, Helius check\n` +
+            `Entry: floors only (TA from ${PURE.TA_MIN}; tagged 30–39 / 40–49 / 50–59 / 60–69 / 70+) — floors D≥${PURE.FLOORS.D} M≥${PURE.FLOORS.M} S≥${PURE.FLOORS.S} B≥${PURE.FLOORS.B} T≥${PURE.FLOORS.T}, EPS stage ≤ ${PURE.EPS_MAX_STAGE} & raw < ${PURE.EPS_RAW_MAX}, Helius check\n` +
             `Re-entry: ${PURE.COOLDOWN_BARS}-bar cooldown, TA ≥ ${PURE.RE_TA_MIN}, RQS ≥ ${PURE.RQS_MIN}, ${PURE.CONFIRM_BARS}-bar confirmation (2 losses → TA ≥ ${PURE.WHIP2.ta} / RQS ≥ ${PURE.WHIP2.rqs}; 3 → off for the day)\n` +
             `Gates (paper): liquidity by age (${PURE.PROFILE.name} profile: 10k/15k/20k/30k), sellability (sells seen), supported pools, fresh data before entry, Helius mint check. Round-trip cost is logged, not enforced.\n` +
             `Exits: initial stop → DYNAMIC4 ratchet (v/a/q/c from the EPS score) · EPS stage 5 exit · rug/liquidity safety nets · daily loss limit 30%. No TP, no old trails, no time limit.\n\n` +
             `_Since restart (${hrs}h):_\n` +
-            `Entry checks: *${ps.entryChecked}* · passed: *${ps.entryPassed}* (floor–59: ${ps.bands.b50 || 0} · 60–69: ${ps.bands.b60 || 0} · 70+: ${ps.bands.b70 || 0}) · rejected by: ${rj(ps.entryRejects)}\n` +
+            `Entry checks: *${ps.entryChecked}* · passed: *${ps.entryPassed}* (30–39: ${ps.bands.b30 || 0} · 40–49: ${ps.bands.b40 || 0} · 50–59: ${ps.bands.b50 || 0} · 60–69: ${ps.bands.b60 || 0} · 70+: ${ps.bands.b70 || 0}) · rejected by: ${rj(ps.entryRejects)}\n` +
             (() => {
               const d = pureDiag; if (!d.n) return '';
               const pc = (x) => Math.round(100 * x / d.n), av = (x, dp = 1) => (x / d.n).toFixed(dp);
@@ -6896,7 +6909,16 @@ async function pollTelegramCommands() {
                 `Buying pressure B spread: 0–2.5: ${d.bHist[0]} · 2.5–5: ${d.bHist[1]} · 5–7.5: ${d.bHist[2]} · 7.5–10: ${d.bHist[3]} · 10–12.5: ${d.bHist[4]} · 12.5+: ${d.bHist[5]} · best ${d.bMax}\n` +
                 `B parts (avg of max): txn-ratio ${av(d.bParts.bvi)}/8 · net flow ${av(d.bParts.cvd)}/7 · acceleration ${av(d.bParts.bacc)}/5 · unique buyers 0/5 (no data)\n` +
                 `M parts (avg of max): roc ${av(d.mParts.roc)}/7 · accel ${av(d.mParts.acc)}/5 · RSI ${av(d.mParts.rsi)}/4 · MACD ${av(d.mParts.macd)}/4\n` +
-                (top ? `Highest B seen per coin: ${top}\n` : '') + '\n';
+                (top ? `Highest B seen per coin: ${top}\n` : '') +
+                `\n📐 *Floors by TA band* (evaluations · pass rate per floor · all five · exactly one floor short → which · avg points short when failing)\n` +
+                ['30-39', '40-49', '50-59', '60-69', '70+'].map(bk => {
+                  const b = pureBandDiag[bk]; if (!b.n) return `${bk}: no data\n`;
+                  const pp = (k) => Math.round(100 * b.pass[k] / b.n) + '%';
+                  const sh = (k) => { const f = b.n - b.pass[k]; return f ? (b.miss[k] / f).toFixed(1) : '0'; };
+                  return `*${bk}*: ${b.n} evals · D ${pp('D')} M ${pp('M')} S ${pp('S')} B ${pp('B')} T ${pp('T')} · all five *${b.all5}*\n` +
+                    `   0 floors short: ${b.fails[0]} · 1: ${b.fails[1]} (D ${b.only.D} M ${b.only.M} S ${b.only.S} B ${b.only.B} T ${b.only.T}) · 2: ${b.fails[2]} · 3+: ${b.fails[3] + b.fails[4] + b.fails[5]}\n` +
+                    `   avg short by: D ${sh('D')} M ${sh('M')} S ${sh('S')} B ${sh('B')} T ${sh('T')}\n`;
+                }).join('') + '\n';
             })() +
             `Re-entry watching: *${pureReentryWatch.size}* now · armed ${ps.reWatched} · re-entered ${ps.reEntered} · dropped by cap ${ps.reExpired} · suspended ${ps.reSuspended}\n` +
             `Re-entry blocked by: ${rj(ps.reRejects)}\n` +
@@ -10627,7 +10649,7 @@ async function scanForEntries() {
             continue;
           }
           pureStats.entryPassed++;
-          { const _b = _pe.ta >= 70 ? 'b70' : _pe.ta >= 60 ? 'b60' : 'b50'; pureStats.bands[_b] = (pureStats.bands[_b] || 0) + 1; }
+          { const _b = _pe.ta >= 70 ? 'b70' : _pe.ta >= 60 ? 'b60' : _pe.ta >= 50 ? 'b50' : _pe.ta >= 40 ? 'b40' : 'b30'; pureStats.bands[_b] = (pureStats.bands[_b] || 0) + 1; }
           nsEntryEps.set(result.addr, { stage: _pe.eps, raw: _pe.epsRaw, model: 'new', t: Date.now() });
           pureEntrySnap.set(result.addr, { ta: _pe.ta, cats: _pe.cats, eps: _pe.eps, epsRaw: _pe.epsRaw, t: Date.now() });
           console.log(`[PURE-GATE] ✅ ${result.symbol} TA=${_pe.ta} ${JSON.stringify(_pe.cats)} EPS=${_pe.eps}/${_pe.epsRaw}`);

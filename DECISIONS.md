@@ -82,3 +82,6 @@ EPS overrides with numbers (severe selling, structural breakdown, severe liquidi
 ## E. Success criteria for the test (to agree before reading results)
 
 About 50 pure trades without rule changes. Net positive after fees and slippage, and average win larger than average loss. If it fails, change the spec's calibration (registry) — not the code — and re-run.
+
+26. **Floors lowered (Dec 16, Manny):** category floors D 6 / M 6 / S 4 / B 8 / T 6 (were 10 / 10 / 6 / 12.5 / 10). They add up to **30**, so TA_MIN = 30 (Manny said 34; the five numbers he gave sum to 30 — floors as written were applied). Departs from the spec's 60-80 thresholds (as in item 22). Entry bands tagged 30-39 / 40-49 / 50-59 / 60-69 / 70+.
+27. **Floors-by-TA-band probe (Dec 16):** `/purenew` shows, per TA band, how often each floor passes, all-five count, coins short by exactly one floor (which) and average points short. Diagnostics only.
