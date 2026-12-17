@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure14';
+const BUILD_TAG = 'dec2base-pure15';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -5183,21 +5183,25 @@ function pureDbgSample(pos, stage, sm, price) {
   if (g.samples.length > 90) g.samples.splice(1, 1);
 }
 const pureDbgPath = (id) => { const g = pureDbg.get(id); if (!g || !g.samples.length) return 'n/a'; return g.samples.slice(-8).map(x => `${Math.round(x[0] / 60)}m:s${x[1]}${x[2] !== null ? '/' + x[2] : ''}(${x[3] >= 0 ? '+' : ''}${x[3]}%)`).join(' → '); };
-const pureDbgTake = (id) => { const g = pureDbg.get(id); pureDbg.delete(id); return g ? { epsTrace: g.samples, stopTrigger: g.trigger, exitTickPrice: g.tick, exitFill: g.fill } : null; };
+const pureDbgTake = (id) => { const g = pureDbg.get(id); pureDbg.delete(id); return g ? { epsTrace: g.samples, stopTrigger: g.trigger, exitTickPrice: g.tick, exitFill: g.fill, prevPrice: g.prevPrice ?? null, prevAgeSec: g.prevAgeSec ?? null } : null; };
 // Dec-17 (Manny): did the trades that ended in a loss first go into profit? Highest / lowest price seen after entry, for EVERY position (pure and old).
 const posPeakTrack = new Map();   // pos.id → { hi, lo, tHi, t0 }
 function posPeakSample(pos, price) {
   if (!(price > 0) || !(pos.entryPrice > 0)) return;
   let k = posPeakTrack.get(pos.id);
   if (!k) { const t0 = pos.enteredAt ? new Date(pos.enteredAt).getTime() : Date.now(); k = { hi: Math.max(pos.entryPrice, pos.pureH || 0, pos.peakPrice || 0), lo: pos.entryPrice, tHi: Date.now(), t0 }; posPeakTrack.set(pos.id, k); }
-  if (price > k.hi) { k.hi = price; k.tHi = Date.now(); }
+  const _now = Date.now();
+  k.prevP = k.lastP ?? null; k.prevT = k.lastT ?? null;                       // the reading BEFORE this one (for the stop message)
+  if (k.lastT) { const gap = _now - k.lastT; k.maxGap = Math.max(k.maxGap || 0, gap); }
+  k.lastP = price; k.lastT = _now; k.n = (k.n || 0) + 1;
+  if (price > k.hi) { k.hi = price; k.tHi = _now; }
   if (price < k.lo) k.lo = price;
 }
 function posPeakTake(pos) {
   const k = posPeakTrack.get(pos.id); posPeakTrack.delete(pos.id);
   if (!k || !(pos.entryPrice > 0)) return null;
   const r1 = (x) => Math.round(x * 10) / 10;
-  return { peakGainPct: r1(100 * (k.hi / pos.entryPrice - 1)), lowGainPct: r1(100 * (k.lo / pos.entryPrice - 1)), minsToPeak: r1((k.tHi - k.t0) / 60000), heldMins: r1((Date.now() - k.t0) / 60000) };
+  return { peakGainPct: r1(100 * (k.hi / pos.entryPrice - 1)), lowGainPct: r1(100 * (k.lo / pos.entryPrice - 1)), minsToPeak: r1((k.tHi - k.t0) / 60000), heldMins: r1((Date.now() - k.t0) / 60000), ticks: k.n || 0, maxTickGapSec: r1((k.maxGap || 0) / 1000) };
 }
 const pureDynState = new Map();   // pos.id → { bars: [smoothed...], lastBar, stage, stageSince, cpe, lastT }
 function pureDynUpdate(id, smoothed, stage, now) {
@@ -9145,7 +9149,10 @@ async function monitorPositions() {
           try {
             const exitPnl = fillGain * pos.size * pos.remaining;
             const pnl     = (pos.pnl || 0) + exitPnl;
-            { const _g = pureDbgGet(pos.id); _g.trigger = pos.currentSL; _g.tick = price; _g.fill = exitFillPrice; }   // Dec-16: stop level vs price seen vs fill
+            const _pathTxt = pureDbgPath(pos.id);   // read BEFORE realClose (the trade record takes and clears it)
+            const _pk = posPeakTrack.get(pos.id);
+            const _prevTxt = _pk && _pk.prevP ? `$${fmtPrice(_pk.prevP)} ${((Date.now() - _pk.prevT) / 1000).toFixed(1)}s earlier` : 'n/a';
+            { const _g = pureDbgGet(pos.id); _g.trigger = pos.currentSL; _g.tick = price; _g.fill = exitFillPrice; _g.prevPrice = _pk?.prevP ?? null; _g.prevAgeSec = _pk?.prevT ? Math.round((Date.now() - _pk.prevT) / 100) / 10 : null; }   // Dec-16: stop level vs price seen vs fill
             const _result = await realClose(pos, exitFillPrice, reason, pnl);
             if (!_result?.ok) return false;
             await updateDailyStats(exitPnl, pnl > 0, isManual, calcExitFeeUsd(pos, price, exitFillPrice, pos.remaining, _result.exitImpactPct), pos.strategyId ?? null);
@@ -9156,7 +9163,7 @@ async function monitorPositions() {
               `${label}\n\n*${pos.symbol}* ${pos.strategyLabel} · _pure mode_\n` +
               `📥 Entry: $${fmtPrice(pos.entryPrice)} → Exit: $${fmtPrice(exitFillPrice)}\n` +
               `🛑 Stop: $${fmtPrice(pos.currentSL)} · price seen $${fmtPrice(price)} · fill $${fmtPrice(exitFillPrice)} (${((exitFillPrice / pos.currentSL - 1) * 100).toFixed(1)}% vs stop) · EPS stage ${stage} · peak $${fmtPrice(pos.pureH)}\n` +
-              `📈 EPS path: ${pureDbgPath(pos.id)}\n` +
+              `📈 EPS path: ${_pathTxt}\n⏱ Previous price reading: ${_prevTxt} · readings ${_pk?.n ?? '?'} · longest gap between readings ${_pk?.maxGap ? (_pk.maxGap / 1000).toFixed(1) + 's' : '?'}\n` +
               `${fmtTradeResult(pos.size, pnl)}\n🔁 Re-entry: ${note}\n🔗 [Chart](${pos.dexUrl})` +
               `${_result.txHash ? `\n📡 [Tx](https://solscan.io/tx/${_result.txHash})` : ''}`
             );
