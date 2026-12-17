@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure15';
+const BUILD_TAG = 'dec2base-pure16';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -2384,7 +2384,7 @@ async function _enterPositionInner(coin, overrides = {}) {
     taCatsAtEntry:     coinSwingState.get(coin.addr)?.taCats ?? null,
     epsStageAtEntry:   nsEntryEps.get(coin.addr)?.stage ?? null,
     pure:              !!(pureModeEnabled && !overrides.isManual && !overrides.isTracked && !overrides.isMoonBag && !overrides.isReinvest && (pureEntrySnap.get(coin.addr)?.t > Date.now() - 120000)),
-    pureInfo:          (pureModeEnabled && pureEntrySnap.get(coin.addr)?.t > Date.now() - 120000) ? (({ ta, cats, eps, epsRaw, rqs, reentry, streak, rt, ctx }) => ({ ctx: ctx ?? null, ta, band: ta >= 70 ? '70+' : ta >= 60 ? '60-69' : ta >= 50 ? '50-59' : ta >= 40 ? '40-49' : '30-39', cats, eps, epsRaw, rqs: rqs ?? null, reentry: !!reentry, streak: streak ?? 0, rtCostPct: rt ?? null }))(pureEntrySnap.get(coin.addr)) : null,
+    pureInfo:          (pureModeEnabled && pureEntrySnap.get(coin.addr)?.t > Date.now() - 120000) ? (({ ta, cats, eps, epsRaw, rqs, reentry, streak, rt, ctx, flow }) => ({ ctx: ctx ?? null, flow: flow || 'rolling', ta, band: ta >= 70 ? '70+' : ta >= 60 ? '60-69' : ta >= 50 ? '50-59' : ta >= 40 ? '40-49' : '30-39', cats, eps, epsRaw, rqs: rqs ?? null, reentry: !!reentry, streak: streak ?? 0, rtCostPct: rt ?? null }))(pureEntrySnap.get(coin.addr)) : null,
     heliusSec:         heliusSecByAddr.has(coin.addr) ? (({ ok, mintAuth, freezeAuth, program, ext, top1Pct, top10Pct }) => ({ ok, mintAuth, freezeAuth, program, ext, top1Pct, top10Pct }))(heliusSecByAddr.get(coin.addr)) : null,
     // Universal progressive trail state — gap % of ATH gain given back (Phase 3)
     slTrailMode: slTrailMode,            // locked at entry — never changes after ('30' or '50')
@@ -3350,6 +3350,7 @@ async function generateDiagnosticReport(isFinalReport = false) {
         const _cx = (f) => (t) => { const v = f(t.pureInfo?.ctx); return v !== null && v !== undefined && v; };
         for (const [bl, bf] of [['  pure EPS stage 0 at entry', t => t.pureInfo?.eps === 0], ['  pure EPS stage 1 at entry', t => t.pureInfo?.eps === 1],
             ['  pure ran <10% in 30m before', _cx(c => c?.chg30 != null && c.chg30 < 10)], ['  pure ran 10–30% in 30m before', _cx(c => c?.chg30 != null && c.chg30 >= 10 && c.chg30 < 30)], ['  pure ran 30%+ in 30m before', _cx(c => c?.chg30 != null && c.chg30 >= 30)],
+            ['  pure entered on REAL trade flow', t => t.pureInfo?.flow === 'trades'], ['  pure entered on rolling 5-min totals', t => t.pureInfo?.flow !== 'trades'],
             ['  pure ≤5% above VWAP', _cx(c => c?.vwapD != null && c.vwapD <= 5)], ['  pure >5% above VWAP', _cx(c => c?.vwapD != null && c.vwapD > 5)]]) {
           const rb_ = _pureT.filter(bf); const rr_ = _row(bl, rb_); if (rr_) _newRows.push(rr_ + ` | net $${net0(rb_)}`);
         }
@@ -4264,9 +4265,46 @@ function detectSwingPoints(candles, lookback = 2) {
  * Returns array of {ts, open, high, low, close, vol} oldest-first, or [].
  */
 const _ohlcvStats = { tries: 0, ok: 0, empty: 0, r429: 0, err: 0, paused: 0, throttled: 0, status: {} };
-const OHLCV_MAX_PER_MIN = 20;          // Dec-15: own budget for candle calls (GeckoTerminal free limit is about 30/min)
+const OHLCV_MAX_PER_MIN = 14;          // Dec-15: own budget for candle calls (GeckoTerminal free limit is about 30/min)
 const _ohlcvCallTimes = [];
 let _ohlcvPauseUntil = 0;     // Dec-15: set when the free API answers 429 — no calls until then
+// Dec-17 (Manny, option A): REAL trade flow. GeckoTerminal's free pool-trades endpoint (last 300 trades, each with time, direction, USD size) gives exact buy/sell
+// counts per minute, where the DexScreener snapshots only carry a rolling 5-minute total. Used for open pure positions (EPS) and for coins about to enter (TA),
+// both through nsBuildCandles so TA and EPS read the same numbers. Shares the ~30 calls/min free limit with the candle backfill (14 + 14 per min).
+const _tfStats = { tries: 0, ok: 0, r429: 0, err: 0, noMatch: 0, budget: 0, paused: 0, status: {}, usedEntry: 0 };
+const TRADE_MAX_PER_MIN = 14, TRADE_ENTRY_RESERVE = 6;   // open positions may use all 14; entry checks only the first 8
+const _tfCallTimes = [], _tfInflight = new Set();
+async function tfFetch(addr, pairAddress, chain, kind) {
+  try {
+    if (!addr || !pairAddress || _tfInflight.has(addr)) return false;
+    const now = Date.now(), cur = TRADE_FLOW.get(addr);
+    if (cur && now - cur.fetchedAt < (kind === 'pos' ? 15000 : 30000)) return true;       // fresh enough
+    if (now < _ohlcvPauseUntil) { _tfStats.paused++; return false; }
+    while (_tfCallTimes.length && now - _tfCallTimes[0] > 60000) _tfCallTimes.shift();
+    if (_tfCallTimes.length >= (kind === 'pos' ? TRADE_MAX_PER_MIN : TRADE_MAX_PER_MIN - TRADE_ENTRY_RESERVE)) { _tfStats.budget++; return false; }
+    _tfCallTimes.push(now); _tfInflight.add(addr); _tfStats.tries++;
+    try {
+      const r = await httpGet('api.geckoterminal.com', `/api/v2/networks/${String(chain || 'solana').toLowerCase()}/pools/${pairAddress}/trades`);
+      _tfStats.status[r.status] = (_tfStats.status[r.status] || 0) + 1;
+      if (r.status === 429) { _tfStats.r429++; _ohlcvPauseUntil = Date.now() + 45_000; return false; }
+      if (r.status !== 200) { _tfStats.err++; return false; }
+      const list = JSON.parse(r.body)?.data || [];
+      const trades = [];
+      for (const t of list) {
+        const a = t.attributes || {}, ts = Date.parse(a.block_timestamp);
+        if (!isFinite(ts)) continue;
+        const side = a.to_token_address === addr ? 1 : a.from_token_address === addr ? -1 : 0;     // buy = we receive the coin; sell = we send it
+        if (side) trades.push({ ts, side, usd: parseFloat(a.volume_in_usd) || 0 });
+      }
+      if (list.length && !trades.length) { _tfStats.noMatch++; return false; }                       // direction could not be read — do not use
+      trades.sort((x, y) => x.ts - y.ts);
+      TRADE_FLOW.set(addr, { fetchedAt: Date.now(), coverFrom: list.length >= 300 && trades.length ? trades[0].ts + 1000 : 0, trades });
+      _tfStats.ok++;
+      if (TRADE_FLOW.size > 80) for (const [k, v] of TRADE_FLOW) if (Date.now() - v.fetchedAt > 600000) TRADE_FLOW.delete(k);
+      return true;
+    } finally { _tfInflight.delete(addr); }
+  } catch (_e) { _tfStats.err++; return false; }
+}
 async function fetchOHLCV(pairAddress, network, timeframe, aggregate, limit = 50) {
   if (!pairAddress) return [];
   _ohlcvStats.tries++;
@@ -4655,7 +4693,25 @@ function nsBuildCandles(addr, candleMs) {
                  vol: s.vol || 0, buys: s.buys || 0, sells: s.sells || 0, liq: s.liq > 0 ? s.liq : 0 });
     }
   }
+  if (candleMs === 60000) { const tf = TRADE_FLOW.get(addr); if (tf && Date.now() - tf.fetchedAt < 120000) tfApply(out, tf); }
   return out;
+}
+// Dec-17: real per-candle trade counts replace the rolling 5-minute totals in the 1-minute candles of a coin that has a fresh trade list.
+// Candles older than the 300-trade window keep the rolling totals divided by 5 (same size scale, so ratios stay comparable). The live candle uses the last 60 s.
+const TRADE_FLOW = new Map();   // addr → { fetchedAt, coverFrom, trades:[{ts, side, usd}] }
+function tfApply(c, tf) {
+  const n = c.length;
+  const cnt = (from, to) => { let b = 0, s = 0; for (const t of tf.trades) if (t.ts >= from && t.ts < to) { if (t.side > 0) b++; else s++; } return [b, s]; };
+  for (let i = 0; i < n; i++) {
+    const x = c[i];
+    if (i === n - 1) {
+      const to = tf.fetchedAt + 1, from = to - 60000;
+      if (from >= tf.coverFrom) { const k = cnt(from, to); x.buys = k[0]; x.sells = k[1]; x.flowSrc = 'trades'; continue; }
+    } else if (x.ts >= tf.coverFrom && x.ts + 60000 <= tf.fetchedAt + 1) {
+      const k = cnt(x.ts, x.ts + 60000); x.buys = k[0]; x.sells = k[1]; x.flowSrc = 'trades'; continue;
+    }
+    x.buys = Math.round((x.buys || 0) / 5); x.sells = Math.round((x.sells || 0) / 5); x.flowSrc = 'scaled';
+  }
 }
 
 // ── Indicator primitives (recursive / Wilder) ────────────────────────────────
@@ -4815,7 +4871,7 @@ function nsFeatures(c) {
   const prior = vols.slice(Math.max(0, n - 11), n - 1).filter(v => v > 0);
   const rvol = (prior.length >= 6 && vols[n - 1] > 0) ? vols[n - 1] / nsMean(prior) : null;
   const flows = c.map(nsFlowOf);
-  return { n, closes, P, A, atrPct, e5, e9, e21, rsi, rsiP, hist, dmi, kama, vwap, rvol, flows,
+  return { n, closes, P, A, atrPct, e5, e9, e21, rsi, rsiP, hist, dmi, kama, vwap, rvol, flows, flowSrc: c[n - 1].flowSrc || 'rolling',
            pivots: nsPivots(c.slice(-40), 2), pivOffset: Math.max(0, n - 40) };
 }
 
@@ -5024,7 +5080,7 @@ function computeTATrendScoreNew(addr, ageMinutes) {
   const canEnter = t.ta >= NS_TA_ENTRY_MIN;
   return { directionScore: t.cats.D, strengthScore: t.cats.S, totalScore: Math.round(t.ta / 10), canEnter,
            entryMode: canEnter ? 'new' : 'belowMin', atr: F.A, taInternal: t.ta, taCats: t.cats, scoreModel: 'new',
-           details: { candles: c.length, parts: t.parts, cats: t.cats, ta: t.ta }, ctx: nsEntryCtx(addr, F) };
+           details: { candles: c.length, parts: t.parts, cats: t.cats, ta: t.ta, flow: F.flowSrc }, ctx: nsEntryCtx(addr, F) };
 }
 // Dec-16 diagnostics: what the coin was doing BEFORE the entry (price run-up over 15/30/60 min, distance above VWAP / EMA21, ATR%).
 function nsEntryCtx(addr, F) {
@@ -5153,10 +5209,10 @@ function pureSizePct(cats) {
 }
 
 // Entry evaluation shared by scan entries and re-entries. minTa lets whipsaw rules raise the bar.
-function pureEvalEntry(addr, ageMinutes, minTa = PURE.TA_MIN) {
+function pureEvalEntry(addr, ageMinutes, minTa = PURE.TA_MIN, quiet = false) {
   const ta = computeTATrendScoreNew(addr, ageMinutes);
   if (!ta || (ta.details?.reason || '').startsWith('noHistory')) return { ok: false, why: 'nodata' };
-  pureDiagRecord(addr, ta);
+  if (!quiet) pureDiagRecord(addr, ta);
   if (ta.taInternal < minTa) return { ok: false, why: 'ta', ta: ta.taInternal };
   const cats = ta.taCats || {};
   for (const k of Object.keys(PURE.FLOORS)) {
@@ -5167,7 +5223,7 @@ function pureEvalEntry(addr, ageMinutes, minTa = PURE.TA_MIN) {
   const raw = nsEpsDetail.get('c:' + addr)?.smoothed ?? null;
   if (stage > PURE.EPS_MAX_STAGE || (raw !== null && raw >= PURE.EPS_RAW_MAX)) return { ok: false, why: 'eps', ta: ta.taInternal, cats, eps: stage, epsRaw: raw };
   coinSwingState.set(addr, { ...ta, updatedAt: Date.now() });   // entry code reads ATR / model from here
-  return { ok: true, ta: ta.taInternal, cats, parts: ta.details?.parts || null, eps: stage, epsRaw: raw, ctx: ta.ctx || null };
+  return { ok: true, ta: ta.taInternal, cats, parts: ta.details?.parts || null, eps: stage, epsRaw: raw, ctx: ta.ctx || null, flow: ta.details?.flow || 'rolling' };
 }
 
 // ── Stop dynamics from the EPS score (registry DYNAMICS.*). One state per open position, fed by the smoothed EPS each monitor tick. ──
@@ -5372,7 +5428,8 @@ async function processPureReentry(positions) {
       const barsSince = Math.floor(now / cs) - Math.floor(w.exitTime / cs);
       if (barsSince < PURE.COOLDOWN_BARS + 1) { rej('cooldown'); continue; }
 
-      const ev = pureEvalEntry(addr, age, needTa);
+      let ev = pureEvalEntry(addr, age, needTa);
+      if ((ev.ok || ev.why === 'floor_B') && pair.pairAddress && await tfFetch(addr, pair.pairAddress, w.chain, 'entry')) { nsEpsCache.delete('c:' + addr); ev = pureEvalEntry(addr, age, needTa, true); }
       if (ev.ta !== undefined) w.taNow = ev.ta;
       if (!ev.ok) { w.okBars = []; rej(ev.why); continue; }
       const q = pureRqs(addr, age, ev);
@@ -5406,7 +5463,7 @@ async function processPureReentry(positions) {
         buyPct: (buys + sells) > 0 ? buys / (buys + sells) * 100 : 50, chain: w.chain, strategy, dexUrl: w.dexUrl,
         ageMinutes: age, ageDays: age / 1440, score: w.score || 60, ch1: null, _pureReentry: true, _prevExitPrice: w.exitPrice,
       };
-      pureEntrySnap.set(addr, { ta: ev.ta, cats: ev.cats, eps: ev.eps, epsRaw: ev.epsRaw, rqs: q.rqs, reentry: true, streak: w.streak, ctx: ev.ctx || null, t: Date.now() });
+      pureEntrySnap.set(addr, { ta: ev.ta, cats: ev.cats, eps: ev.eps, epsRaw: ev.epsRaw, rqs: q.rqs, reentry: true, streak: w.streak, ctx: ev.ctx || null, flow: ev.flow || 'rolling', t: Date.now() });
       const pos = await enterPosition(coin);
       if (!pos) { enteredToday.delete(addr); pureEntrySnap.delete(addr); continue; }
       pureReentryWatch.delete(addr); pureDynState.delete('w:' + addr);
@@ -7006,6 +7063,7 @@ async function pollTelegramCommands() {
             })() +
             `Re-entry watching: *${pureReentryWatch.size}* now · armed ${ps.reWatched} · re-entered ${ps.reEntered} · dropped by cap ${ps.reExpired} · dropped dead (liq <25% of min for 2h) ${ps.reDead} · suspended ${ps.reSuspended}\n` +
             `Re-entry blocked by: ${rj(ps.reRejects)}\n` +
+            `📡 Real trade flow: lookups ok ${_tfStats.ok}/${_tfStats.tries} · rate-limited ${_tfStats.r429} · errors ${_tfStats.err} · direction unreadable ${_tfStats.noMatch} · skipped (budget) ${_tfStats.budget} · paused ${_tfStats.paused} · entry checks that used it ${_tfStats.usedEntry} · coins with fresh flow now ${[...TRADE_FLOW.values()].filter(v => Date.now() - v.fetchedAt < 120000).length} · HTTP ${Object.entries(_tfStats.status).map(([k, v]) => k + '×' + v).join(' ') || '-'}\n` +
             (pureReentryWatch.size ? `Watch list (coin · mins since exit · age · liquidity vs minimum · TA · RQS · last block):\n` + [...pureReentryWatch.values()].slice(0, 12).map(w => `  ${w.symbol} · ${Math.round((Date.now() - w.exitTime) / 60000)}m · ${w.ageNow ? (w.ageNow < 120 ? Math.round(w.ageNow) + 'm' : (w.ageNow / 60).toFixed(1) + 'h') : '?'} · ${w.liqNow ? '$' + Math.round(w.liqNow / 1000) + 'k/$' + Math.round((w.minLiq || 0) / 1000) + 'k' : '?'} · TA ${w.taNow ?? '?'} · RQS ${w.rqsNow ?? '?'} · ${w.why || 'new'}\n`).join('') : '') +
             (ps.lastRqs.length ? `Recent RQS: ${ps.lastRqs.slice(-5).map(x => `${x.sym} ${x.rqs}`).join(' · ')}\n` : '') +
             `Open pure positions: *${open.length}* · peak open at once since restart: *${ps.peakOpen}* (no slot cap)\n` +
@@ -9137,6 +9195,7 @@ async function monitorPositions() {
       try {
         if (closingNow.has(pos.id)) continue;
         pos.pureH = Math.max(pos.pureH || 0, pos.entryPrice, pos.peakPrice || 0, price);
+        if (pos.pairAddress) tfFetch(pos.address, pos.pairAddress, pos.chain, 'pos').catch(() => {});   // Dec-17: real trade flow for EPS (background, never blocks the tick)
         let _st = null;
         try { _st = computeExitPressureScoreNew(pos); } catch (_e) { /* keep last stage */ }
         if (_st !== null && _st !== undefined) pos.pureStage = _st;
@@ -9155,6 +9214,7 @@ async function monitorPositions() {
             const _ls = (pureDbg.get(pos.id)?.samples || []).slice(-1)[0];
             const _partsTxt = _ls && _ls[4] !== null ? `raw ${_ls[4]} = exhaustion ${_ls[5]} + momentum-decay ${_ls[6]} + selling ${_ls[7]} + divergence ${_ls[8]} + reversal ${_ls[9]}` : 'n/a';
             const _pk = posPeakTrack.get(pos.id);
+            const _tfc = TRADE_FLOW.get(pos.address), _flowTxt = _tfc && Date.now() - _tfc.fetchedAt < 120000 ? `real trades (${Math.round((Date.now() - _tfc.fetchedAt) / 1000)}s old)` : 'rolling 5-min totals';
             const _prevTxt = _pk && _pk.prevP ? `$${fmtPrice(_pk.prevP)} ${((Date.now() - _pk.prevT) / 1000).toFixed(1)}s earlier` : 'n/a';
             { const _g = pureDbgGet(pos.id); _g.trigger = pos.currentSL; _g.tick = price; _g.fill = exitFillPrice; _g.prevPrice = _pk?.prevP ?? null; _g.prevAgeSec = _pk?.prevT ? Math.round((Date.now() - _pk.prevT) / 100) / 10 : null; }   // Dec-16: stop level vs price seen vs fill
             const _result = await realClose(pos, exitFillPrice, reason, pnl);
@@ -9167,7 +9227,7 @@ async function monitorPositions() {
               `${label}\n\n*${pos.symbol}* ${pos.strategyLabel} · _pure mode_\n` +
               `📥 Entry: $${fmtPrice(pos.entryPrice)} → Exit: $${fmtPrice(exitFillPrice)}\n` +
               `🛑 Stop: $${fmtPrice(pos.currentSL)} · price seen $${fmtPrice(price)} · fill $${fmtPrice(exitFillPrice)} (${((exitFillPrice / pos.currentSL - 1) * 100).toFixed(1)}% vs stop) · EPS stage ${stage} · peak $${fmtPrice(pos.pureH)}\n` +
-              `📈 EPS path (s=seconds since entry): ${_pathTxt}\n🧩 Last EPS parts: ${_partsTxt}\n⏱ Previous price reading: ${_prevTxt} · readings ${_pk?.n ?? '?'} · longest gap between readings ${_pk?.maxGap ? (_pk.maxGap / 1000).toFixed(1) + 's' : '?'}\n` +
+              `📈 EPS path (s=seconds since entry): ${_pathTxt}\n🧩 Last EPS parts: ${_partsTxt}\n📡 Flow data: ${_flowTxt}\n⏱ Previous price reading: ${_prevTxt} · readings ${_pk?.n ?? '?'} · longest gap between readings ${_pk?.maxGap ? (_pk.maxGap / 1000).toFixed(1) + 's' : '?'}\n` +
               `${fmtTradeResult(pos.size, pnl)}\n🔁 Re-entry: ${note}\n🔗 [Chart](${pos.dexUrl})` +
               `${_result.txHash ? `\n📡 [Tx](https://solscan.io/tx/${_result.txHash})` : ''}`
             );
@@ -10738,7 +10798,13 @@ async function scanForEntries() {
         // ── PURE MODE ENTRY GATE (Dec-14) — spec entry: TA≥70, category floors, EPS stage≤1 & raw<20 ──
         if (pureModeEnabled) {
           pureStats.entryChecked++;
-          const _pe = pureEvalEntry(result.addr, result.ageMinutes || 0);
+          let _pe = pureEvalEntry(result.addr, result.ageMinutes || 0);
+          // Dec-17: buying pressure decides here → read the real trades before judging (1 call, shared budget; falls back to the rolling totals if unavailable)
+          if ((_pe.ok || _pe.why === 'floor_B') && result.pairAddress && await tfFetch(result.addr, result.pairAddress, result.chain, 'entry')) {
+            nsEpsCache.delete('c:' + result.addr);
+            _pe = pureEvalEntry(result.addr, result.ageMinutes || 0, PURE.TA_MIN, true);
+            if (_pe.flow === 'trades') _tfStats.usedEntry++;
+          }
           if (!_pe.ok) {
             pureRej(pureStats.entryRejects, _pe.why);
             console.log(`[PURE-GATE] ❌ ${result.symbol} ${_pe.why}${_pe.ta !== undefined ? ` TA=${_pe.ta}` : ''}${_pe.eps !== undefined ? ` EPS=${_pe.eps}/${_pe.epsRaw}` : ''}`);
@@ -10748,7 +10814,7 @@ async function scanForEntries() {
           pureStats.entryPassed++;
           { const _b = _pe.ta >= 70 ? 'b70' : _pe.ta >= 60 ? 'b60' : _pe.ta >= 50 ? 'b50' : _pe.ta >= 40 ? 'b40' : 'b30'; pureStats.bands[_b] = (pureStats.bands[_b] || 0) + 1; }
           nsEntryEps.set(result.addr, { stage: _pe.eps, raw: _pe.epsRaw, model: 'new', t: Date.now() });
-          pureEntrySnap.set(result.addr, { ta: _pe.ta, cats: _pe.cats, eps: _pe.eps, epsRaw: _pe.epsRaw, ctx: _pe.ctx || null, t: Date.now() });
+          pureEntrySnap.set(result.addr, { ta: _pe.ta, cats: _pe.cats, eps: _pe.eps, epsRaw: _pe.epsRaw, ctx: _pe.ctx || null, flow: _pe.flow || 'rolling', t: Date.now() });
           console.log(`[PURE-GATE] ✅ ${result.symbol} TA=${_pe.ta} ${JSON.stringify(_pe.cats)} EPS=${_pe.eps}/${_pe.epsRaw}`);
         }
 
