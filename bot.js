@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure16';
+const BUILD_TAG = 'dec2base-pure17';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -3003,6 +3003,7 @@ async function logDiagnosticTrade(pos, exitPrice, exitReason, pnl) {
     await db.collection('diagnostic_trades').add(record);
     invalidateDiagCache(); // new trade written — next read gets fresh data
     diagnosticTradeCount++;
+    if (record.pure) { try { calibOnClose(record); } catch (_ce) { console.log('[CALIB] error: ' + _ce.message); } }   // Dec-17: calibration engine
     console.log(`[PAPER-LOG] Trade #${diagnosticTradeCount}: ${pos.symbol} ${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(1)}% pnl:${(pnl||0).toFixed(2)} → ${record.outcome}`);
   } catch(e) {
     console.warn('[PAPER-LOG] logDiagnosticTrade error:', e.message);
@@ -7020,6 +7021,12 @@ async function pollTelegramCommands() {
         return;
       }
 
+      if (text === '/calib' || text.startsWith('/calib ')) {
+        try { const p = text.split(/\s+/); await sendTelegramLong(calibCommand(p[1] || '', p[2])); }
+        catch (e) { await sendTelegram(`⚠️ /calib error: ${e.message}`); }
+        return;
+      }
+
       if (text === '/purenew' || text.startsWith('/purenew ')) {
         // Dec-14: pure spec mode — new entry gate, RQS re-entry and DYNAMIC4 stop, old decision layers bypassed for these trades
         try {
@@ -7779,6 +7786,160 @@ async function loadPureState() {
     console.log(`[PURE-STATE] restored ${pureReentryWatch.size} watched coins, ${pureLossStreak.size} loss streaks, ${pureSuspended.size} suspended today`);
   } catch (e) { console.log(`[PURE-STATE] load error: ${e.message}`); }
 }
+// ── Dec-17 calibration engine (Manny): closed-loop feedback on the pure-mode entry settings ──────────────────────────────────────────────
+// After every closed pure trade the engine files the trade (TA total, five TA parts, EPS at entry, net result after fees). A setting is moved
+// ONE small step only when the trades that entered close to that setting's edge keep losing (>=3 trades, <=20% wins, avg < -5%). The next 5 trades
+// judge the step; if they are worse it is reverted. Every BATCH of closed trades is checked against the target (avg net per trade, stage 1 = +1%,
+// stage 2 = +3% after two passes; and avg win >= avg loss). When the target is met the engine only watches. If a day has fewer than minPerDay
+// pure entries, the oldest tightening is relaxed one step. All limits are hard bounds; every change goes to Telegram. Off: /calib off.
+const CALIB = {
+  on: true, batch: 30, minPerDay: 10, stage: 1, passes: 0, met: false, targetOv: null,
+  n: 0, trades: [], changes: [], hist: [], frozen: {}, since: {}, probation: null, lastBatchN: 0, lastBatch: null,
+  dayKey: null, entriesToday: 0, entriesYesterday: null,
+};
+const CALIB_BASE = { FLOORS: { ...PURE.FLOORS }, TA_MIN: PURE.TA_MIN, EPS_RAW_MAX: PURE.EPS_RAW_MAX };
+const CALIB_LIM = { D: [6, 14], M: [6, 14], S: [4, 10], B: [8, 16], T: [6, 14], TA: [30, 60], EPS: [10, 20] };
+const CALIB_KEYS = ['D', 'M', 'S', 'B', 'T', 'TA', 'EPS'];
+const calibGet = (k) => k === 'TA' ? PURE.TA_MIN : k === 'EPS' ? PURE.EPS_RAW_MAX : PURE.FLOORS[k];
+const calibSet = (k, v) => { if (k === 'TA') PURE.TA_MIN = v; else if (k === 'EPS') PURE.EPS_RAW_MAX = v; else PURE.FLOORS[k] = v; };
+const calibStep = (k) => k === 'TA' ? 2 : k === 'EPS' ? -2 : 1;
+const calibName = (k) => k === 'TA' ? 'TA minimum' : k === 'EPS' ? 'EPS raw cap' : ({ D: 'Direction', M: 'Momentum', S: 'Structure', B: 'Buying pressure', T: 'Trend' })[k] + ' floor';
+const calibTarget = () => CALIB.targetOv ?? (CALIB.stage >= 2 ? 3 : 1);
+const calibAvg = (a) => a.length ? a.reduce((s, x) => s + x, 0) / a.length : 0;
+function calibLog(msg) { CALIB.hist.push(new Date().toISOString().slice(5, 16).replace('T', ' ') + ' ' + msg); if (CALIB.hist.length > 40) CALIB.hist.shift(); }
+function calibTell(msg) { sendTelegram(msg).catch(() => {}); }
+// Is this trade in the "weak zone" of setting k (it entered close to the edge of that setting)?
+function calibInZone(k, t) {
+  if (k === 'TA') return t.ta !== null && t.ta < PURE.TA_MIN + 8;
+  if (k === 'EPS') return t.er !== null && t.er >= PURE.EPS_RAW_MAX - 8;
+  const v = t.c && t.c[k]; return typeof v === 'number' && v < PURE.FLOORS[k] + 3;
+}
+function calibZoneStats(k) {
+  const from = CALIB.since[k] || 0;
+  const z = CALIB.trades.filter(t => t.i > from && calibInZone(k, t)).slice(-40);
+  return { n: z.length, wins: z.filter(t => t.net > 0).length, avg: calibAvg(z.map(t => t.net)) };
+}
+function calibOnClose(rec) {
+  const size = rec.size || 0; if (!size) return;
+  const info = rec.pureInfo || {}, c = info.cats || rec.taCats || null;
+  const t = { i: ++CALIB.n, ts: Date.now(), net: +((rec.pnl || 0) / size * 100).toFixed(2), ta: typeof info.ta === 'number' ? info.ta : (rec.taInternal ?? null),
+    c: c ? { D: c.D ?? null, M: c.M ?? null, S: c.S ?? null, B: c.B ?? null, T: c.T ?? null } : null, er: typeof info.epsRaw === 'number' ? info.epsRaw : null, flow: info.flow || 'rolling' };
+  CALIB.trades.push(t); if (CALIB.trades.length > 300) CALIB.trades.shift();
+  // 1) judge a step taken earlier: the next 5 trades against the 5 before it
+  const pr = CALIB.probation;
+  if (pr && CALIB.n - pr.startN >= 5) {
+    const after = CALIB.trades.filter(x => x.i > pr.startN).slice(0, 5).map(x => x.net), a = calibAvg(after);
+    if (a < pr.prevAvg - 1 && a < 0) {
+      calibSet(pr.key, pr.from); CALIB.changes = CALIB.changes.filter(c2 => c2 !== pr.ch && c2.key !== pr.key); CALIB.frozen[pr.key] = CALIB.n + 20; CALIB.since[pr.key] = CALIB.n;
+      calibLog(`REVERT ${pr.key} ${pr.to}→${pr.from}`);
+      calibTell(`↩️ *Calibration reverted* — ${calibName(pr.key)} back to ${pr.from}.\nThe 5 trades after the change averaged ${a.toFixed(1)}% vs ${pr.prevAvg.toFixed(1)}% before. Frozen for 20 trades.`);
+    } else { calibLog(`KEEP ${pr.key} ${pr.to} (next 5: ${a.toFixed(1)}% vs ${pr.prevAvg.toFixed(1)}%)`); }
+    CALIB.probation = null;
+  }
+  // 2) batch review against the target
+  if (CALIB.n - CALIB.lastBatchN >= CALIB.batch) calibBatch();
+  // 3) one small step if a setting keeps losing at its edge (not while a step is on probation, not once the target is met)
+  if (CALIB.on && !CALIB.met && !CALIB.probation && t.net < 0) {
+    let best = null;
+    for (const k of CALIB_KEYS) {
+      if ((CALIB.frozen[k] || 0) > CALIB.n || !calibInZone(k, t)) continue;
+      const nx = calibGet(k) + calibStep(k), [lo, hi] = CALIB_LIM[k];
+      if (nx < lo || nx > hi) continue;
+      const s = calibZoneStats(k);
+      if (s.n >= 3 && s.wins / s.n <= 0.2 && s.avg < -5) { const sc = s.n * Math.abs(s.avg); if (!best || sc > best.sc) best = { k, s, sc, nx }; }
+    }
+    if (best) {
+      const k = best.k, from = calibGet(k), prev5 = CALIB.trades.slice(-6, -1).map(x => x.net);
+      calibSet(k, best.nx);
+      const ch = { key: k, from, to: best.nx, t: Date.now() }; CALIB.changes.push(ch);
+      CALIB.since[k] = CALIB.n; CALIB.probation = { key: k, from, to: best.nx, startN: CALIB.n, prevAvg: calibAvg(prev5), ch };
+      calibLog(`STEP ${k} ${from}→${best.nx} (${best.s.n} edge trades, ${best.s.wins} won, avg ${best.s.avg.toFixed(1)}%)`);
+      calibTell(`🎛 *Calibration step* — ${calibName(k)} ${from} → ${best.nx}\nReason: ${best.s.n} trades entered near that edge, ${best.s.wins} won, average ${best.s.avg.toFixed(1)}%.\nNext 5 trades will judge it (reverted if worse).`);
+    }
+  }
+  calibSave().catch(() => {});
+}
+function calibBatch() {
+  const b = CALIB.trades.filter(t => t.i > CALIB.lastBatchN).slice(0, CALIB.batch); if (b.length < CALIB.batch) return;
+  CALIB.lastBatchN = b[b.length - 1].i;
+  const w = b.filter(t => t.net > 0), l = b.filter(t => t.net <= 0), avg = calibAvg(b.map(t => t.net)), aw = calibAvg(w.map(t => t.net)), al = Math.abs(calibAvg(l.map(t => t.net)));
+  const tgt = calibTarget(), pass = avg >= tgt && (!l.length || aw >= al);
+  CALIB.lastBatch = { at: Date.now(), n: b.length, avg, winPct: w.length / b.length * 100, aw, al, tgt, pass, stage: CALIB.stage };
+  if (pass) { CALIB.passes++; if (CALIB.targetOv === null && CALIB.stage === 1 && CALIB.passes >= 2) { CALIB.stage = 2; CALIB.passes = 0; CALIB.met = false; } else if (CALIB.targetOv !== null || CALIB.stage === 2) CALIB.met = true; }
+  else { CALIB.passes = 0; CALIB.met = false; }
+  calibLog(`BATCH ${b.length}: avg ${avg.toFixed(1)}% win ${(w.length / b.length * 100).toFixed(0)}% target ${tgt}% → ${pass ? 'PASS' : 'below'}`);
+  calibTell(`📊 *Calibration batch review* (${b.length} trades)\nAverage net per trade: *${avg >= 0 ? '+' : ''}${avg.toFixed(2)}%* (target +${tgt}%) · wins ${w.length}/${b.length} (${(w.length / b.length * 100).toFixed(0)}%)\nAvg win ${aw.toFixed(1)}% · avg loss −${al.toFixed(1)}%\n` +
+    `${pass ? (CALIB.met ? '✅ Target met — watching only, adjusting resumes if a batch falls short.' : `✅ Passed (${CALIB.passes}/2 at stage ${CALIB.stage}).`) : '⏳ Below target — adjusting continues.'}`);
+}
+// Day roll: too few entries yesterday → relax the oldest tightening one step
+function calibDayCheck() {
+  const d = pureDay(); if (CALIB.dayKey === d) return;
+  if (CALIB.dayKey !== null) {
+    CALIB.entriesYesterday = CALIB.entriesToday;
+    if (CALIB.on && CALIB.entriesToday < CALIB.minPerDay && CALIB.changes.length && !CALIB.probation) {
+      const ch = CALIB.changes[0], k = ch.key, back = calibGet(k) - calibStep(k);
+      calibSet(k, back); CALIB.since[k] = CALIB.n;
+      if ((calibStep(k) > 0 && back <= ch.from) || (calibStep(k) < 0 && back >= ch.from)) CALIB.changes.shift(); else ch.to = back;
+      calibLog(`RELAX ${k} → ${back} (only ${CALIB.entriesToday} entries yesterday)`);
+      calibTell(`🔓 *Calibration relaxed* — ${calibName(k)} → ${back}. Only ${CALIB.entriesToday} pure entries yesterday (minimum ${CALIB.minPerDay}).`);
+    }
+  }
+  CALIB.dayKey = d; CALIB.entriesToday = 0; calibSave().catch(() => {});
+}
+function calibOpened() { calibDayCheck(); CALIB.entriesToday++; }
+function calibStatusText() {
+  const lb = CALIB.lastBatch, last = CALIB.trades.slice(-10);
+  const vals = `D ${PURE.FLOORS.D} · M ${PURE.FLOORS.M} · S ${PURE.FLOORS.S} · B ${PURE.FLOORS.B} · T ${PURE.FLOORS.T} · TA min ${PURE.TA_MIN} · EPS raw cap ${PURE.EPS_RAW_MAX}`;
+  const base = `D ${CALIB_BASE.FLOORS.D} · M ${CALIB_BASE.FLOORS.M} · S ${CALIB_BASE.FLOORS.S} · B ${CALIB_BASE.FLOORS.B} · T ${CALIB_BASE.FLOORS.T} · TA min ${CALIB_BASE.TA_MIN} · EPS raw cap ${CALIB_BASE.EPS_RAW_MAX}`;
+  return `🎛 *Calibration engine* — ${CALIB.on ? 'ON' : 'OFF'}${CALIB.met ? ' · target met (watching)' : ''}\n` +
+    `Target: avg net per trade ≥ +${calibTarget()}% after fees${CALIB.targetOv === null ? ` (stage ${CALIB.stage}; +1% → +3% after 2 passes)` : ' (set by you)'} and avg win ≥ avg loss · batch ${CALIB.batch} trades · minimum ${CALIB.minPerDay} entries/day\n` +
+    `Trades seen: ${CALIB.n} · next review in ${Math.max(0, CALIB.batch - (CALIB.n - CALIB.lastBatchN))} trades · entries today ${CALIB.entriesToday}${CALIB.entriesYesterday !== null ? ` (yesterday ${CALIB.entriesYesterday})` : ''}\n` +
+    `Now:  ${vals}\nSpec: ${base}\n` +
+    (CALIB.changes.length ? `Active changes: ${CALIB.changes.map(c => `${c.key} ${c.from}→${calibGet(c.key)}`).join(', ')}\n` : 'Active changes: none\n') +
+    (CALIB.probation ? `On probation: ${CALIB.probation.key} ${CALIB.probation.from}→${CALIB.probation.to} (${Math.max(0, 5 - (CALIB.n - CALIB.probation.startN))} trades left)\n` : '') +
+    (lb ? `Last batch: avg ${lb.avg.toFixed(2)}% · win ${lb.winPct.toFixed(0)}% · avg win ${lb.aw.toFixed(1)}% · avg loss −${lb.al.toFixed(1)}% → ${lb.pass ? 'PASS' : 'below target'}\n` : 'No batch finished yet.\n') +
+    (last.length ? `Last ${last.length} trades (net %): ${last.map(t => (t.net >= 0 ? '+' : '') + t.net.toFixed(0)).join(' ')}\n` : '') +
+    (CALIB.hist.length ? `\nRecent log:\n${CALIB.hist.slice(-8).join('\n')}\n` : '') +
+    `\nCommands: /calib on|off · /calib target N · /calib auto · /calib batch N · /calib min N · /calib reset`;
+}
+function calibCommand(arg, val) {
+  const n = Number(val);
+  if (arg === 'on' || arg === 'off') { CALIB.on = arg === 'on'; calibLog(`engine ${arg}`); }
+  else if (arg === 'target' && Number.isFinite(n) && n > -50 && n < 100) { CALIB.targetOv = n; CALIB.met = false; CALIB.passes = 0; calibLog(`target set ${n}%`); }
+  else if (arg === 'auto') { CALIB.targetOv = null; CALIB.met = false; calibLog('target back to staged'); }
+  else if (arg === 'batch' && n >= 5 && n <= 200) { CALIB.batch = Math.round(n); calibLog(`batch ${CALIB.batch}`); }
+  else if (arg === 'min' && n >= 0 && n <= 500) { CALIB.minPerDay = Math.round(n); calibLog(`min/day ${CALIB.minPerDay}`); }
+  else if (arg === 'reset') { for (const k of CALIB_KEYS) calibSet(k, k === 'TA' ? CALIB_BASE.TA_MIN : k === 'EPS' ? CALIB_BASE.EPS_RAW_MAX : CALIB_BASE.FLOORS[k]); CALIB.changes = []; CALIB.probation = null; CALIB.frozen = {}; CALIB.since = Object.fromEntries(CALIB_KEYS.map(k => [k, CALIB.n])); CALIB.met = false; CALIB.stage = 1; CALIB.passes = 0; calibLog('reset to spec values'); }
+  calibSave().catch(() => {});
+  return calibStatusText();
+}
+let _calibSaved = '';
+async function calibSave() {
+  if (!db) return;
+  try {
+    const payload = JSON.stringify({ ...CALIB, values: { FLOORS: PURE.FLOORS, TA_MIN: PURE.TA_MIN, EPS_RAW_MAX: PURE.EPS_RAW_MAX } });
+    if (payload === _calibSaved) return;
+    await db.collection('paper_config').doc('calib_state').set({ savedAt: Date.now(), data: payload });
+    _calibSaved = payload;
+  } catch (e) { console.log(`[CALIB] save error: ${e.message}`); }
+}
+async function calibLoad() {
+  CALIB.dayKey = pureDay();
+  if (!db) return;
+  try {
+    const doc = await db.collection('paper_config').doc('calib_state').get();
+    if (!doc.exists) { console.log('[CALIB] nothing saved yet'); return; }
+    const x = JSON.parse(doc.data().data || '{}');
+    for (const k of Object.keys(CALIB)) if (x[k] !== undefined) CALIB[k] = x[k];
+    const v = x.values || {};
+    for (const k of ['D', 'M', 'S', 'B', 'T']) if (v.FLOORS && Number.isFinite(v.FLOORS[k])) PURE.FLOORS[k] = Math.min(CALIB_LIM[k][1], Math.max(CALIB_LIM[k][0], v.FLOORS[k]));
+    if (Number.isFinite(v.TA_MIN)) PURE.TA_MIN = Math.min(CALIB_LIM.TA[1], Math.max(CALIB_LIM.TA[0], v.TA_MIN));
+    if (Number.isFinite(v.EPS_RAW_MAX)) PURE.EPS_RAW_MAX = Math.min(CALIB_LIM.EPS[1], Math.max(CALIB_LIM.EPS[0], v.EPS_RAW_MAX));
+    CALIB.probation = null; if (CALIB.dayKey !== pureDay()) { /* day rolled while the bot was down: counted at the next entry/check */ }
+    console.log(`[CALIB] restored: ${CALIB.n} trades, floors ${JSON.stringify(PURE.FLOORS)} TA_MIN ${PURE.TA_MIN} EPS cap ${PURE.EPS_RAW_MAX}`);
+  } catch (e) { console.log(`[CALIB] load error: ${e.message}`); }
+}
+
 async function loadHistoryFromFirestore() {
   if (!db) return;
   try {
@@ -11201,7 +11362,7 @@ async function scanForEntries() {
       enteredToday.delete(coin.addr); // no position created — release the reservation
       continue; // null = real mode with no matching wallet for this chain
     }
-    if (pos.pure) pureStats.opened++;
+    if (pos.pure) { pureStats.opened++; try { calibOpened(); } catch (_e) { /* engine must never block an entry */ } }
     alertCooldown.set(coin.addr, Date.now()); // set AFTER successful entry to avoid 30-min lockout on failure
     positions.push(pos);
     slotCount[coin.strategy.id]++;
@@ -11487,6 +11648,8 @@ async function main() {
 
   await loadHistoryFromFirestore();                      // Dec-15: candle history from before the restart
   await loadPureState();                                 // Dec-15: re-entry watch list, loss streaks, suspended coins
+  await calibLoad();                                     // Dec-17: calibration engine state + calibrated floors
+  setInterval(() => { try { calibDayCheck(); } catch (_e) {} calibSave().catch(() => {}); }, 300_000);
   setInterval(() => { saveHistoryToFirestore('timer').catch(() => {}); }, PH_SAVE_MS);
   setInterval(() => { savePureState('timer').catch(() => {}); }, 60_000);
 
@@ -11571,7 +11734,7 @@ let _shuttingDown = false;
 for (const _sig of ['SIGTERM', 'SIGINT']) {
   process.on(_sig, () => {
     if (_shuttingDown) return; _shuttingDown = true;
-    Promise.allSettled([saveHistoryToFirestore('shutdown'), savePureState('shutdown'), flushAllPosWrites()]).finally(() => process.exit(0));
+    Promise.allSettled([saveHistoryToFirestore('shutdown'), savePureState('shutdown'), calibSave(), flushAllPosWrites()]).finally(() => process.exit(0));
     setTimeout(() => process.exit(0), 4500).unref();
   });
 }
