@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure12';
+const BUILD_TAG = 'dec2base-pure13';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -2988,6 +2988,7 @@ async function logDiagnosticTrade(pos, exitPrice, exitReason, pnl) {
       pure:              !!pos.pure,           // Dec-14: pure spec-mode trade
       pureInfo:          pos.pureInfo ?? null,
       pureStageAtExit:   pos.pureStage ?? null,
+      ...(posPeakTake(pos) || {}),   // Dec-17: peakGainPct / lowGainPct / minsToPeak / heldMins
       pureDbg:           pos.pure ? pureDbgTake(pos.id) : null,   // Dec-16: EPS path + stop trigger/seen/fill
       taInternal:        de.taInternal         ?? null,
       taCats:            de.taCats             ?? null,
@@ -3352,6 +3353,19 @@ async function generateDiagnosticReport(isFinalReport = false) {
           if (_big.length) _newRows.push('  biggest pure trades by $: ' + _big.map(t => `${t.symbol} ${(t.gainPct ?? 0) >= 0 ? '+' : ''}${t.gainPct}% = $${Math.round(t.pnl || 0)} (size ${t.size ? '$' + Math.round(t.size) : '≈$' + Math.round(Math.abs((t.pnl || 0) / ((t.gainPct || 1) / 100)))}, liq $${Math.round((t.liqAtEntry || 0) / 1000)}k, ${t.exitReason})`).join(' · '));
           const _pn = _pureT.reduce((x, t) => x + (t.pnl || 0), 0), _b1 = _big[0];
           if (_b1) _newRows.push(`  pure net without the biggest trade: $${Math.round(_pn - (_b1.pnl || 0))}`); }
+        // Dec-17: did losing trades go green first? (peak after entry vs where the trade ended)
+        for (const [lbl, arr] of [['PURE', _pureT], ['NOT pure', _nonPureT]]) {
+          const w = arr.filter(t => typeof t.peakGainPct === 'number'); if (!w.length) continue;
+          const L = w.filter(t => t.gainPct < 0), W = w.filter(t => t.gainPct >= 0);
+          const med = (a) => { if (!a.length) return 'n/a'; const b = [...a].sort((x, y) => x - y); return b[Math.floor(b.length / 2)]; };
+          const hit = (x) => L.filter(t => t.peakGainPct >= x).length;
+          _newRows.push(`  📈 ${lbl} — peak after entry (${w.length} trades with data, ${L.length} ended at a loss)`);
+          if (L.length) {
+            _newRows.push(`     losers that first reached: +2%: ${hit(2)} · +5%: ${hit(5)} · +10%: ${hit(10)} · +20%: ${hit(20)} · +30%: ${hit(30)} (of ${L.length}) · never above +2%: ${L.length - hit(2)}`);
+            _newRows.push(`     losers: median peak +${med(L.map(t => t.peakGainPct))}% → median exit ${med(L.map(t => t.gainPct))}% · median time to peak ${med(L.map(t => t.minsToPeak))} min · median held ${med(L.map(t => t.heldMins))} min`);
+          }
+          if (W.length) _newRows.push(`     winners: median peak +${med(W.map(t => t.peakGainPct))}% → median exit +${med(W.map(t => t.gainPct))}%`);
+        }
         const r2_ = _row('  pure re-entries', _pRe); if (r2_) _newRows.push(r2_);
       }
       if (_newT.length) {
@@ -5014,7 +5028,7 @@ function nsEntryCtx(addr, F) {
     const h = priceHistory.get(addr) || [], now = Date.now(), P = F.P;
     const back = (m) => { const t = now - m * 60000; for (let i = h.length - 1; i >= 0; i--) if (h[i].ts <= t) return h[i].price > 0 ? Math.round((100 * (P / h[i].price - 1)) * 10) / 10 : null; return null; };
     const r1 = (x) => (x === null || x === undefined || !isFinite(x)) ? null : Math.round(x * 10) / 10;
-    return { chg15: back(15), chg30: back(30), chg60: back(60), vwapD: F.vwap ? r1(100 * (P / F.vwap - 1)) : null, ema21D: F.e21?.[F.n - 1] ? r1(100 * (P / F.e21[F.n - 1] - 1)) : null, atrPct: r1(F.atrPct) };
+    return { chg15: back(15), chg30: back(30), chg60: back(60), vwapD: F.vwap ? r1(100 * (P / F.vwap - 1)) : null, ema21D: F.e21?.[F.n - 1] ? r1(100 * (P / F.e21[F.n - 1] - 1)) : null, atrPct: r1(F.atrPct), belowHigh: h.length ? r1(100 * (P / Math.max(...h.slice(-1500).map(x => x.price)) - 1)) : null };
   } catch (_e) { return null; }
 }
 let _lastEpsModel = 'old';
@@ -5166,6 +5180,21 @@ function pureDbgSample(pos, stage, sm, price) {
 }
 const pureDbgPath = (id) => { const g = pureDbg.get(id); if (!g || !g.samples.length) return 'n/a'; return g.samples.slice(-8).map(x => `${Math.round(x[0] / 60)}m:s${x[1]}${x[2] !== null ? '/' + x[2] : ''}(${x[3] >= 0 ? '+' : ''}${x[3]}%)`).join(' → '); };
 const pureDbgTake = (id) => { const g = pureDbg.get(id); pureDbg.delete(id); return g ? { epsTrace: g.samples, stopTrigger: g.trigger, exitTickPrice: g.tick, exitFill: g.fill } : null; };
+// Dec-17 (Manny): did the trades that ended in a loss first go into profit? Highest / lowest price seen after entry, for EVERY position (pure and old).
+const posPeakTrack = new Map();   // pos.id → { hi, lo, tHi, t0 }
+function posPeakSample(pos, price) {
+  if (!(price > 0) || !(pos.entryPrice > 0)) return;
+  let k = posPeakTrack.get(pos.id);
+  if (!k) { const t0 = pos.enteredAt ? new Date(pos.enteredAt).getTime() : Date.now(); k = { hi: Math.max(pos.entryPrice, pos.pureH || 0, pos.peakPrice || 0), lo: pos.entryPrice, tHi: Date.now(), t0 }; posPeakTrack.set(pos.id, k); }
+  if (price > k.hi) { k.hi = price; k.tHi = Date.now(); }
+  if (price < k.lo) k.lo = price;
+}
+function posPeakTake(pos) {
+  const k = posPeakTrack.get(pos.id); posPeakTrack.delete(pos.id);
+  if (!k || !(pos.entryPrice > 0)) return null;
+  const r1 = (x) => Math.round(x * 10) / 10;
+  return { peakGainPct: r1(100 * (k.hi / pos.entryPrice - 1)), lowGainPct: r1(100 * (k.lo / pos.entryPrice - 1)), minsToPeak: r1((k.tHi - k.t0) / 60000), heldMins: r1((Date.now() - k.t0) / 60000) };
+}
 const pureDynState = new Map();   // pos.id → { bars: [smoothed...], lastBar, stage, stageSince, cpe, lastT }
 function pureDynUpdate(id, smoothed, stage, now) {
   const D = PURE.DYN;
@@ -8905,6 +8934,7 @@ async function monitorPositions() {
       pos.peakPrice = price;            // patch cache immediately
     }
     const currentPeak = pos.peakPrice || peak;
+    posPeakSample(pos, price);   // Dec-17: exact high / low after entry, for the trade record
 
     // Surge exit + reinvest removed — positions now ride via capital floor + progressive trail.
     // At 100% gain the capital floor withdraws the original capital; profit continues trailing.
