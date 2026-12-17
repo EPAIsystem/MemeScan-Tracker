@@ -8723,7 +8723,7 @@ async function monitorPositions() {
       if (price && price > 0) {
         const _ph = priceHistory.get(pos.address);
         const _lastTs = _ph && _ph.length ? _ph[_ph.length - 1].ts : 0;
-        if (Date.now() - _lastTs >= 12000) {
+        if (Date.now() - _lastTs >= (pos.pure ? 2000 : 12000)) {   // Dec-17 (Manny): open pure positions are recorded every 2 s (was 12 s) so EPS sees a dump sooner
           const _pc = priceCache.get(pos.address);
           const _lastVol = _ph && _ph.length ? _ph[_ph.length - 1].vol : 0;
           recordPriceHistory(pos.address, price, 0, (_pc?.m5Vol ?? _lastVol) || 0, _pc?.m5Buys || 0, _pc?.m5Sells || 0, _pc?.liq ?? currentLiq ?? 0);
