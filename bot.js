@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure11';
+const BUILD_TAG = 'dec2base-pure12';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -2953,6 +2953,7 @@ async function logDiagnosticTrade(pos, exitPrice, exitReason, pnl) {
       exitPrice,
       gainPct:      +gainPct.toFixed(2),
       pnl:          +(pnl || 0).toFixed(4),
+      size:         +diagPosSize.toFixed(2),   // Dec-17: position size in USD (needed to spot outliers)
       outcome:      getOutcomeBucket(gainPct),
       // Entry signals
       m5Ch:         de.m5Ch     ?? null,
@@ -3347,6 +3348,10 @@ async function generateDiagnosticReport(isFinalReport = false) {
             ['  pure ≤5% above VWAP', _cx(c => c?.vwapD != null && c.vwapD <= 5)], ['  pure >5% above VWAP', _cx(c => c?.vwapD != null && c.vwapD > 5)]]) {
           const rb_ = _pureT.filter(bf); const rr_ = _row(bl, rb_); if (rr_) _newRows.push(rr_ + ` | net $${net0(rb_)}`);
         }
+        { const _big = [..._pureT].sort((x, y) => Math.abs(y.pnl || 0) - Math.abs(x.pnl || 0)).slice(0, 3);
+          if (_big.length) _newRows.push('  biggest pure trades by $: ' + _big.map(t => `${t.symbol} ${(t.gainPct ?? 0) >= 0 ? '+' : ''}${t.gainPct}% = $${Math.round(t.pnl || 0)} (size ${t.size ? '$' + Math.round(t.size) : '≈$' + Math.round(Math.abs((t.pnl || 0) / ((t.gainPct || 1) / 100)))}, liq $${Math.round((t.liqAtEntry || 0) / 1000)}k, ${t.exitReason})`).join(' · '));
+          const _pn = _pureT.reduce((x, t) => x + (t.pnl || 0), 0), _b1 = _big[0];
+          if (_b1) _newRows.push(`  pure net without the biggest trade: $${Math.round(_pn - (_b1.pnl || 0))}`); }
         const r2_ = _row('  pure re-entries', _pRe); if (r2_) _newRows.push(r2_);
       }
       if (_newT.length) {
@@ -5071,7 +5076,7 @@ const pureSuspended = new Map();     // addr → day string (3 losing cycles →
 const pureDiag = { n: 0, pass: { D: 0, M: 0, S: 0, B: 0, T: 0 }, all5: 0, sum: { D: 0, M: 0, S: 0, B: 0, T: 0 }, bHist: [0, 0, 0, 0, 0, 0], bParts: { bvi: 0, cvd: 0, bacc: 0 }, bMax: 0, mParts: { roc: 0, acc: 0, rsi: 0, macd: 0 }, top: new Map() };
 // Dec-16: floor results BY TA BAND — shows why coins scoring 40–60 never enter (which floor stops them, and how many are one floor short).
 const pureBandDiag = {};
-for (const b of ['<30', '30-39', '40-49', '50-59', '60-69', '70+']) pureBandDiag[b] = { n: 0, pass: { D: 0, M: 0, S: 0, B: 0, T: 0 }, all5: 0, fails: [0, 0, 0, 0, 0, 0], only: { D: 0, M: 0, S: 0, B: 0, T: 0 }, miss: { D: 0, M: 0, S: 0, B: 0, T: 0 } };
+for (const b of ['<30', '30-39', '40-49', '50-59', '60-69', '70+']) pureBandDiag[b] = { n: 0, pass: { D: 0, M: 0, S: 0, B: 0, T: 0 }, all5: 0, fails: [0, 0, 0, 0, 0, 0], only: { D: 0, M: 0, S: 0, B: 0, T: 0 }, miss: { D: 0, M: 0, S: 0, B: 0, T: 0 }, whatIfB: { 0: 0, 2: 0, 4: 0, 5: 0, 6: 0, 8: 0 } };
 function pureBandRecord(ta, c) {
   const t = ta.taInternal || 0, bk = t < 30 ? '<30' : t < 40 ? '30-39' : t < 50 ? '40-49' : t < 60 ? '50-59' : t < 70 ? '60-69' : '70+', b = pureBandDiag[bk];
   b.n++;
@@ -5079,6 +5084,8 @@ function pureBandRecord(ta, c) {
   for (const k of ['D', 'M', 'S', 'B', 'T']) { if ((c[k] || 0) >= PURE.FLOORS[k]) b.pass[k]++; else { failed.push(k); b.miss[k] += PURE.FLOORS[k] - (c[k] || 0); } }
   b.fails[failed.length]++;
   if (!failed.length) b.all5++;
+  // what-if: would this coin pass all five if the B floor were lower? (other four floors must pass as they are)
+  if (!failed.some(k => k !== 'B')) for (const x of Object.keys(b.whatIfB)) if ((c.B || 0) >= +x) b.whatIfB[x]++;
   if (failed.length === 1) b.only[failed[0]]++;
 }
 function pureDiagRecord(addr, ta) {
@@ -5097,7 +5104,7 @@ function pureDiagRecord(addr, ta) {
   } catch (_e) {}
 }
 const pureStats = { bands: {}, since: Date.now(), entryChecked: 0, entryPassed: 0, entryRejects: {}, reWatched: 0, reEntered: 0, reExpired: 0,
-                    reRejects: {}, reSuspended: 0, lastRqs: [], peakOpen: 0 };
+                    reRejects: {}, reSuspended: 0, lastRqs: [], peakOpen: 0, opened: 0, postRejects: {}, reDead: 0 };
 const pureDay = () => new Date().toISOString().slice(0, 10);
 const pureMinLiq = (ageMin) => { for (const [lim, v] of PURE.PROFILE.LIQ_BY_AGE_MIN) if (ageMin < lim) return v; return 30000; };
 function pureIsPaper() { return ((_tradingCfg && _tradingCfg.tradingMode) || 'paper') !== 'real' && !(diagnosticMode && diagnosticReal); }
@@ -5307,6 +5314,9 @@ async function processPureReentry(positions) {
 
       const age = (w.ageMinutes || 60) + (now - w.ageAt) / 60000;
       w.liqNow = liq; w.minLiq = pureMinLiq(age); w.ageNow = age; w.seenAt = now;
+      // Dec-17 (Manny): a watched coin whose liquidity stays under a quarter of the required minimum for 2 hours is dead — drop it from the watch list
+      if (liq < 0.25 * pureMinLiq(age)) { if (!w.deadSince) w.deadSince = now; } else w.deadSince = 0;
+      if (w.deadSince && now - w.deadSince >= 2 * 3600000) { pureReentryWatch.delete(addr); pureDynState.delete('w:' + addr); pureStats.reDead++; console.log(`[PURE-RE] 🗑 ${w.symbol} dropped — liquidity $${Math.round(liq)} under 25% of the minimum for 2 h`); continue; }
       if (pureIsPaper() && liq < pureMinLiq(age)) { w.okBars = []; rej('liq'); continue; }   // spec minimum liquidity by age
       await seedHistoryFromOHLCV({ addr, symbol: w.symbol, ageMinutes: age, pairAddress: pair.pairAddress, chain: w.chain });
       // EPS dynamics for the watched coin: feed the smoothed EPS every tick so velocity / acceleration have history by the time the other checks pass
@@ -6930,6 +6940,7 @@ async function pollTelegramCommands() {
             `Gates (paper): liquidity by age (${PURE.PROFILE.name} profile: 10k/15k/20k/30k), sellability (sells seen), supported pools, fresh data before entry, Helius mint check. Round-trip cost is logged, not enforced.\n` +
             `Exits: initial stop → DYNAMIC4 ratchet (v/a/q/c from the EPS score) · EPS stage 5 exit · rug/liquidity safety nets · daily loss limit 30%. No TP, no old trails, no time limit.\n\n` +
             `_Since restart (${hrs}h):_\n` +
+            `Cleared the floors: *${ps.entryPassed}* → actually opened: *${ps.opened}* · stopped by a later gate: ${rj(ps.postRejects)}\n` +
             `Entry checks: *${ps.entryChecked}* · passed: *${ps.entryPassed}* (30–39: ${ps.bands.b30 || 0} · 40–49: ${ps.bands.b40 || 0} · 50–59: ${ps.bands.b50 || 0} · 60–69: ${ps.bands.b60 || 0} · 70+: ${ps.bands.b70 || 0}) · rejected by: ${rj(ps.entryRejects)}\n` +
             (() => {
               const d = pureDiag; if (!d.n) return '';
@@ -6949,10 +6960,11 @@ async function pollTelegramCommands() {
                   const sh = (k) => { const f = b.n - b.pass[k]; return f ? (b.miss[k] / f).toFixed(1) : '0'; };
                   return `*${bk}*: ${b.n} evals · D ${pp('D')} M ${pp('M')} S ${pp('S')} B ${pp('B')} T ${pp('T')} · all five *${b.all5}*\n` +
                     `   0 floors short: ${b.fails[0]} · 1: ${b.fails[1]} (D ${b.only.D} M ${b.only.M} S ${b.only.S} B ${b.only.B} T ${b.only.T}) · 2: ${b.fails[2]} · 3+: ${b.fails[3] + b.fails[4] + b.fails[5]}\n` +
-                    `   avg short by: D ${sh('D')} M ${sh('M')} S ${sh('S')} B ${sh('B')} T ${sh('T')}\n`;
+                    `   avg short by: D ${sh('D')} M ${sh('M')} S ${sh('S')} B ${sh('B')} T ${sh('T')}\n` +
+                    `   if B floor were 0/2/4/5/6/8 → coins passing all five: ${[0, 2, 4, 5, 6, 8].map(x => b.whatIfB[x]).join(' / ')}\n`;
                 }).join('') + '\n';
             })() +
-            `Re-entry watching: *${pureReentryWatch.size}* now · armed ${ps.reWatched} · re-entered ${ps.reEntered} · dropped by cap ${ps.reExpired} · suspended ${ps.reSuspended}\n` +
+            `Re-entry watching: *${pureReentryWatch.size}* now · armed ${ps.reWatched} · re-entered ${ps.reEntered} · dropped by cap ${ps.reExpired} · dropped dead (liq <25% of min for 2h) ${ps.reDead} · suspended ${ps.reSuspended}\n` +
             `Re-entry blocked by: ${rj(ps.reRejects)}\n` +
             (pureReentryWatch.size ? `Watch list (coin · mins since exit · age · liquidity vs minimum · TA · RQS · last block):\n` + [...pureReentryWatch.values()].slice(0, 12).map(w => `  ${w.symbol} · ${Math.round((Date.now() - w.exitTime) / 60000)}m · ${w.ageNow ? (w.ageNow < 120 ? Math.round(w.ageNow) + 'm' : (w.ageNow / 60).toFixed(1) + 'h') : '?'} · ${w.liqNow ? '$' + Math.round(w.liqNow / 1000) + 'k/$' + Math.round((w.minLiq || 0) / 1000) + 'k' : '?'} · TA ${w.taNow ?? '?'} · RQS ${w.rqsNow ?? '?'} · ${w.why || 'new'}\n`).join('') : '') +
             (ps.lastRqs.length ? `Recent RQS: ${ps.lastRqs.slice(-5).map(x => `${x.sym} ${x.rqs}`).join(' · ')}\n` : '') +
@@ -11050,6 +11062,7 @@ async function scanForEntries() {
       }
       if (!globalGatesBypass && !gate.pass) {
         console.log(`[ENTRY-GATE] ${coin.symbol} — blocked: ${gate.reason}`);
+        if (_pm) pureRej(pureStats.postRejects, String(gate.reason || 'gate').replace(/[^A-Za-z0-9 _:.-]/g, '').slice(0, 28));
         enteredToday.delete(coin.addr); // release — gate blocked, coin not entered
         continue;
       }
@@ -11071,9 +11084,11 @@ async function scanForEntries() {
     }
     const pos = await enterPosition(coin);
     if (!pos) {
+      if (_pm) pureRej(pureStats.postRejects, 'enter_null');
       enteredToday.delete(coin.addr); // no position created — release the reservation
       continue; // null = real mode with no matching wallet for this chain
     }
+    if (pos.pure) pureStats.opened++;
     alertCooldown.set(coin.addr, Date.now()); // set AFTER successful entry to avoid 30-min lockout on failure
     positions.push(pos);
     slotCount[coin.strategy.id]++;
