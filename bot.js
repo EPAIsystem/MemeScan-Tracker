@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure13';
+const BUILD_TAG = 'dec2base-pure14';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -2188,8 +2188,12 @@ async function _enterPositionInner(coin, overrides = {}) {
     const _snapS = pureEntrySnap.get(coin.addr);
     if (_snapS && _snapS.t > Date.now() - 120000 && (coin.liq || 0) > 0) {
       _pureSizePctUsed = pureSizePct(_snapS.cats);
-      posSize = Math.max(POS_FLOOR, (coin.liq || 0) * _pureSizePctUsed / 100);
-      posSizeNote = `$${posSize.toFixed(2)} _(${_pureSizePctUsed.toFixed(2)}% of liq $${((coin.liq || 0) / 1000).toFixed(0)}k)_`;
+      // Dec-17 (Manny): /setsize is the CEILING for pure paper trades too — the spec size (1–2% of pool liquidity) is used unless it is above the ceiling.
+      const _specSize = Math.max(POS_FLOOR, (coin.liq || 0) * _pureSizePctUsed / 100);
+      posSize = Math.max(POS_FLOOR, Math.min(_specSize, ceiling));
+      posSizeNote = posSize < _specSize
+        ? `$${posSize.toFixed(2)} _(capped by /setsize — spec ${_pureSizePctUsed.toFixed(2)}% of liq $${((coin.liq || 0) / 1000).toFixed(0)}k = $${_specSize.toFixed(0)})_`
+        : `$${posSize.toFixed(2)} _(${_pureSizePctUsed.toFixed(2)}% of liq $${((coin.liq || 0) / 1000).toFixed(0)}k)_`;
       advisoryNote = null;
     }
   }
@@ -6962,6 +6966,7 @@ async function pollTelegramCommands() {
           const open = all.filter(p => p.pure);
           const ps = pureStats, hrs = ((Date.now() - ps.since) / 3600000).toFixed(1);
           const rj = (o) => Object.keys(o).length ? Object.entries(o).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${String(k).replace(/[_*`\[\]]/g, ' ')} ${v}`).join(' · ') : 'none';
+          const _tcfg = await getTradingConfig().catch(() => ({}));
           await sendTelegramLong(
             `🧪 *PURE MODE: ${pureModeEnabled ? '✅ ON' : '⛔ OFF'}* · build \`${BUILD_LABEL}\`\n` +
             `Entry: floors only (TA from ${PURE.TA_MIN}; tagged 30–39 / 40–49 / 50–59 / 60–69 / 70+) — floors D≥${PURE.FLOORS.D} M≥${PURE.FLOORS.M} S≥${PURE.FLOORS.S} B≥${PURE.FLOORS.B} T≥${PURE.FLOORS.T}, EPS stage ≤ ${PURE.EPS_MAX_STAGE} & raw < ${PURE.EPS_RAW_MAX}, Helius check\n` +
@@ -6998,7 +7003,7 @@ async function pollTelegramCommands() {
             (pureReentryWatch.size ? `Watch list (coin · mins since exit · age · liquidity vs minimum · TA · RQS · last block):\n` + [...pureReentryWatch.values()].slice(0, 12).map(w => `  ${w.symbol} · ${Math.round((Date.now() - w.exitTime) / 60000)}m · ${w.ageNow ? (w.ageNow < 120 ? Math.round(w.ageNow) + 'm' : (w.ageNow / 60).toFixed(1) + 'h') : '?'} · ${w.liqNow ? '$' + Math.round(w.liqNow / 1000) + 'k/$' + Math.round((w.minLiq || 0) / 1000) + 'k' : '?'} · TA ${w.taNow ?? '?'} · RQS ${w.rqsNow ?? '?'} · ${w.why || 'new'}\n`).join('') : '') +
             (ps.lastRqs.length ? `Recent RQS: ${ps.lastRqs.slice(-5).map(x => `${x.sym} ${x.rqs}`).join(' · ')}\n` : '') +
             `Open pure positions: *${open.length}* · peak open at once since restart: *${ps.peakOpen}* (no slot cap)\n` +
-            `Size: ${PURE.SIZE.MIN_PCT}–${PURE.SIZE.MAX_PCT}% of pool liquidity by direction/momentum/trend (paper). OPEN MODE has no effect on pure trades.\n` +
+            `Size: ${PURE.SIZE.MIN_PCT}–${PURE.SIZE.MAX_PCT}% of pool liquidity by direction/momentum/trend (paper), never above your /setsize ceiling (now *$${(parseFloat(_tcfg?.positionSize) || POSITION_SIZE).toFixed(0)}*). OPEN MODE has no effect on pure trades.\n` +
             `Use \`/purenew on\` or \`/purenew off\`. Off = old logic for new entries (open pure positions keep the pure stop).`
           );
         } catch (e) { await sendTelegram(`⚠️ /purenew error: ${e.message}`); }
@@ -11107,7 +11112,8 @@ async function scanForEntries() {
       if (pureIsPaper() && coin.liq < pureMinLiq(coin.ageMinutes || 0)) { pureRej(pureStats.entryRejects, 'liq_fresh'); console.log(`[PURE-GATE] ❌ ${coin.symbol} liquidity $${coin.liq.toFixed(0)} below spec minimum on fresh data`); enteredToday.delete(coin.addr); continue; }
       const _snapC = pureEntrySnap.get(coin.addr);
       if (_snapC) {
-        const _sz = Math.max(POS_FLOOR, coin.liq * pureSizePct(_snapC.cats) / 100);
+        let _cap = POSITION_SIZE; try { _cap = parseFloat((await getTradingConfig()).positionSize) || POSITION_SIZE; } catch (_e) { /* keep env default */ }
+        const _sz = Math.max(POS_FLOOR, Math.min(coin.liq * pureSizePct(_snapC.cats) / 100, _cap));   // same ceiling enterPosition will apply
         _snapC.rt = +pureRoundTripPct(_sz, coin.liq).toFixed(2);   // logged, NOT enforced (see DECISIONS.md: conflicts with 1–2% sizing)
         console.log(`[PURE-COST] ${coin.symbol} est. round trip ${_snapC.rt}% at $${_sz.toFixed(0)} (spec ${PURE.PROFILE.name} cap ${PURE.PROFILE.RT_COST_MAX_PCT}% — not enforced)`);
       }
