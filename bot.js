@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure17';
+const BUILD_TAG = 'dec2base-pure18';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -7805,6 +7805,8 @@ const calibSet = (k, v) => { if (k === 'TA') PURE.TA_MIN = v; else if (k === 'EP
 const calibStep = (k) => k === 'TA' ? 2 : k === 'EPS' ? -2 : 1;
 const calibName = (k) => k === 'TA' ? 'TA minimum' : k === 'EPS' ? 'EPS raw cap' : ({ D: 'Direction', M: 'Momentum', S: 'Structure', B: 'Buying pressure', T: 'Trend' })[k] + ' floor';
 const calibTarget = () => CALIB.targetOv ?? (CALIB.stage >= 2 ? 3 : 1);
+const calibCn = (t) => Math.min(t.net, 50);   // Dec-19: one trade counts at most +50% in any average (a fluke fill cannot carry a batch)
+const calibIsDrain = (t) => t.x === 'LIQ_DRAINED' || t.x === 'RUG_DETECTED' || (t.x === undefined && t.net <= -90);   // pool emptied: no entry setting causes or prevents it
 const calibAvg = (a) => a.length ? a.reduce((s, x) => s + x, 0) / a.length : 0;
 function calibLog(msg) { CALIB.hist.push(new Date().toISOString().slice(5, 16).replace('T', ' ') + ' ' + msg); if (CALIB.hist.length > 40) CALIB.hist.shift(); }
 function calibTell(msg) { sendTelegram(msg).catch(() => {}); }
@@ -7816,19 +7818,19 @@ function calibInZone(k, t) {
 }
 function calibZoneStats(k) {
   const from = CALIB.since[k] || 0;
-  const z = CALIB.trades.filter(t => t.i > from && calibInZone(k, t)).slice(-40);
-  return { n: z.length, wins: z.filter(t => t.net > 0).length, avg: calibAvg(z.map(t => t.net)) };
+  const z = CALIB.trades.filter(t => t.i > from && !calibIsDrain(t) && calibInZone(k, t)).slice(-40);
+  return { n: z.length, wins: z.filter(t => t.net > 0).length, avg: calibAvg(z.map(calibCn)) };
 }
 function calibOnClose(rec) {
   const size = rec.size || 0; if (!size) return;
   const info = rec.pureInfo || {}, c = info.cats || rec.taCats || null;
   const t = { i: ++CALIB.n, ts: Date.now(), net: +((rec.pnl || 0) / size * 100).toFixed(2), ta: typeof info.ta === 'number' ? info.ta : (rec.taInternal ?? null),
-    c: c ? { D: c.D ?? null, M: c.M ?? null, S: c.S ?? null, B: c.B ?? null, T: c.T ?? null } : null, er: typeof info.epsRaw === 'number' ? info.epsRaw : null, flow: info.flow || 'rolling' };
+    c: c ? { D: c.D ?? null, M: c.M ?? null, S: c.S ?? null, B: c.B ?? null, T: c.T ?? null } : null, er: typeof info.epsRaw === 'number' ? info.epsRaw : null, flow: info.flow || 'rolling', x: rec.exitReason || '' };
   CALIB.trades.push(t); if (CALIB.trades.length > 300) CALIB.trades.shift();
   // 1) judge a step taken earlier: the next 5 trades against the 5 before it
   const pr = CALIB.probation;
   if (pr && CALIB.n - pr.startN >= 5) {
-    const after = CALIB.trades.filter(x => x.i > pr.startN).slice(0, 5).map(x => x.net), a = calibAvg(after);
+    const after = CALIB.trades.filter(x => x.i > pr.startN).slice(0, 5).map(calibCn), a = calibAvg(after);
     if (a < pr.prevAvg - 1 && a < 0) {
       calibSet(pr.key, pr.from); CALIB.changes = CALIB.changes.filter(c2 => c2 !== pr.ch && c2.key !== pr.key); CALIB.frozen[pr.key] = CALIB.n + 20; CALIB.since[pr.key] = CALIB.n;
       calibLog(`REVERT ${pr.key} ${pr.to}→${pr.from}`);
@@ -7839,17 +7841,17 @@ function calibOnClose(rec) {
   // 2) batch review against the target
   if (CALIB.n - CALIB.lastBatchN >= CALIB.batch) calibBatch();
   // 3) one small step if a setting keeps losing at its edge (not while a step is on probation, not once the target is met)
-  if (CALIB.on && !CALIB.met && !CALIB.probation && t.net < 0) {
+  if (CALIB.on && !CALIB.met && !CALIB.probation && t.net < 0 && !calibIsDrain(t)) {
     let best = null;
     for (const k of CALIB_KEYS) {
       if ((CALIB.frozen[k] || 0) > CALIB.n || !calibInZone(k, t)) continue;
       const nx = calibGet(k) + calibStep(k), [lo, hi] = CALIB_LIM[k];
       if (nx < lo || nx > hi) continue;
       const s = calibZoneStats(k);
-      if (s.n >= 3 && s.wins / s.n <= 0.2 && s.avg < -5) { const sc = s.n * Math.abs(s.avg); if (!best || sc > best.sc) best = { k, s, sc, nx }; }
+      if (s.n >= 4 && s.wins / s.n <= 0.2 && s.avg < -5) { const sc = s.n * Math.abs(s.avg); if (!best || sc > best.sc) best = { k, s, sc, nx }; }
     }
     if (best) {
-      const k = best.k, from = calibGet(k), prev5 = CALIB.trades.slice(-6, -1).map(x => x.net);
+      const k = best.k, from = calibGet(k), prev5 = CALIB.trades.slice(-6, -1).map(calibCn);
       calibSet(k, best.nx);
       const ch = { key: k, from, to: best.nx, t: Date.now() }; CALIB.changes.push(ch);
       CALIB.since[k] = CALIB.n; CALIB.probation = { key: k, from, to: best.nx, startN: CALIB.n, prevAvg: calibAvg(prev5), ch };
@@ -7862,13 +7864,13 @@ function calibOnClose(rec) {
 function calibBatch() {
   const b = CALIB.trades.filter(t => t.i > CALIB.lastBatchN).slice(0, CALIB.batch); if (b.length < CALIB.batch) return;
   CALIB.lastBatchN = b[b.length - 1].i;
-  const w = b.filter(t => t.net > 0), l = b.filter(t => t.net <= 0), avg = calibAvg(b.map(t => t.net)), aw = calibAvg(w.map(t => t.net)), al = Math.abs(calibAvg(l.map(t => t.net)));
+  const w = b.filter(t => t.net > 0), l = b.filter(t => t.net <= 0), avg = calibAvg(b.map(calibCn)), aw = calibAvg(w.map(calibCn)), al = Math.abs(calibAvg(l.map(calibCn)));
   const tgt = calibTarget(), pass = avg >= tgt && (!l.length || aw >= al);
   CALIB.lastBatch = { at: Date.now(), n: b.length, avg, winPct: w.length / b.length * 100, aw, al, tgt, pass, stage: CALIB.stage };
   if (pass) { CALIB.passes++; if (CALIB.targetOv === null && CALIB.stage === 1 && CALIB.passes >= 2) { CALIB.stage = 2; CALIB.passes = 0; CALIB.met = false; } else if (CALIB.targetOv !== null || CALIB.stage === 2) CALIB.met = true; }
   else { CALIB.passes = 0; CALIB.met = false; }
   calibLog(`BATCH ${b.length}: avg ${avg.toFixed(1)}% win ${(w.length / b.length * 100).toFixed(0)}% target ${tgt}% → ${pass ? 'PASS' : 'below'}`);
-  calibTell(`📊 *Calibration batch review* (${b.length} trades)\nAverage net per trade: *${avg >= 0 ? '+' : ''}${avg.toFixed(2)}%* (target +${tgt}%) · wins ${w.length}/${b.length} (${(w.length / b.length * 100).toFixed(0)}%)\nAvg win ${aw.toFixed(1)}% · avg loss −${al.toFixed(1)}%\n` +
+  calibTell(`📊 *Calibration batch review* (${b.length} trades)\nAverage net per trade (each trade counted at most +50%): *${avg >= 0 ? '+' : ''}${avg.toFixed(2)}%* (target +${tgt}%) · wins ${w.length}/${b.length} (${(w.length / b.length * 100).toFixed(0)}%)\nAvg win ${aw.toFixed(1)}% · avg loss −${al.toFixed(1)}%\n` +
     `${pass ? (CALIB.met ? '✅ Target met — watching only, adjusting resumes if a batch falls short.' : `✅ Passed (${CALIB.passes}/2 at stage ${CALIB.stage}).`) : '⏳ Below target — adjusting continues.'}`);
 }
 // Day roll: too few entries yesterday → relax the oldest tightening one step
@@ -8924,9 +8926,10 @@ async function monitorPositions() {
           graduationGrace.delete(pos.id);
           closingNow.add(pos.id);
           try {
-            const exitFillPrice = pos.tradingMode === 'paper'
+            let exitFillPrice = pos.tradingMode === 'paper'
               ? simulateFillPrice(price, pos.size * pos.remaining, currentLiq, false)
               : price;
+            if (pos.tradingMode === 'paper' && exitFillPrice > pos.entryPrice) { console.log(`[LIQ-DRAINED] ${pos.symbol}: paper fill ${exitFillPrice} above entry ${pos.entryPrice} capped to entry (a drained pool cannot be sold into)`); exitFillPrice = pos.entryPrice; }   // Dec-19 (Manny): no fake gains on drained pools
             const exitPnL = (exitFillPrice - pos.entryPrice) / pos.entryPrice * pos.size * pos.remaining;
             const pnl     = (pos.pnl || 0) + exitPnL;
             const _result = await realClose(pos, exitFillPrice, 'LIQ_DRAINED', pnl);
@@ -8953,9 +8956,10 @@ async function monitorPositions() {
         // ── Raydium / Meteora / Orca: fully settled — exit immediately ───────
         closingNow.add(pos.id);
         try {
-          const exitFillPrice = pos.tradingMode === 'paper'
+          let exitFillPrice = pos.tradingMode === 'paper'
             ? simulateFillPrice(price, pos.size * pos.remaining, currentLiq, false)
             : price;
+          if (pos.tradingMode === 'paper' && exitFillPrice > pos.entryPrice) { console.log(`[LIQ-DRAINED] ${pos.symbol}: paper fill ${exitFillPrice} above entry ${pos.entryPrice} capped to entry (a drained pool cannot be sold into)`); exitFillPrice = pos.entryPrice; }   // Dec-19 (Manny): no fake gains on drained pools
           const exitPnL = (exitFillPrice - pos.entryPrice) / pos.entryPrice * pos.size * pos.remaining;
           const pnl     = (pos.pnl || 0) + exitPnL;
           const _result = await realClose(pos, exitFillPrice, 'LIQ_DRAINED', pnl);
