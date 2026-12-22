@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure18';
+const BUILD_TAG = 'dec2base-pure19';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -2993,6 +2993,7 @@ async function logDiagnosticTrade(pos, exitPrice, exitReason, pnl) {
       pureInfo:          pos.pureInfo ?? null,
       pureStageAtExit:   pos.pureStage ?? null,
       ...(posPeakTake(pos) || {}),   // Dec-17: peakGainPct / lowGainPct / minsToPeak / heldMins
+      lock:              pos.pure ? pureLockRecord(pos) : null,   // Dec-20: peak gain, lock level, spec stop level
       pureDbg:           pos.pure ? pureDbgTake(pos.id) : null,   // Dec-16: EPS path + stop trigger/seen/fill
       taInternal:        de.taInternal         ?? null,
       taCats:            de.taCats             ?? null,
@@ -7021,6 +7022,12 @@ async function pollTelegramCommands() {
         return;
       }
 
+      if (text === '/lock' || text.startsWith('/lock ')) {
+        try { const p = text.split(/\s+/); await sendTelegramLong(lockCommand(p[1] || '', p[2])); }
+        catch (e) { await sendTelegram(`⚠️ /lock error: ${e.message}`); }
+        return;
+      }
+
       if (text === '/calib' || text.startsWith('/calib ')) {
         try { const p = text.split(/\s+/); await sendTelegramLong(calibCommand(p[1] || '', p[2])); }
         catch (e) { await sendTelegram(`⚠️ /calib error: ${e.message}`); }
@@ -7941,6 +7948,91 @@ async function calibLoad() {
     console.log(`[CALIB] restored: ${CALIB.n} trades, floors ${JSON.stringify(PURE.FLOORS)} TA_MIN ${PURE.TA_MIN} EPS cap ${PURE.EPS_RAW_MAX}`);
   } catch (e) { console.log(`[CALIB] load error: ${e.message}`); }
 }
+
+// ── Dec-20 profit lock + weakness exit for pure positions (Manny: "build it") ───────────────────────────────────────────────────────────
+// 1) Profit lock: once a position's peak gain reaches `trigger`%, a second stop sits at max(minLock, frac × peak)% above entry (only ever moves up).
+//    The position's stop is the HIGHER of this lock and the spec DYNAMIC4 stop, so the spec stop is never loosened.
+// 2) Weakness exit: in profit by >= weakMinGain% while EPS stage >= weakStage → close now (keep the profit; do not wait for the stop).
+// Departure from the written spec (the spec has no profit lock); switchable with /lock. Adaptive replay is stage 2 (not built yet).
+const PLOCK = { on: true, trigger: 8, frac: 0.5, minLock: 4, weakOn: true, weakMinGain: 4, weakStage: 2, stats: { lockN: 0, lockSum: 0, weakN: 0, weakSum: 0 } };
+const PLOCK_LIM = { trigger: [3, 40], frac: [0.2, 0.9], minLock: [2, 15], weakMinGain: [2, 20], weakStage: [1, 4] };
+function pureLockStep(pos, price, stage) {
+  const out = { raise: false, stop: 0, weak: false };
+  if (!PLOCK.on || !(pos.entryPrice > 0) || !(price > 0)) return out;
+  const peak = ((pos.pureH || price) / pos.entryPrice - 1) * 100, gain = (price / pos.entryPrice - 1) * 100;
+  if (peak >= PLOCK.trigger) {
+    const lockGain = Math.max(PLOCK.minLock, peak * PLOCK.frac), stop = pos.entryPrice * (1 + lockGain / 100);
+    if (stop > (pos.lockStop || 0) * 1.0001) {
+      pos.lockStop = stop; pos.lockPeak = peak;
+      if (stop > (pos.currentSL || 0) * 1.0001) { out.raise = true; out.stop = stop; }
+    }
+  }
+  if (PLOCK.weakOn && gain >= PLOCK.weakMinGain && (stage || 0) >= PLOCK.weakStage) out.weak = true;
+  return out;
+}
+const pureLockIsHit = (pos) => !!pos.lockStop && (pos.currentSL || 0) <= pos.lockStop * 1.0001;
+function pureLockText(pos) {
+  if (!pos.lockStop || !(pos.entryPrice > 0)) return '';
+  const g = (x) => ((x / pos.entryPrice - 1) * 100).toFixed(1);
+  return `🔒 Profit lock: peak +${(pos.lockPeak || 0).toFixed(1)}% → lock +${g(pos.lockStop)}%${pos.specSL ? ` (spec stop alone was ${g(pos.specSL)}%)` : ''}\n`;
+}
+function pureLockRecord(pos) {
+  if (!(pos.entryPrice > 0)) return null;
+  const g = (x) => x ? +((x / pos.entryPrice - 1) * 100).toFixed(2) : null;
+  return { on: PLOCK.on, trigger: PLOCK.trigger, frac: PLOCK.frac, peakGain: g(pos.pureH), lockGain: g(pos.lockStop), specStopGain: g(pos.specSL) };
+}
+function pureLockCount(reason, pnl, size) {
+  const net = size ? pnl / size * 100 : 0;
+  if (reason === 'PROFIT_LOCK') { PLOCK.stats.lockN++; PLOCK.stats.lockSum += net; }
+  else if (reason === 'WEAKNESS_EXIT') { PLOCK.stats.weakN++; PLOCK.stats.weakSum += net; }
+  else return;
+  lockSave().catch(() => {});
+}
+function lockStatusText() {
+  const st = PLOCK.stats, a = (s, n) => n ? (s / n >= 0 ? '+' : '') + (s / n).toFixed(1) + '%' : 'n/a';
+  return `🔒 *Profit lock* — ${PLOCK.on ? 'ON' : 'OFF'} · weakness exit ${PLOCK.weakOn ? 'ON' : 'OFF'}\n` +
+    `Lock: starts when a trade has been +${PLOCK.trigger}% above entry; stop then sits at ${Math.round(PLOCK.frac * 100)}% of the peak (minimum +${PLOCK.minLock}%), only moves up, never below the spec stop.\n` +
+    `Weakness exit: in profit by at least +${PLOCK.weakMinGain}% and EPS stage ≥ ${PLOCK.weakStage} → close now.\n` +
+    `Exits so far: profit lock ${st.lockN} (avg net ${a(st.lockSum, st.lockN)}) · weakness ${st.weakN} (avg net ${a(st.weakSum, st.weakN)})\n` +
+    `Each closed trade stores peak gain, lock level and the spec stop level (see /diagreport).\n` +
+    `Commands: /lock on|off · /lock weak on|off · /lock trigger N · /lock frac N (percent of peak) · /lock min N · /lock wmin N · /lock wstage N · /lock reset`;
+}
+function lockCommand(arg, v) {
+  const n = Number(v), inr = (k, x) => Number.isFinite(x) && x >= PLOCK_LIM[k][0] && x <= PLOCK_LIM[k][1];
+  if (arg === 'on' || arg === 'off') PLOCK.on = arg === 'on';
+  else if (arg === 'weak' && (v === 'on' || v === 'off')) PLOCK.weakOn = v === 'on';
+  else if (arg === 'trigger' && inr('trigger', n)) PLOCK.trigger = n;
+  else if (arg === 'frac' && inr('frac', n / 100)) PLOCK.frac = n / 100;
+  else if (arg === 'min' && inr('minLock', n)) PLOCK.minLock = n;
+  else if (arg === 'wmin' && inr('weakMinGain', n)) PLOCK.weakMinGain = n;
+  else if (arg === 'wstage' && inr('weakStage', n)) PLOCK.weakStage = Math.round(n);
+  else if (arg === 'reset') Object.assign(PLOCK, { on: true, trigger: 8, frac: 0.5, minLock: 4, weakOn: true, weakMinGain: 4, weakStage: 2 });
+  lockSave().catch(() => {});
+  return lockStatusText();
+}
+let _lockSaved = '';
+async function lockSave() {
+  if (!db) return;
+  try {
+    const payload = JSON.stringify(PLOCK);
+    if (payload === _lockSaved) return;
+    await db.collection('paper_config').doc('lock_state').set({ savedAt: Date.now(), data: payload });
+    _lockSaved = payload;
+  } catch (e) { console.log(`[LOCK] save error: ${e.message}`); }
+}
+async function lockLoad() {
+  if (!db) return;
+  try {
+    const doc = await db.collection('paper_config').doc('lock_state').get();
+    if (!doc.exists) { console.log('[LOCK] nothing saved yet'); return; }
+    const x = JSON.parse(doc.data().data || '{}');
+    for (const k of ['on', 'weakOn']) if (typeof x[k] === 'boolean') PLOCK[k] = x[k];
+    for (const k of Object.keys(PLOCK_LIM)) if (inRange(x[k], PLOCK_LIM[k])) PLOCK[k] = x[k];
+    if (x.stats) PLOCK.stats = { lockN: x.stats.lockN || 0, lockSum: x.stats.lockSum || 0, weakN: x.stats.weakN || 0, weakSum: x.stats.weakSum || 0 };
+    console.log(`[LOCK] restored: ${JSON.stringify({ ...PLOCK, stats: undefined })}`);
+  } catch (e) { console.log(`[LOCK] load error: ${e.message}`); }
+}
+function inRange(x, r) { return Number.isFinite(x) && x >= r[0] && x <= r[1]; }
 
 async function loadHistoryFromFirestore() {
   if (!db) return;
@@ -9384,6 +9476,7 @@ async function monitorPositions() {
             { const _g = pureDbgGet(pos.id); _g.trigger = pos.currentSL; _g.tick = price; _g.fill = exitFillPrice; _g.prevPrice = _pk?.prevP ?? null; _g.prevAgeSec = _pk?.prevT ? Math.round((Date.now() - _pk.prevT) / 100) / 10 : null; }   // Dec-16: stop level vs price seen vs fill
             const _result = await realClose(pos, exitFillPrice, reason, pnl);
             if (!_result?.ok) return false;
+            pureLockCount(reason, pnl, pos.size);
             await updateDailyStats(exitPnl, pnl > 0, isManual, calcExitFeeUsd(pos, price, exitFillPrice, pos.remaining, _result.exitImpactPct), pos.strategyId ?? null);
             // Dec-14: no slippage-based "rug" rule. A real rug is handled by RUG_DETECTED / the Helius re-check; everything else re-enters on merit.
             const note = pureRegisterExit(pos, exitFillPrice, pnl, reason, false);
@@ -9392,7 +9485,7 @@ async function monitorPositions() {
               `${label}\n\n*${pos.symbol}* ${pos.strategyLabel} · _pure mode_\n` +
               `📥 Entry: $${fmtPrice(pos.entryPrice)} → Exit: $${fmtPrice(exitFillPrice)}\n` +
               `🛑 Stop: $${fmtPrice(pos.currentSL)} · price seen $${fmtPrice(price)} · fill $${fmtPrice(exitFillPrice)} (${((exitFillPrice / pos.currentSL - 1) * 100).toFixed(1)}% vs stop) · EPS stage ${stage} · peak $${fmtPrice(pos.pureH)}\n` +
-              `📈 EPS path (s=seconds since entry): ${_pathTxt}\n🧩 Last EPS parts: ${_partsTxt}\n📡 Flow data: ${_flowTxt}\n⏱ Previous price reading: ${_prevTxt} · readings ${_pk?.n ?? '?'} · longest gap between readings ${_pk?.maxGap ? (_pk.maxGap / 1000).toFixed(1) + 's' : '?'}\n` +
+              `${pureLockText(pos)}📈 EPS path (s=seconds since entry): ${_pathTxt}\n🧩 Last EPS parts: ${_partsTxt}\n📡 Flow data: ${_flowTxt}\n⏱ Previous price reading: ${_prevTxt} · readings ${_pk?.n ?? '?'} · longest gap between readings ${_pk?.maxGap ? (_pk.maxGap / 1000).toFixed(1) + 's' : '?'}\n` +
               `${fmtTradeResult(pos.size, pnl)}\n🔁 Re-entry: ${note}\n🔗 [Chart](${pos.dexUrl})` +
               `${_result.txHash ? `\n📡 [Tx](https://solscan.io/tx/${_result.txHash})` : ''}`
             );
@@ -9400,13 +9493,19 @@ async function monitorPositions() {
           } finally { closingNow.delete(pos.id); }
         };
         if (stage >= 5) { await _pClose('EPS_EXIT', '🚨 *EPS STAGE 5 — FORCED EXIT*'); continue; }
+        if (!pos.specSL) pos.specSL = pos.currentSL || 0;   // Dec-20: stop the spec alone would have had (to see what the profit lock changed)
         const ds = pureStopCalc(pos, price, Math.min(stage, 4));
+        if (ds && ds.stop > (pos.specSL || 0)) pos.specSL = ds.stop;
         if (ds && ds.stop > (pos.currentSL || 0) * 1.001) {
           pos.currentSL = ds.stop; pos.trailingActive = true;
           updates.currentSL = ds.stop; updates.trailingActive = true; updates.pureH = pos.pureH;
           console.log(`[PURE-STOP] ${pos.symbol} stage ${ds.stage} ATR ${ds.atrPct.toFixed(2)}% F ${ds.F.toFixed(2)} (v ${ds.v.toFixed(2)} a ${ds.a.toFixed(2)} q ${ds.q.toFixed(2)} c ${ds.c.toFixed(2)}) d ${ds.d.toFixed(2)}% H ${fmtPrice(ds.H)} → stop ${fmtPrice(ds.stop)}`);
         }
-        if (price <= pos.currentSL) { await _pClose('STOP_LOSS', '🛑 *STOP HIT*'); continue; }   // includes a freshly tightened stop at/above price
+        // Dec-20 profit lock: raise the stop to the lock level once the peak is high enough; close in profit on EPS weakness
+        { const _lk = pureLockStep(pos, price, stage);
+          if (_lk.raise) { pos.currentSL = _lk.stop; pos.trailingActive = true; updates.currentSL = _lk.stop; updates.trailingActive = true; updates.pureH = pos.pureH; updates.lockStop = pos.lockStop; updates.lockPeak = pos.lockPeak; updates.specSL = pos.specSL; console.log(`[PURE-LOCK] ${pos.symbol} peak +${(pos.lockPeak || 0).toFixed(1)}% → stop locked at ${fmtPrice(_lk.stop)} (+${((_lk.stop / pos.entryPrice - 1) * 100).toFixed(1)}%)`); }
+          if (_lk.weak) { await _pClose('WEAKNESS_EXIT', '⚠️ *WEAKNESS EXIT — closed in profit*'); continue; } }
+        if (price <= pos.currentSL) { const _byLock = pureLockIsHit(pos); await _pClose(_byLock ? 'PROFIT_LOCK' : 'STOP_LOSS', _byLock ? '🔒 *PROFIT LOCK HIT*' : '🛑 *STOP HIT*'); continue; }   // includes a freshly tightened stop at/above price
         if (Object.keys(updates).length > 0) await savePositionSafe(pos.id, updates);
       } catch (pe) { console.error(`[PURE] ${pos.symbol} monitor error:`, pe.message); closingNow.delete(pos.id); }
       continue;
@@ -11652,6 +11751,7 @@ async function main() {
 
   await loadHistoryFromFirestore();                      // Dec-15: candle history from before the restart
   await loadPureState();                                 // Dec-15: re-entry watch list, loss streaks, suspended coins
+  await lockLoad();                                      // Dec-20: profit-lock settings
   await calibLoad();                                     // Dec-17: calibration engine state + calibrated floors
   setInterval(() => { try { calibDayCheck(); } catch (_e) {} calibSave().catch(() => {}); }, 300_000);
   setInterval(() => { saveHistoryToFirestore('timer').catch(() => {}); }, PH_SAVE_MS);
