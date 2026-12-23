@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure20';
+const BUILD_TAG = 'dec2base-pure21';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -7042,6 +7042,12 @@ async function pollTelegramCommands() {
         return;
       }
 
+      if (text === '/sl' || text.startsWith('/sl ')) {
+        try { await sendTelegramLong(await mslCommand((update.message?.text || '').trim().split(/\s+/))); }   // raw text: token addresses are case-sensitive (text is lower-cased)
+        catch (e) { await sendTelegram(`⚠️ /sl error: ${e.message}`); }
+        return;
+      }
+
       if (text === '/lock' || text.startsWith('/lock ')) {
         try { const p = text.split(/\s+/); await sendTelegramLong(lockCommand(p[1] || '', p[2])); }
         catch (e) { await sendTelegram(`⚠️ /lock error: ${e.message}`); }
@@ -8070,6 +8076,137 @@ function liqDrainConfirmed(pos, liq) {
 function liqDrainInfoFor(id) { const st = liqDrainSeen.get(id); return st ? { before: st.before, readings: st.vals, readingCount: st.n, secToConfirm: +((Date.now() - st.first) / 1000).toFixed(1) } : null; }
 function liqDrainText(pos) { const d = pos.liqDrainInfo; return d ? `🔎 Confirmed on ${d.readingCount} readings over ${d.secToConfirm}s · liquidity before $${d.before === null ? '?' : Math.round(d.before)} → readings ${JSON.stringify(d.readings)}\n` : ''; }
 
+// ── Dec-23 manual trailing stop (Manny): /sl <token address> <percent and/or price> ─────────────────────────────────────────────────────
+// Any Solana token. Three forms:  (1) percent only  → stop = peak × (1 − pct), trails up from now.
+//   (2) price + percent → stop starts at the price and stays there until peak × (1 − pct) rises above it, then trails at pct below each new high.
+//   (3) price only → the bot reads the gap between today's price and your level and trails at that gap from the start.
+// Held by the bot → the position is closed through the existing manual-close path (reason MANUAL_SL). Not held → Telegram alert (repeated, max 5).
+// A stop needs two readings under it, >= 2 s apart (one bad DexScreener reading must not fire it). Saved in paper_config/manual_sl.
+const MSL = new Map();
+const MSL_MAX = 30, MSL_CONFIRM_MS = 2000, MSL_ALERT_EVERY_MS = 30000, MSL_ALERT_MAX = 5;
+const mslClean = (t) => String(t || '').replace(/[_*`\[\]]/g, ' ').trim();
+function slParse(args) {
+  let pct = null, price = null;
+  for (const a of args) {
+    if (/%$/.test(a)) { const n = Number(a.slice(0, -1)); if (!(n >= 1 && n <= 90)) return { err: 'Percent must be between 1% and 90%.' }; pct = n / 100; }
+    else { const n = Number(a); if (!(n > 0) || !Number.isFinite(n)) return { err: `I could not read "${a}". Use a percent like 15% or a price like 0.0000865.` }; if (price !== null) return { err: 'Only one price please.' }; price = n; }
+  }
+  if (pct === null && price === null) return { err: 'Give a percent (15%), a price (0.0000865), or both.' };
+  return { pct, price };
+}
+function slCreate(addr, symbol, cur, parsed, now = Date.now()) {
+  const { pct, price } = parsed;
+  if (price !== null && price >= cur) return { err: `Your price ${price} is not below the current price ${cur}. A stop must sit under the price.` };
+  const s = { addr, symbol, created: now, createdPrice: cur, peak: cur, hadPos: false, belowFirst: 0, belowLast: 0, belowN: 0, alerts: 0, lastAlert: 0 };
+  if (pct !== null && price === null) { s.mode = 'pct'; s.gap = pct; s.level = null; s.stop = cur * (1 - pct); }
+  else if (pct !== null) { s.mode = 'both'; s.gap = pct; s.level = price; s.stop = price; }
+  else { s.mode = 'price'; s.gap = 1 - price / cur; s.level = price; s.stop = price; }
+  return { s, tight: s.gap < 0.03 };
+}
+// One reading. Returns { moved, hit }.
+function slUpdate(s, price, now = Date.now()) {
+  let moved = false;
+  if (price > s.peak) s.peak = price;
+  const trail = s.peak * (1 - s.gap);
+  if (trail > s.stop * 1.00001) { s.stop = trail; moved = true; }
+  let hit = false;
+  if (price <= s.stop) {
+    if (!s.belowFirst) { s.belowFirst = now; s.belowLast = now; s.belowN = 1; }
+    else if (now - s.belowLast >= 1000) { s.belowLast = now; s.belowN++; }
+    hit = s.belowN >= 2 && now - s.belowFirst >= MSL_CONFIRM_MS;
+  } else { s.belowFirst = 0; s.belowLast = 0; s.belowN = 0; s.alerts = 0; }
+  return { moved, hit };
+}
+const slModeText = (s) => s.mode === 'pct' ? `trailing ${(s.gap * 100).toFixed(1)}% below the highest price` : s.mode === 'both' ? `fixed at your price until the price is ${(s.gap * 100).toFixed(1)}% above it, then trailing ${(s.gap * 100).toFixed(1)}% below the highest price` : `trailing with the gap I read from your level (${(s.gap * 100).toFixed(1)}%)`;
+function slLine(s) { return `*${mslClean(s.symbol)}* \`${s.addr.slice(0, 6)}…${s.addr.slice(-4)}\` — stop $${fmtPrice(s.stop)} · high $${fmtPrice(s.peak)} · ${slModeText(s)}${s.hadPos ? ' · bot position: closes automatically' : ' · alert only'}`; }
+// DexScreener: best (highest-liquidity) Solana pair per token, up to 30 tokens per call
+async function mslPrices(addrs) {
+  const out = new Map();
+  for (let i = 0; i < addrs.length; i += 30) {
+    try {
+      const r = await httpGet('api.dexscreener.com', `/latest/dex/tokens/${addrs.slice(i, i + 30).join(',')}`);
+      for (const p of (JSON.parse(r.body).pairs || [])) {
+        if (p.chainId !== 'solana' || !p.baseToken) continue;
+        const a = p.baseToken.address, price = parseFloat(p.priceUsd || 0), liq = p.liquidity?.usd ?? 0;
+        if (!(price > 0) || !addrs.includes(a)) continue;
+        const prev = out.get(a); if (!prev || liq > prev.liq) out.set(a, { price, liq, symbol: p.baseToken.symbol || a.slice(0, 6), url: p.url });
+      }
+    } catch (_e) { /* next tick */ }
+  }
+  return out;
+}
+let _mslBusy = false, _mslSaved = '', _mslSavedAt = 0;
+async function mslSave(force = false) {
+  if (!db) return;
+  try {
+    if (!force && Date.now() - _mslSavedAt < 30000) return;
+    const payload = JSON.stringify([...MSL.values()]);
+    if (payload === _mslSaved) return;
+    await db.collection('paper_config').doc('manual_sl').set({ savedAt: Date.now(), data: payload });
+    _mslSaved = payload; _mslSavedAt = Date.now();
+  } catch (e) { console.log(`[MSL] save error: ${e.message}`); }
+}
+async function mslLoad() {
+  if (!db) return;
+  try {
+    const doc = await db.collection('paper_config').doc('manual_sl').get();
+    if (!doc.exists) return;
+    for (const s of JSON.parse(doc.data().data || '[]')) if (s && s.addr && s.stop > 0) MSL.set(s.addr, { ...s, belowFirst: 0, belowLast: 0, belowN: 0 });
+    _mslSaved = JSON.stringify([...MSL.values()]);
+    console.log(`[MSL] restored ${MSL.size} manual stops`);
+  } catch (e) { console.log(`[MSL] load error: ${e.message}`); }
+}
+async function mslTick() {
+  if (!MSL.size || _mslBusy) return;
+  _mslBusy = true;
+  try {
+    const prices = await mslPrices([...MSL.keys()]);
+    let positions = []; try { positions = (await getOpenPositions()) || []; } catch (_e) { /* keep going with alerts only */ }
+    const now = Date.now();
+    for (const s of [...MSL.values()]) {
+      const q = prices.get(s.addr); if (!q) continue;
+      const pos = positions.find(p => p.address === s.addr && !p.closeRequested);
+      if (pos) s.hadPos = true;
+      else if (s.hadPos) { MSL.delete(s.addr); await mslSave(true); calibTellSafe(`ℹ️ Manual stop for *${mslClean(s.symbol)}* removed — the bot's position in it has closed.`); continue; }
+      const r = slUpdate(s, q.price, now);
+      if (!r.hit) continue;
+      if (pos) {
+        await savePositionSafe(pos.id, { closeRequested: true, closeReason: 'MANUAL_SL', manualSl: { stop: s.stop, peak: s.peak, gapPct: +(s.gap * 100).toFixed(2), mode: s.mode } });
+        alertCooldown.set(s.addr, now);   // do not re-buy it for the usual 30-min window
+        MSL.delete(s.addr); await mslSave(true);
+        console.log(`[MSL] ${s.symbol}: stop $${s.stop} hit at $${q.price} — closing position`);
+      } else if (now - s.lastAlert >= MSL_ALERT_EVERY_MS) {
+        s.alerts++; s.lastAlert = now;
+        await sendTelegram(`🛑 *STOP HIT — SELL NOW* (${s.alerts}/${MSL_ALERT_MAX})\n*${mslClean(s.symbol)}* price $${fmtPrice(q.price)} is at or below your stop $${fmtPrice(s.stop)} (high $${fmtPrice(s.peak)}, gap ${(s.gap * 100).toFixed(1)}%)\nThe bot does not hold this token, so it cannot sell it for you.\n${q.url ? `🔗 [Chart](${q.url})\n` : ''}\`/sl clear ${s.addr}\` to remove`).catch(() => {});
+        if (s.alerts >= MSL_ALERT_MAX) { MSL.delete(s.addr); await mslSave(true); calibTellSafe(`ℹ️ Manual stop for *${mslClean(s.symbol)}* removed after ${MSL_ALERT_MAX} alerts.`); }
+      }
+    }
+    await mslSave();
+  } catch (e) { console.log(`[MSL] tick error: ${e.message}`); }
+  finally { _mslBusy = false; }
+}
+const calibTellSafe = (m) => sendTelegram(m).catch(() => {});
+async function mslCommand(parts) {
+  const sub = (parts[1] || '').toLowerCase();
+  if (!sub || sub === 'list') return MSL.size ? `🛑 *Manual stops* (${MSL.size})\n` + [...MSL.values()].map(slLine).join('\n') + `\n\n/sl clear <address|all> · /sl <address> 15% · /sl <address> 0.0000865 · /sl <address> 0.0000865 15%` : 'No manual stops set.\nUse /sl <token address> 15%  or  /sl <token address> 0.0000865  or  /sl <token address> 0.0000865 15%';
+  if (sub === 'clear') {
+    const t = parts[2]; if (!t) return 'Use /sl clear <token address> or /sl clear all';
+    if (String(t).toLowerCase() === 'all') { const n = MSL.size; MSL.clear(); await mslSave(true); return `Cleared ${n} manual stops.`; }
+    if (!MSL.delete(t)) return 'No manual stop for that address.'; await mslSave(true); return 'Manual stop cleared.';
+  }
+  const addr = parts[1];
+  if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(addr)) return 'That does not look like a Solana token address. Use /sl <token address> 15%  or  /sl <token address> 0.0000865  or both.';
+  const parsed = slParse(parts.slice(2)); if (parsed.err) return parsed.err;
+  if (!MSL.has(addr) && MSL.size >= MSL_MAX) return `Limit of ${MSL_MAX} manual stops reached. Clear one first.`;
+  const q = (await mslPrices([addr])).get(addr); if (!q) return 'I could not find a price for that token on DexScreener (Solana). Check the address.';
+  const c = slCreate(addr, q.symbol, q.price, parsed); if (c.err) return c.err;
+  const had = MSL.has(addr); let pos = null; try { pos = ((await getOpenPositions()) || []).find(p => p.address === addr); } catch (_e) { /* ok */ }
+  c.s.hadPos = !!pos; MSL.set(addr, c.s); await mslSave(true);
+  return `✅ *Stop ${had ? 'replaced' : 'set'}*\n*${mslClean(q.symbol)}* now $${fmtPrice(q.price)}\n🛑 Stop $${fmtPrice(c.s.stop)} (${((1 - c.s.stop / q.price) * 100).toFixed(1)}% below the price) — ${slModeText(c.s)}\n` +
+    (pos ? `The bot holds this token: it will close the position if the stop is hit (two readings 2 s apart).` : `The bot does not hold this token: you get a Telegram alert if the stop is hit (up to ${MSL_ALERT_MAX}, 30 s apart).`) +
+    (c.tight ? `\n⚠️ A gap under 3% is tight — normal noise can hit it. Add a percent (e.g. ${addr.slice(0, 4)}… 0.0000865 8%) for a wider trailing gap.` : '');
+}
+
 async function loadHistoryFromFirestore() {
   if (!db) return;
   try {
@@ -8926,12 +9063,14 @@ async function monitorPositions() {
       : price;
     const exitPnl  = (exitFillPriceManual - pos.entryPrice) / pos.entryPrice * pos.size * pos.remaining;
     const pnl      = (pos.pnl || 0) + exitPnl;
-    const _result = await realClose(pos, exitFillPriceManual, 'MANUAL_CLOSE', pnl);
+    const _isMsl = pos.closeReason === 'MANUAL_SL';   // Dec-23: closed by your /sl stop
+    const _result = await realClose(pos, exitFillPriceManual, _isMsl ? 'MANUAL_SL' : 'MANUAL_CLOSE', pnl);
     if (!_result?.ok) continue;
     await updateDailyStats(exitPnl, exitPnl > 0, isManual, calcExitFeeUsd(pos, price, exitFillPriceManual, pos.remaining, _result.exitImpactPct), pos.strategyId ?? null);
     enteredToday.delete(pos.address);
     await sendTelegram(
-      `🚫 *MANUAL CLOSE*\n*${pos.symbol}* ${pos.strategyLabel}\n` +
+      `${_isMsl ? '🛑 *MANUAL STOP HIT*' : '🚫 *MANUAL CLOSE*'}\n*${pos.symbol}* ${pos.strategyLabel}\n` +
+      `${_isMsl && pos.manualSl ? `Your stop $${fmtPrice(pos.manualSl.stop)} (high $${fmtPrice(pos.manualSl.peak)}, gap ${pos.manualSl.gapPct}%) — the bot will not re-buy it for 30 min\n` : ''}` +
       `${fmtTradeResult(pos.size, pnl)}\n` +
       `📥 Exit price: $${fmtPrice(exitFillPriceManual)}\n🔗 [Chart](${pos.dexUrl})` +
       `${_result.txHash ? `\n📡 [Tx](https://solscan.io/tx/${_result.txHash})` : ''}`
@@ -11790,6 +11929,8 @@ async function main() {
 
   await loadHistoryFromFirestore();                      // Dec-15: candle history from before the restart
   await loadPureState();                                 // Dec-15: re-entry watch list, loss streaks, suspended coins
+  await mslLoad();                                       // Dec-23: manual trailing stops
+  setInterval(() => { mslTick().catch(() => {}); }, 2000);
   await lockLoad();                                      // Dec-20: profit-lock settings
   await calibLoad();                                     // Dec-17: calibration engine state + calibrated floors
   setInterval(() => { try { calibDayCheck(); } catch (_e) {} calibSave().catch(() => {}); }, 300_000);
