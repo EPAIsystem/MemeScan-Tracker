@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure19';
+const BUILD_TAG = 'dec2base-pure20';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -3011,6 +3011,7 @@ async function logDiagnosticTrade(pos, exitPrice, exitReason, pnl) {
       pureInfo:          pos.pureInfo ?? null,
       pureStageAtExit:   pos.pureStage ?? null,
       ...(posPeakTake(pos) || {}),   // Dec-17: peakGainPct / lowGainPct / minsToPeak / heldMins
+      liqDrain:          pos.liqDrainInfo ?? null,   // Dec-23: liquidity before / readings / seconds to confirm a drain
       lock:              pos.pure ? pureLockRecord(pos) : null,   // Dec-20: peak gain, lock level, spec stop level
       pureDbg:           pos.pure ? pureDbgTake(pos.id) : null,   // Dec-16: EPS path + stop trigger/seen/fill
       taInternal:        de.taInternal         ?? null,
@@ -8053,6 +8054,22 @@ async function lockLoad() {
 }
 function inRange(x, r) { return Number.isFinite(x) && x >= r[0] && x <= r[1]; }
 
+// ── Dec-23 drain confirmation (Manny: "Yes, build it") ───────────────────────────────────────────────────────────────────────────────────
+// A pool counts as DRAINED only when liquidity stays under $2,500 on two readings at least 5 s apart (one bad DexScreener reading is not enough).
+// A confirmed drain in PAPER mode fills at ~-99.9% (nothing can be sold into an empty pool); real mode is unchanged. Each drain stores the
+// liquidity before, the readings and the seconds to confirm in the trade record (`liqDrain`), so the next report shows whether they are real.
+const LIQ_DRAIN_CONFIRM_MS = 5000;
+const liqDrainSeen = new Map();   // pos.id → { first, n, vals, before }
+function liqDrainConfirmed(pos, liq) {
+  const now = Date.now();
+  let st = liqDrainSeen.get(pos.id);
+  if (!st) { st = { first: now, last: 0, n: 0, vals: [], before: posLastLiq.get(pos.id) ?? null }; liqDrainSeen.set(pos.id, st); console.log(`[LIQ-DRAIN] ${pos.symbol}: first low reading $${liq < 1 ? '<1' : liq.toFixed(0)} (was $${st.before === null ? '?' : Math.round(st.before)}) — waiting for a second reading`); }
+  if (now - st.last >= 1000) { st.last = now; st.n++; if (st.vals.length < 8) st.vals.push(liq < 1 ? 0 : Math.round(liq)); }
+  return st.n >= 2 && now - st.first >= LIQ_DRAIN_CONFIRM_MS;
+}
+function liqDrainInfoFor(id) { const st = liqDrainSeen.get(id); return st ? { before: st.before, readings: st.vals, readingCount: st.n, secToConfirm: +((Date.now() - st.first) / 1000).toFixed(1) } : null; }
+function liqDrainText(pos) { const d = pos.liqDrainInfo; return d ? `🔎 Confirmed on ${d.readingCount} readings over ${d.secToConfirm}s · liquidity before $${d.before === null ? '?' : Math.round(d.before)} → readings ${JSON.stringify(d.readings)}\n` : ''; }
+
 async function loadHistoryFromFirestore() {
   if (!db) return;
   try {
@@ -9010,7 +9027,8 @@ async function monitorPositions() {
     // If pool liquidity drops below $2,500 we can no longer exit at any real price.
     // PumpSwap coins get a 4-min grace window (secondary Raydium migration may cause
     // a temporary collapse that is NOT a rug). All other DEXes exit immediately.
-    if (currentLiq !== null && currentLiq < 2500 && !closingNow.has(pos.id)) {
+    if (currentLiq !== null && currentLiq >= 2500) liqDrainSeen.delete(pos.id);   // liquidity is back: the low reading was a glitch
+    if (currentLiq !== null && currentLiq < 2500 && !closingNow.has(pos.id) && (pos.isUngraduated || liqDrainConfirmed(pos, currentLiq))) {
       if (pos.isUngraduated) {
         // ── PumpSwap: apply graduation grace window ──────────────────────────
         const _now     = Date.now();
@@ -9040,7 +9058,7 @@ async function monitorPositions() {
             let exitFillPrice = pos.tradingMode === 'paper'
               ? simulateFillPrice(price, pos.size * pos.remaining, currentLiq, false)
               : price;
-            if (pos.tradingMode === 'paper' && exitFillPrice > pos.entryPrice) { console.log(`[LIQ-DRAINED] ${pos.symbol}: paper fill ${exitFillPrice} above entry ${pos.entryPrice} capped to entry (a drained pool cannot be sold into)`); exitFillPrice = pos.entryPrice; }   // Dec-19 (Manny): no fake gains on drained pools
+            pos.liqDrainInfo = liqDrainInfoFor(pos.id); if (pos.tradingMode === 'paper') { const _tl = pos.entryPrice * 0.001; if (exitFillPrice > _tl) { console.log(`[LIQ-DRAINED] ${pos.symbol}: paper fill ${exitFillPrice} -> total loss ${_tl} (a drained pool cannot be sold into)`); exitFillPrice = _tl; } }   // Dec-23 (Manny): confirmed drain = total loss in paper
             const exitPnL = (exitFillPrice - pos.entryPrice) / pos.entryPrice * pos.size * pos.remaining;
             const pnl     = (pos.pnl || 0) + exitPnL;
             const _result = await realClose(pos, exitFillPrice, 'LIQ_DRAINED', pnl);
@@ -9050,6 +9068,7 @@ async function monitorPositions() {
               `⚠️ *LIQ DRAINED — EMERGENCY EXIT*\n\n` +
               `*${pos.symbol}* ${pos.strategyLabel}\n` +
               `💧 Liquidity collapsed to $${currentLiq < 1 ? '<1' : currentLiq.toFixed(0)} — rug pull confirmed\n` +
+              `${liqDrainText(pos)}` +
               `⏱️ 4-min grace window expired — not a graduation\n` +
               `📥 Entry: $${fmtPrice(pos.entryPrice)} → Exit: $${fmtPrice(exitFillPrice)}\n` +
               `${fmtTradeResult(pos.size, pnl)}\n🔗 [Chart](${pos.dexUrl})` +
@@ -9070,7 +9089,7 @@ async function monitorPositions() {
           let exitFillPrice = pos.tradingMode === 'paper'
             ? simulateFillPrice(price, pos.size * pos.remaining, currentLiq, false)
             : price;
-          if (pos.tradingMode === 'paper' && exitFillPrice > pos.entryPrice) { console.log(`[LIQ-DRAINED] ${pos.symbol}: paper fill ${exitFillPrice} above entry ${pos.entryPrice} capped to entry (a drained pool cannot be sold into)`); exitFillPrice = pos.entryPrice; }   // Dec-19 (Manny): no fake gains on drained pools
+          pos.liqDrainInfo = liqDrainInfoFor(pos.id); if (pos.tradingMode === 'paper') { const _tl = pos.entryPrice * 0.001; if (exitFillPrice > _tl) { console.log(`[LIQ-DRAINED] ${pos.symbol}: paper fill ${exitFillPrice} -> total loss ${_tl} (a drained pool cannot be sold into)`); exitFillPrice = _tl; } }   // Dec-23 (Manny): confirmed drain = total loss in paper
           const exitPnL = (exitFillPrice - pos.entryPrice) / pos.entryPrice * pos.size * pos.remaining;
           const pnl     = (pos.pnl || 0) + exitPnL;
           const _result = await realClose(pos, exitFillPrice, 'LIQ_DRAINED', pnl);
@@ -9080,6 +9099,7 @@ async function monitorPositions() {
             `⚠️ *LIQ DRAINED — EMERGENCY EXIT*\n\n` +
             `*${pos.symbol}* ${pos.strategyLabel}\n` +
             `💧 Liquidity collapsed to $${currentLiq < 1 ? '<1' : currentLiq.toFixed(0)} — rug pull risk\n` +
+            `${liqDrainText(pos)}` +
             `📥 Entry: $${fmtPrice(pos.entryPrice)} → Exit: $${fmtPrice(exitFillPrice)}\n` +
             `${fmtTradeResult(pos.size, pnl)}\n🔗 [Chart](${pos.dexUrl})` +
             `${_result.txHash ? `\n📡 [Tx](https://solscan.io/tx/${_result.txHash})` : ''}`
