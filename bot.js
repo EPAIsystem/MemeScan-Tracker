@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure23';
+const BUILD_TAG = 'dec2base-pure24';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -8150,24 +8150,32 @@ function slUpdate(s, price, now = Date.now()) {
     if (!s.belowFirst) { s.belowFirst = now; s.belowLast = now; s.belowN = 1; }
     else if (now - s.belowLast >= 1000) { s.belowLast = now; s.belowN++; }
     hit = s.belowN >= 2 && now - s.belowFirst >= MSL_CONFIRM_MS;
-  } else { s.belowFirst = 0; s.belowLast = 0; s.belowN = 0; s.alerts = 0; }
+  } else { s.belowFirst = 0; s.belowLast = 0; s.belowN = 0; }   // alert count is reset only by a real recovery (mslTick)
   return { moved, hit };
 }
 const slModeText = (s) => s.mode === 'pct' ? `trailing ${(s.gap * 100).toFixed(1)}% below the highest price` : s.mode === 'both' ? `fixed at your price until the price is ${(s.gap * 100).toFixed(1)}% above it, then trailing ${(s.gap * 100).toFixed(1)}% below the highest price` : `trailing with the gap I read from your level (${(s.gap * 100).toFixed(1)}%)`;
 function slLine(s) { return `*${mslClean(s.symbol)}* \`${s.addr.slice(0, 6)}…${s.addr.slice(-4)}\` — stop $${fmtPrice(s.stop)} · high $${fmtPrice(s.peak)} · ${slModeText(s)}${s.hadPos ? ' · bot position: closes automatically' : ' · alert only'}`; }
 // DexScreener: best (highest-liquidity) Solana pair per token, up to 30 tokens per call
 async function mslPrices(addrs) {
-  const out = new Map();
+  const out = new Map(); out.failed = false;
   for (let i = 0; i < addrs.length; i += 30) {
     try {
-      const r = await httpGet('api.dexscreener.com', `/latest/dex/tokens/${addrs.slice(i, i + 30).join(',')}`);
-      for (const p of (JSON.parse(r.body).pairs || [])) {
+      const path = `/latest/dex/tokens/${addrs.slice(i, i + 30).join(',')}`;
+      let r = await httpGet('api.dexscreener.com', path), j = null;
+      try { if (r.status === 200) j = JSON.parse(r.body); } catch (_e) { j = null; }
+      if (!j) {                                   // Dec-23: DexScreener did not answer properly -> retry once
+        await new Promise(res => setTimeout(res, 700));
+        r = await httpGet('api.dexscreener.com', path);
+        try { if (r.status === 200) j = JSON.parse(r.body); } catch (_e) { j = null; }
+      }
+      if (!j) { out.failed = true; continue; }
+      for (const p of (j.pairs || [])) {
         if (p.chainId !== 'solana' || !p.baseToken) continue;
         const a = p.baseToken.address, price = parseFloat(p.priceUsd || 0), liq = p.liquidity?.usd ?? 0;
         if (!(price > 0) || !addrs.includes(a)) continue;
         const prev = out.get(a); if (!prev || liq > prev.liq) out.set(a, { price, liq, symbol: p.baseToken.symbol || a.slice(0, 6), url: p.url });
       }
-    } catch (_e) { /* next tick */ }
+    } catch (_e) { out.failed = true; /* next tick */ }
   }
   return out;
 }
@@ -8205,6 +8213,13 @@ async function mslTick() {
       if (pos) s.hadPos = true;
       else if (s.hadPos) { MSL.delete(s.addr); await mslSave(true); calibTellSafe(`ℹ️ Manual stop for *${mslClean(s.symbol)}* removed — the bot's position in it has closed.`); continue; }
       const r = slUpdate(s, q.price, now);
+      if (s.hitActive) s.low = Math.min(s.low || q.price, q.price);
+      // Dec-23 (Manny): alert-only stop, price rising again after a drop alert -> tell him, so he does not sell in panic. Re-arms the drop alerts.
+      if (!r.hit && !pos && s.hitActive && q.price >= s.stop * 1.02) {
+        s.hitActive = false; s.alerts = 0; s.recoverAlerts = (s.recoverAlerts || 0) + 1;
+        await sendTelegram(`🟢 *PRICE RISING AGAIN*\n*${mslClean(s.symbol)}* $${fmtPrice(q.price)} is back above your stop $${fmtPrice(s.stop)} (+${((q.price / s.stop - 1) * 100).toFixed(1)}%` + (s.low ? `, +${((q.price / s.low - 1) * 100).toFixed(1)}% from the low $${fmtPrice(s.low)}` : '') + `).\nYour stop is still active, trailing ${(s.gap * 100).toFixed(1)}% below the high $${fmtPrice(s.peak)}. The earlier SELL NOW alerts no longer apply unless it falls under the stop again.\n${q.url ? `🔗 [Chart](${q.url})\n` : ''}\`/sl clear ${s.addr}\` to remove`).catch(() => {});
+        s.low = null;
+      }
       if (!r.hit) continue;
       if (!pos && now - (s.lastScan || 0) > 10000) {   // real mode: the token may sit in the bot wallet, not yet adopted
         s.lastScan = now;
@@ -8222,9 +8237,9 @@ async function mslTick() {
         MSL.delete(s.addr); await mslSave(true);
         console.log(`[MSL] ${s.symbol}: stop $${s.stop} hit at $${q.price} — closing position`);
       } else if (now - s.lastAlert >= MSL_ALERT_EVERY_MS) {
-        s.alerts++; s.lastAlert = now;
+        if (s.alerts >= MSL_ALERT_MAX) continue;   // 5 drop alerts per fall; the stop stays and the next alert you get is 'price rising again'
+        s.alerts++; s.lastAlert = now; s.hitActive = true; s.low = Math.min(s.low || q.price, q.price);
         await sendTelegram(`🛑 *STOP HIT — SELL NOW* (${s.alerts}/${MSL_ALERT_MAX})\n*${mslClean(s.symbol)}* price $${fmtPrice(q.price)} is at or below your stop $${fmtPrice(s.stop)} (high $${fmtPrice(s.peak)}, gap ${(s.gap * 100).toFixed(1)}%)\nThe bot does not hold this token, so it cannot sell it for you.\n${q.url ? `🔗 [Chart](${q.url})\n` : ''}\`/sl clear ${s.addr}\` to remove`).catch(() => {});
-        if (s.alerts >= MSL_ALERT_MAX) { MSL.delete(s.addr); await mslSave(true); calibTellSafe(`ℹ️ Manual stop for *${mslClean(s.symbol)}* removed after ${MSL_ALERT_MAX} alerts.`); }
       }
     }
     await mslSave();
@@ -8244,7 +8259,8 @@ async function mslCommand(parts) {
   if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(addr)) return 'That does not look like a Solana token address. Use /sl <token address> 15%  or  /sl <token address> 0.0000865  or both.';
   const parsed = slParse(parts.slice(2)); if (parsed.err) return parsed.err;
   if (!MSL.has(addr) && MSL.size >= MSL_MAX) return `Limit of ${MSL_MAX} manual stops reached. Clear one first.`;
-  const q = (await mslPrices([addr])).get(addr); if (!q) return 'I could not find a price for that token on DexScreener (Solana). Check the address.';
+  const _pm = await mslPrices([addr]), q = _pm.get(addr);
+  if (!q) return _pm.failed ? 'DexScreener did not answer (I tried twice). Nothing was changed. Send the command again in a few seconds.' : 'DexScreener has no Solana pair for that address. Check the address (a brand-new token can take a few minutes to appear).';
   const c = slCreate(addr, q.symbol, q.price, parsed); if (c.err) return c.err;
   const had = MSL.has(addr); let pos = null; try { pos = ((await getOpenPositions()) || []).find(p => p.address === addr); } catch (_e) { /* ok */ }
   MSL.set(addr, c.s);                       // set BEFORE the scan so the 24 h exclusion is lifted for this token
@@ -8260,8 +8276,8 @@ async function mslCommand(parts) {
   return `✅ *Stop ${had ? 'replaced' : 'set'}*\n*${mslClean(q.symbol)}* now $${fmtPrice(q.price)}\n🛑 Stop $${fmtPrice(c.s.stop)} (${((1 - c.s.stop / q.price) * 100).toFixed(1)}% below the price) — ${slModeText(c.s)}\n` +
     (pos ? `${adopted ? '♻️ Found in the bot wallet and adopted. ' : ''}The bot holds this token: it will sell it if the stop is hit (two readings 2 s apart).`
          : realMode && NO_ADOPT.has(addr) ? `This token is on your no-adopt list, so the bot will not sell it: alert-only. /adopt ${addr} lets the bot adopt and sell it.`
-         : realMode ? `Not in the bot's active wallet (or worth under $0.50): you get a Telegram alert if the stop is hit (up to ${MSL_ALERT_MAX}, 30 s apart). If you buy it into the bot wallet later, the bot adopts it and sells it.`
-         : `Paper mode has no wallet, so this is alert-only: you get a Telegram alert if the stop is hit (up to ${MSL_ALERT_MAX}, 30 s apart).`) +
+         : realMode ? `Not in the bot's active wallet (or worth under $0.50): you get a Telegram alert if the stop is hit (up to ${MSL_ALERT_MAX}, 30 s apart), and another if the price rises back above it. If you buy it into the bot wallet later, the bot adopts it and sells it.`
+         : `Paper mode has no wallet, so this is alert-only: you get a Telegram alert if the stop is hit (up to ${MSL_ALERT_MAX}, 30 s apart), and another if the price rises back above it.`) +
     (c.tight ? `\n⚠️ A gap under 3% is tight — normal noise can hit it. Add a percent (e.g. ${addr.slice(0, 4)}… 0.0000865 8%) for a wider trailing gap.` : '');
 }
 
