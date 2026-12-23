@@ -2120,13 +2120,11 @@ function checkSLReentryCooldown(coin) {
   return (coin.ch1 || 0) > SL_REENTRY_H1_PCT;
 }
 
-// Dec-23 (Manny): two gates carried from pure mode into the old bot. Old logic + paper only; manual / tracked / moon-bag /
+// Dec-23 (Manny): two gates carried from pure mode into the old bot. Old logic, paper AND real mode (Manny); manual / tracked / moon-bag /
 // reinvest entries are exempt (enterPosition returns before this). Returns a block reason, or null to allow.
 // (1) minimum pool liquidity by coin age (same relaxed profile as pure mode); (2) Helius mint check, fail-closed, Solana only.
 async function oldBotEntryGate(coin, addr) {
   if (pureModeEnabled) return null;   // pure mode already runs both in its own gate
-  await getTradingConfig().catch(() => {});
-  if (!pureIsPaper()) return null;
   const liq = Number(coin.liq) || 0, min = pureMinLiq(coin.ageMinutes || 0);
   if (liq < min) return `liquidity $${liq.toFixed(0)} below $${min} minimum for its age`;
   if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(addr)) return null;   // Helius only reads Solana mints
