@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure22';
+const BUILD_TAG = 'dec2base-pure23';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -7048,6 +7048,12 @@ async function pollTelegramCommands() {
         return;
       }
 
+      if (text === '/noadopt' || text.startsWith('/noadopt ') || text.startsWith('/adopt ')) {
+        try { await sendTelegramLong(await noAdoptCommand(rawText.split(/\s+/))); }
+        catch (e) { await sendTelegram(`⚠️ adopt command error: ${e.message}`); }
+        return;
+      }
+
       if (text === '/lock' || text.startsWith('/lock ')) {
         try { const p = text.split(/\s+/); await sendTelegramLong(lockCommand(p[1] || '', p[2])); }
         catch (e) { await sendTelegram(`⚠️ /lock error: ${e.message}`); }
@@ -8076,6 +8082,36 @@ function liqDrainConfirmed(pos, liq) {
 function liqDrainInfoFor(id) { const st = liqDrainSeen.get(id); return st ? { before: st.before, readings: st.vals, readingCount: st.n, secToConfirm: +((Date.now() - st.first) / 1000).toFixed(1) } : null; }
 function liqDrainText(pos) { const d = pos.liqDrainInfo; return d ? `🔎 Confirmed on ${d.readingCount} readings over ${d.secToConfirm}s · liquidity before $${d.before === null ? '?' : Math.round(d.before)} → readings ${JSON.stringify(d.readings)}\n` : ''; }
 
+// ── Dec-23 no-adopt list (Manny): /noadopt <address> keeps the orphan scan away from a token; /adopt <address> lets it back in ─────────
+const NO_ADOPT = new Set();
+async function noAdoptSave() {
+  if (!db) return;
+  try { await db.collection('paper_config').doc('no_adopt').set({ savedAt: Date.now(), list: [...NO_ADOPT] }); }
+  catch (e) { console.log(`[NOADOPT] save error: ${e.message}`); }
+}
+async function noAdoptLoad() {
+  if (!db) return;
+  try {
+    const doc = await db.collection('paper_config').doc('no_adopt').get();
+    if (doc.exists) for (const a of (doc.data().list || [])) NO_ADOPT.add(a);
+    if (NO_ADOPT.size) console.log(`[NOADOPT] restored ${NO_ADOPT.size} tokens`);
+  } catch (e) { console.log(`[NOADOPT] load error: ${e.message}`); }
+}
+async function noAdoptCommand(parts) {
+  const cmd = (parts[0] || '').toLowerCase(), a = parts[1];
+  const valid = (x) => /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(x || '');
+  if (cmd === '/noadopt' && (!a || a.toLowerCase() === 'list')) return NO_ADOPT.size ? `🙈 *No-adopt list* (${NO_ADOPT.size}) — the bot will not adopt these:\n` + [...NO_ADOPT].map(x => `\`${x}\``).join('\n') + `\n\n/adopt <address> removes one.` : 'No-adopt list is empty: the bot adopts every token in its wallet worth $0.50 or more.\nUse /noadopt <token address> to keep it away from one.';
+  if (!valid(a)) return cmd === '/adopt' ? 'Use /adopt <token address>' : 'Use /noadopt <token address>   (or /noadopt list)';
+  if (cmd === '/noadopt') {
+    NO_ADOPT.add(a); await noAdoptSave();
+    let held = false; try { held = ((await getOpenPositions()) || []).some(p => p.address === a); } catch (_e) { /* ok */ }
+    return `🙈 Added to no-adopt. The bot will not adopt this token.` + (held ? `\nNote: the bot already holds a position in it; that position keeps running with its stops. This only stops future adoption.` : '') + (MSL.has(a) ? `\nNote: it also has a /sl stop, which will now be alert-only because the bot will not adopt it.` : '');
+  }
+  if (!NO_ADOPT.delete(a)) return 'That token was not on the no-adopt list.';
+  await noAdoptSave();
+  try { if (((await getTradingConfig()).tradingMode || 'paper') === 'real') await detectAndRecoverOrphans(true); } catch (_e) { /* next scan */ }
+  return '✅ Removed from no-adopt. If it is in the bot wallet (worth $0.50 or more) the bot adopts it now.';
+}
 // ── Dec-23 manual trailing stop (Manny): /sl <token address> <percent and/or price> ─────────────────────────────────────────────────────
 // Any Solana token. Three forms:  (1) percent only  → stop = peak × (1 − pct), trails up from now.
 //   (2) price + percent → stop starts at the price and stays there until peak × (1 − pct) rises above it, then trails at pct below each new high.
@@ -8223,6 +8259,7 @@ async function mslCommand(parts) {
   c.s.hadPos = !!pos; await mslSave(true);
   return `✅ *Stop ${had ? 'replaced' : 'set'}*\n*${mslClean(q.symbol)}* now $${fmtPrice(q.price)}\n🛑 Stop $${fmtPrice(c.s.stop)} (${((1 - c.s.stop / q.price) * 100).toFixed(1)}% below the price) — ${slModeText(c.s)}\n` +
     (pos ? `${adopted ? '♻️ Found in the bot wallet and adopted. ' : ''}The bot holds this token: it will sell it if the stop is hit (two readings 2 s apart).`
+         : realMode && NO_ADOPT.has(addr) ? `This token is on your no-adopt list, so the bot will not sell it: alert-only. /adopt ${addr} lets the bot adopt and sell it.`
          : realMode ? `Not in the bot's active wallet (or worth under $0.50): you get a Telegram alert if the stop is hit (up to ${MSL_ALERT_MAX}, 30 s apart). If you buy it into the bot wallet later, the bot adopts it and sells it.`
          : `Paper mode has no wallet, so this is alert-only: you get a Telegram alert if the stop is hit (up to ${MSL_ALERT_MAX}, 30 s apart).`) +
     (c.tight ? `\n⚠️ A gap under 3% is tight — normal noise can hit it. Add a percent (e.g. ${addr.slice(0, 4)}… 0.0000865 8%) for a wider trailing gap.` : '');
@@ -8893,6 +8930,7 @@ async function filterByLpLock(matches) {
 const TOKEN_PROGRAM_ID_STR  = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
 const TOKEN_2022_ID_STR     = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb';
 const ORPHAN_MIN_USD        = 0.50;  // ignore dust below this USD value
+const ORPHAN_RECENT_CLOSE_MS = 3 * 60 * 1000;   // Dec-23: replaces the 24 h exclusion — only guards against re-adopting a token whose sell has not yet cleared from the balance
 let lastOrphanScan = 0;
 const ORPHAN_SCAN_INTERVAL  = 5000; // Nov-28: 60s→5s — detect orphans within 5 seconds
 
@@ -8937,7 +8975,7 @@ async function detectAndRecoverOrphans(force = false) {
 
     // Get recently closed positions (last 24 h) — don't re-open these
     const { history, positions } = await getCollections();
-    const yesterday = Date.now() - 86400000;
+    const yesterday = Date.now() - ORPHAN_RECENT_CLOSE_MS;   // Dec-23: was 24 h; now only a short guard against a stale balance read right after the bot's own sell
     let recentlyClosed = new Set();
     try {
       const rcSnap = await db.collection(history).where('closedAt', '>=', yesterday).get();
@@ -8959,7 +8997,8 @@ async function detectAndRecoverOrphans(force = false) {
       if (rawBalance === BigInt(0)) continue;
       if (mintAddress === SOL_MINT) continue;
       if (trackedAddresses.has(mintAddress.toLowerCase())) continue;
-      if (recentlyClosed.has(mintAddress.toLowerCase()) && !MSL.has(mintAddress)) continue;   // Dec-23: a token with a /sl stop is adopted even if the bot closed it < 24 h ago (Manny rebuys by hand)
+      if (NO_ADOPT.has(mintAddress)) continue;                                 // Dec-23: /noadopt list (Manny)
+      if (recentlyClosed.has(mintAddress.toLowerCase())) continue;             // only the last few minutes (see ORPHAN_RECENT_CLOSE_MS)
       orphans.push({
         mintAddress,
         rawBalance,
@@ -11950,6 +11989,7 @@ async function main() {
 
   await loadHistoryFromFirestore();                      // Dec-15: candle history from before the restart
   await loadPureState();                                 // Dec-15: re-entry watch list, loss streaks, suspended coins
+  await noAdoptLoad();                                   // Dec-23: no-adopt list
   await mslLoad();                                       // Dec-23: manual trailing stops
   setInterval(() => { mslTick().catch(() => {}); }, 2000);
   await lockLoad();                                      // Dec-20: profit-lock settings
