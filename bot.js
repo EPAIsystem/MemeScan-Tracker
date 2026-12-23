@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure21';
+const BUILD_TAG = 'dec2base-pure22';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -8165,11 +8165,21 @@ async function mslTick() {
     const now = Date.now();
     for (const s of [...MSL.values()]) {
       const q = prices.get(s.addr); if (!q) continue;
-      const pos = positions.find(p => p.address === s.addr && !p.closeRequested);
+      let pos = positions.find(p => p.address === s.addr && !p.closeRequested);
       if (pos) s.hadPos = true;
       else if (s.hadPos) { MSL.delete(s.addr); await mslSave(true); calibTellSafe(`ℹ️ Manual stop for *${mslClean(s.symbol)}* removed — the bot's position in it has closed.`); continue; }
       const r = slUpdate(s, q.price, now);
       if (!r.hit) continue;
+      if (!pos && now - (s.lastScan || 0) > 10000) {   // real mode: the token may sit in the bot wallet, not yet adopted
+        s.lastScan = now;
+        try {
+          if (((await getTradingConfig()).tradingMode || 'paper') === 'real') {
+            await detectAndRecoverOrphans(true);
+            pos = ((await getOpenPositions()) || []).find(p => p.address === s.addr && !p.closeRequested);
+            if (pos) s.hadPos = true;
+          }
+        } catch (_e) { /* fall through to the alert */ }
+      }
       if (pos) {
         await savePositionSafe(pos.id, { closeRequested: true, closeReason: 'MANUAL_SL', manualSl: { stop: s.stop, peak: s.peak, gapPct: +(s.gap * 100).toFixed(2), mode: s.mode } });
         alertCooldown.set(s.addr, now);   // do not re-buy it for the usual 30-min window
@@ -8201,9 +8211,20 @@ async function mslCommand(parts) {
   const q = (await mslPrices([addr])).get(addr); if (!q) return 'I could not find a price for that token on DexScreener (Solana). Check the address.';
   const c = slCreate(addr, q.symbol, q.price, parsed); if (c.err) return c.err;
   const had = MSL.has(addr); let pos = null; try { pos = ((await getOpenPositions()) || []).find(p => p.address === addr); } catch (_e) { /* ok */ }
-  c.s.hadPos = !!pos; MSL.set(addr, c.s); await mslSave(true);
+  MSL.set(addr, c.s);                       // set BEFORE the scan so the 24 h exclusion is lifted for this token
+  let adopted = false, realMode = false;
+  try {
+    realMode = ((await getTradingConfig()).tradingMode || 'paper') === 'real';
+    if (realMode && !pos) {
+      await detectAndRecoverOrphans(true);
+      pos = ((await getOpenPositions()) || []).find(p => p.address === addr); adopted = !!pos;
+    }
+  } catch (_e) { /* alert-only */ }
+  c.s.hadPos = !!pos; await mslSave(true);
   return `✅ *Stop ${had ? 'replaced' : 'set'}*\n*${mslClean(q.symbol)}* now $${fmtPrice(q.price)}\n🛑 Stop $${fmtPrice(c.s.stop)} (${((1 - c.s.stop / q.price) * 100).toFixed(1)}% below the price) — ${slModeText(c.s)}\n` +
-    (pos ? `The bot holds this token: it will close the position if the stop is hit (two readings 2 s apart).` : `The bot does not hold this token: you get a Telegram alert if the stop is hit (up to ${MSL_ALERT_MAX}, 30 s apart).`) +
+    (pos ? `${adopted ? '♻️ Found in the bot wallet and adopted. ' : ''}The bot holds this token: it will sell it if the stop is hit (two readings 2 s apart).`
+         : realMode ? `Not in the bot's active wallet (or worth under $0.50): you get a Telegram alert if the stop is hit (up to ${MSL_ALERT_MAX}, 30 s apart). If you buy it into the bot wallet later, the bot adopts it and sells it.`
+         : `Paper mode has no wallet, so this is alert-only: you get a Telegram alert if the stop is hit (up to ${MSL_ALERT_MAX}, 30 s apart).`) +
     (c.tight ? `\n⚠️ A gap under 3% is tight — normal noise can hit it. Add a percent (e.g. ${addr.slice(0, 4)}… 0.0000865 8%) for a wider trailing gap.` : '');
 }
 
@@ -8938,7 +8959,7 @@ async function detectAndRecoverOrphans(force = false) {
       if (rawBalance === BigInt(0)) continue;
       if (mintAddress === SOL_MINT) continue;
       if (trackedAddresses.has(mintAddress.toLowerCase())) continue;
-      if (recentlyClosed.has(mintAddress.toLowerCase())) continue;
+      if (recentlyClosed.has(mintAddress.toLowerCase()) && !MSL.has(mintAddress)) continue;   // Dec-23: a token with a /sl stop is adopted even if the bot closed it < 24 h ago (Manny rebuys by hand)
       orphans.push({
         mintAddress,
         rawBalance,
