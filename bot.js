@@ -2120,6 +2120,20 @@ function checkSLReentryCooldown(coin) {
   return (coin.ch1 || 0) > SL_REENTRY_H1_PCT;
 }
 
+// Dec-23 (Manny): two gates carried from pure mode into the old bot. Old logic + paper only; manual / tracked / moon-bag /
+// reinvest entries are exempt (enterPosition returns before this). Returns a block reason, or null to allow.
+// (1) minimum pool liquidity by coin age (same relaxed profile as pure mode); (2) Helius mint check, fail-closed, Solana only.
+async function oldBotEntryGate(coin, addr) {
+  if (pureModeEnabled) return null;   // pure mode already runs both in its own gate
+  await getTradingConfig().catch(() => {});
+  if (!pureIsPaper()) return null;
+  const liq = Number(coin.liq) || 0, min = pureMinLiq(coin.ageMinutes || 0);
+  if (liq < min) return `liquidity $${liq.toFixed(0)} below $${min} minimum for its age`;
+  if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(addr)) return null;   // Helius only reads Solana mints
+  const hs = await heliusSecurityCheck(addr);
+  return hs.blocked ? `Helius check: ${hs.block.join('; ')}` : null;
+}
+
 // Dec-12: DUPLICATE-ENTRY GUARD. The address is claimed synchronously (before any await) so two entry paths can never
 // run for the same coin at once, and an already-open position on the coin blocks a second one. Re-entry AFTER an exit is
 // unchanged. Manual / tracked / moon-bag / reinvest entries are exempt.
@@ -2137,6 +2151,12 @@ async function enterPosition(coin, overrides = {}) {
     if ((_posCache || []).some(p => (p.address === addr || p.mint === addr) && p.status !== 'closed')) {
       console.log(`[DUP-GUARD] ⛔ ${coin.symbol || addr.slice(0, 8)} — position already open on this coin, second entry blocked`);
       nsStats.dupBlocked++;
+      return null;
+    }
+    const why = await oldBotEntryGate(coin, addr);
+    coin._blockReason = why;
+    if (why) {
+      console.log(`[OLD-GATE] ⛔ ${coin.symbol || addr.slice(0, 8)} — ${why}`);
       return null;
     }
     return await _enterPositionInner(coin, overrides);
@@ -2590,7 +2610,7 @@ async function processManualQueue() {
           const pos = await enterPosition(coin);
           if (!pos) {
             // Real mode with no matching wallet for this chain
-            await doc.ref.update({ status: 'skipped', reason: 'no_wallet', processedAt: Date.now() });
+            await doc.ref.update({ status: 'skipped', reason: coin._blockReason || 'no_wallet', processedAt: Date.now() });
             continue;
           }
           enteredToday.add(item.address);
@@ -6277,6 +6297,7 @@ async function pollTelegramCommands() {
               if (!pos) {
                 enteredToday.delete(addr);
                 // enterPosition already sent its own error message — don't add a duplicate
+                if (ms.coin._blockReason) await sendTelegram(`⛔ *${ms.coin.symbol}* not entered — ${String(ms.coin._blockReason).replace(/[_*`\[\]]/g, ' ')}`);
               } else {
                 alertCooldown.set(addr, Date.now());
                 positions.push(pos);
