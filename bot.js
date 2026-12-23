@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure24';
+const BUILD_TAG = 'dec2base-pure25';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -2120,6 +2120,156 @@ function checkSLReentryCooldown(coin) {
   return (coin.ch1 || 0) > SL_REENTRY_H1_PCT;
 }
 
+// ── Dec-23 TREND GATE (Manny) — old bot only (pure mode keeps its own analysis) ────────────────────────────────────────────────────────
+// Buy ONLY dips inside a clear uptrend, at the exhaustion of the dip; never in a downtrend or an unclear trend. No clocks: everything is read from candles.
+// Candle size follows the coin's age (1m / 5m / 15m / 1h / 4h / 1d). Modes: off | shadow (log + outcome stats, trading unchanged) | on (blocks; also lifts the 3 old rules).
+//   UPTREND  = EMA9 > EMA21, EMA21 not falling, price > EMA21 · +DI > -DI and ADX >= adx · last dip low above the base of the leg · the up-leg before the dip was at least 3 ATR and price is above its level 20 candles ago (short-term readings go negative in any dip, so they are not used here)
+//   DOWNTREND (block) = EMA9 < EMA21 and EMA21 falling · price < EMA21 and -DI > +DI · lower highs AND lower lows · dip low at/below the base of the leg
+//   PULLBACK = uptrend, price below EMA9 (above EMA21) and >= dipAtr ATR under the recent swing high
+//   EXHAUSTION TRIGGER = >= signs of 4: RSI turning up after a drop of 8+ points · MACD histogram not falling · buyers >= 50% of recent trades · last candle closes in the top half of its range
+const TREND = {
+  mode: 'shadow', adx: 20, dipAtr: 1.0, signs: 3,
+  stats: { checks: 0, allow: 0, state: {}, why: {} },
+  out: { allow: { n: 0, w: 0, sum: 0 }, block: { n: 0, w: 0, sum: 0 } },
+  since: Date.now(),
+};
+const trendCandleCache = new Map();
+function trendCandleParams(ageMin) {   // Dec-23: finer than getCandleParams for 1-24 h coins so a dip turn is visible
+  if (ageMin < 60)    return { tf: 'minute', agg: 1,  limit: 60, label: '1m' };
+  if (ageMin < 360)   return { tf: 'minute', agg: 5,  limit: 60, label: '5m' };
+  if (ageMin < 1440)  return { tf: 'minute', agg: 15, limit: 60, label: '15m' };
+  if (ageMin < 10080) return { tf: 'hour',   agg: 1,  limit: 60, label: '1h' };
+  if (ageMin < 43200) return { tf: 'hour',   agg: 4,  limit: 60, label: '4h' };
+  return                     { tf: 'day',    agg: 1,  limit: 60, label: '1d' };
+}
+async function trendCandles(pair, ageMin) {
+  const p = trendCandleParams(ageMin || 60), key = `${pair}:${p.label}`, hit = trendCandleCache.get(key);
+  if (hit && Date.now() - hit.ts < 30000) return { candles: hit.candles, p };
+  if (Date.now() < _ohlcvPauseUntil) return { candles: [], p, paused: true };
+  const candles = await fetchOHLCV(pair, 'solana', p.tf, p.agg, p.limit);
+  if (candles.length) trendCandleCache.set(key, { candles, ts: Date.now() });
+  return { candles, p };
+}
+// Pure function of the candles (+ optional share of buys in the last trades): returns the verdict. Unit-tested.
+function trendClassify(c, buyShare, P_ = TREND) {
+  const n = c.length;
+  if (n < 22) return { state: 'nodata', allow: false, reason: `only ${n} candles (need 22)` };
+  const F = nsFeatures(c), i = n - 1, P = F.P, A = F.A, e9 = F.e9, e21 = F.e21, dmi = F.dmi;
+  const diP = dmi.diP[i], diM = dmi.diM[i], adx = dmi.adx[i];
+  if (diP === null || diM === null || diP === undefined || diM === undefined) return { state: 'nodata', allow: false, reason: 'DI not available yet' };
+  const W = Math.min(24, n); let H = n - W;
+  for (let j = n - W; j < n; j++) if (c[j].high >= c[H].high) H = j;
+  const swingHigh = c[H].high;
+  let dipLow = c[i].low; for (let j = H; j < n; j++) dipLow = Math.min(dipLow, c[j].low);
+  let base = Infinity; for (let j = Math.max(0, H - 10); j <= H; j++) base = Math.min(base, c[j].low);
+  const depth = (swingHigh - P) / A;
+  const up = {
+    direction: e9[i] > e21[i] && e21[i] >= e21[i - 3] && P > e21[i],
+    strength:  diP > diM && adx !== null && adx >= P_.adx,
+    structure: dipLow > base,
+    momentum:  (swingHigh - base) >= 3 * A && P > F.closes[Math.max(0, i - 20)],   // the leg before the dip was real (>= 3 ATR) and price is still above where it was 20 candles ago
+  };
+  const a6 = c.slice(n - 12, n - 6), b6 = c.slice(n - 6);
+  const down = {
+    'EMA9 under EMA21 and EMA21 falling': e9[i] < e21[i] && e21[i] < e21[i - 3],
+    'price under EMA21 and sellers (-DI) ahead': P < e21[i] && diM > diP,
+    'lower highs and lower lows': Math.max(...b6.map(x => x.high)) < Math.max(...a6.map(x => x.high)) && Math.min(...b6.map(x => x.low)) < Math.min(...a6.map(x => x.low)),
+    'dip broke the base of the leg': dipLow <= base,
+  };
+  const downHit = Object.keys(down).filter(k => down[k]), upMiss = Object.keys(up).filter(k => !up[k]);
+  const state = downHit.length ? 'down' : upMiss.length ? 'unclear' : 'up';
+  const det = { adx: adx === null ? null : +adx.toFixed(1), diP: +diP.toFixed(1), diM: +diM.toFixed(1), depthAtr: +depth.toFixed(2), n };
+  if (state === 'down') return { state, allow: false, reason: `downtrend: ${downHit.join('; ')}`, det };
+  if (state === 'unclear') return { state, allow: false, reason: `trend not clear: ${upMiss.join(', ')} not met`, det };
+  if (H === i) return { state, allow: false, pullback: false, reason: 'uptrend but no dip yet (price at its high)', det };
+  if (!(P < e9[i])) return { state, allow: false, pullback: false, reason: 'uptrend but price is back above EMA9 (not in a dip)', det };
+  if (depth < P_.dipAtr) return { state, allow: false, pullback: false, reason: `uptrend, dip too shallow (${depth.toFixed(2)} ATR < ${P_.dipAtr})`, det };
+  const rs = F.rsi, rsiRecent = rs.slice(-10).filter(v => v !== null && v !== undefined), peak = rsiRecent.length ? Math.max(...rsiRecent) : null;
+  const sg = {
+    'RSI turning up after a drop': rs[i] !== null && rs[i - 1] !== null && peak !== null && rs[i] > rs[i - 1] && peak - rs[i] >= 8,
+    'MACD histogram not falling': F.hist[i] >= F.hist[i - 1],
+    'buyers at least half of recent trades': buyShare !== null && buyShare !== undefined && buyShare >= 50,
+    'last candle closes in top half': (c[i].high - c[i].low) > 0 && c[i].close >= (c[i].high + c[i].low) / 2,
+  };
+  const hit = Object.keys(sg).filter(k => sg[k]);
+  det.signs = hit.length;
+  if (hit.length < P_.signs) return { state, allow: false, pullback: true, reason: `pullback in an uptrend, but only ${hit.length} of 4 turn signs (need ${P_.signs}): ${hit.join(', ') || 'none'}`, det };
+  return { state, allow: true, pullback: true, reason: `uptrend pullback with ${hit.length}/4 turn signs: ${hit.join(', ')}`, det };
+}
+function trendBuyShare(coin) {
+  if (coin.m5Txns >= NS_MIN_FLOW && coin.m5Buys !== undefined) return 100 * coin.m5Buys / coin.m5Txns;
+  if (coin._momentumReentry && Number.isFinite(coin.buyPct)) return coin.buyPct;   // re-entry watch computes buyPct from the last 5 min
+  return null;
+}
+// Returns a block reason (string) or null. shadow never blocks. Fails closed (in 'on') when candles are missing.
+async function trendCheck(coin, addr) {
+  if (TREND.mode === 'off') return null;
+  const sym = coin.symbol || addr.slice(0, 8);
+  let v;
+  try {
+    const pair = coin.pairAddress || getPairAddressFromDexUrl(coin.dexUrl);
+    if (!pair) v = { state: 'nodata', allow: false, reason: 'no pool address' };
+    else {
+      const r = await trendCandles(pair, coin.ageMinutes || 60);
+      v = r.paused ? { state: 'nodata', allow: false, reason: 'candle API paused (429)' } : trendClassify(r.candles, trendBuyShare(coin));
+      v.tf = r.p.label;
+    }
+  } catch (e) { v = { state: 'nodata', allow: false, reason: `error: ${e.message}` }; }
+  const st = TREND.stats; st.checks++; if (v.allow) st.allow++;
+  st.state[v.state] = (st.state[v.state] || 0) + 1;
+  if (!v.allow) { const k = v.state === 'up' ? (v.pullback === false ? 'no dip / shallow' : 'too few turn signs') : v.state; st.why[k] = (st.why[k] || 0) + 1; }
+  coin._trend = { mode: TREND.mode, allow: v.allow, state: v.state, tf: v.tf || null, reason: String(v.reason || '').slice(0, 160), depthAtr: v.det?.depthAtr ?? null, signs: v.det?.signs ?? null };
+  console.log(`[TREND] ${TREND.mode.toUpperCase()} ${sym} (${v.tf || '?'}): ${v.allow ? '✅ allow' : '⛔ block'} — ${v.reason}`);
+  return (TREND.mode === 'on' && !v.allow) ? `trend gate: ${v.reason}` : null;
+}
+// closed trade → outcome stats (shadow comparison). Net % = pnl / size, each trade counted at most +50% (same cap as the calibration engine).
+function trendOnClose(rec) {
+  try {
+    if (!rec.trend || !(rec.size > 0)) return;
+    const net = Math.min(50, 100 * (rec.pnl || 0) / rec.size), g = rec.trend.allow ? TREND.out.allow : TREND.out.block;
+    g.n++; if (net > 0) g.w++; g.sum += net;
+  } catch (_e) { /* stats only */ }
+}
+async function trendSave() {
+  if (!db) return;
+  try { await db.collection('paper_config').doc('trend_state').set({ savedAt: Date.now(), mode: TREND.mode, adx: TREND.adx, dipAtr: TREND.dipAtr, signs: TREND.signs, stats: JSON.stringify(TREND.stats), out: JSON.stringify(TREND.out), since: TREND.since }); }
+  catch (e) { console.log(`[TREND] save error: ${e.message}`); }
+}
+async function trendLoad() {
+  if (!db) return;
+  try {
+    const d = await db.collection('paper_config').doc('trend_state').get();
+    if (!d.exists) return;
+    const x = d.data();
+    if (['off', 'shadow', 'on'].includes(x.mode)) TREND.mode = x.mode;
+    for (const k of ['adx', 'dipAtr', 'signs']) if (Number.isFinite(x[k])) TREND[k] = x[k];
+    if (x.stats) TREND.stats = JSON.parse(x.stats);
+    if (x.out) TREND.out = JSON.parse(x.out);
+    if (x.since) TREND.since = x.since;
+    console.log(`[TREND] restored: mode ${TREND.mode}`);
+  } catch (e) { console.log(`[TREND] load error: ${e.message}`); }
+}
+function trendStatusText() {
+  const s = TREND.stats, hrs = ((Date.now() - TREND.since) / 3600000).toFixed(1), o = TREND.out;
+  const row = (g) => g.n ? `${g.n} closed · win ${Math.round(100 * g.w / g.n)}% · avg ${(g.sum / g.n).toFixed(2)}%` : 'none closed yet';
+  const kv = (m) => Object.keys(m).length ? Object.entries(m).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${v}`).join(' · ') : 'none';
+  return `📈 *TREND GATE: ${TREND.mode === 'on' ? '✅ ON (blocking)' : TREND.mode === 'shadow' ? '👁 SHADOW (logging only)' : '⛔ OFF'}* · old bot only\n` +
+    `Buys only dips inside a clear uptrend, at the exhaustion of the dip. Candles follow the coin's age (<1h 1m · <6h 5m · <24h 15m · <7d 1h · <30d 4h · older 1d).\n` +
+    `Settings: ADX ≥ ${TREND.adx} · dip ≥ ${TREND.dipAtr} ATR · turn signs ≥ ${TREND.signs} of 4  (/trend adx N · dip N · signs N)\n` +
+    `_Since ${hrs}h:_ checks ${s.checks} · would allow ${s.allow}\nTrend read: ${kv(s.state)}\nBlocked because: ${kv(s.why)}\n` +
+    `\n*Closed trades by the gate's verdict at entry* (net after fees, each trade capped at +50%)\nWould have ALLOWED: ${row(o.allow)}\nWould have BLOCKED: ${row(o.block)}\n` +
+    `\nUse /trend shadow · /trend on · /trend off · /trend reset (clears the counts). ON also lifts the 3 old re-entry rules (stop-loss cooldown, lower-high gate, price-above-exit path).`;
+}
+async function trendCommand(parts) {
+  const sub = (parts[1] || '').toLowerCase(), val = Number(parts[2]);
+  if (['on', 'off', 'shadow'].includes(sub)) { TREND.mode = sub; await trendSave(); return trendStatusText(); }
+  if (sub === 'reset') { TREND.stats = { checks: 0, allow: 0, state: {}, why: {} }; TREND.out = { allow: { n: 0, w: 0, sum: 0 }, block: { n: 0, w: 0, sum: 0 } }; TREND.since = Date.now(); await trendSave(); return 'Trend gate counts cleared.\n\n' + trendStatusText(); }
+  if (sub === 'adx')   { if (!(val >= 10 && val <= 40)) return 'Use /trend adx 10–40'; TREND.adx = val; await trendSave(); return trendStatusText(); }
+  if (sub === 'dip')   { if (!(val >= 0.2 && val <= 5)) return 'Use /trend dip 0.2–5 (ATRs)'; TREND.dipAtr = val; await trendSave(); return trendStatusText(); }
+  if (sub === 'signs') { if (![1, 2, 3, 4].includes(val)) return 'Use /trend signs 1–4'; TREND.signs = val; await trendSave(); return trendStatusText(); }
+  return trendStatusText();
+}
+
 // Dec-23 (Manny): two gates carried from pure mode into the old bot. Old logic, paper AND real mode (Manny); manual / tracked / moon-bag /
 // reinvest entries are exempt (enterPosition returns before this). Returns a block reason, or null to allow.
 // (1) minimum pool liquidity by coin age (same relaxed profile as pure mode); (2) Helius mint check, fail-closed, Solana only.
@@ -2129,7 +2279,8 @@ async function oldBotEntryGate(coin, addr) {
   if (liq < min) return `liquidity $${liq.toFixed(0)} below $${min} minimum for its age`;
   if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(addr)) return null;   // Helius only reads Solana mints
   const hs = await heliusSecurityCheck(addr);
-  return hs.blocked ? `Helius check: ${hs.block.join('; ')}` : null;
+  if (hs.blocked) return `Helius check: ${hs.block.join('; ')}`;
+  return await trendCheck(coin, addr);   // Dec-23: trend gate (shadow by default — logs only until /trend on)
 }
 
 // Dec-12: DUPLICATE-ENTRY GUARD. The address is claimed synchronously (before any await) so two entry paths can never
@@ -2403,6 +2554,7 @@ async function _enterPositionInner(coin, overrides = {}) {
     epsStageAtEntry:   nsEntryEps.get(coin.addr)?.stage ?? null,
     pure:              !!(pureModeEnabled && !overrides.isManual && !overrides.isTracked && !overrides.isMoonBag && !overrides.isReinvest && (pureEntrySnap.get(coin.addr)?.t > Date.now() - 120000)),
     pureInfo:          (pureModeEnabled && pureEntrySnap.get(coin.addr)?.t > Date.now() - 120000) ? (({ ta, cats, eps, epsRaw, rqs, reentry, streak, rt, ctx, flow }) => ({ ctx: ctx ?? null, flow: flow || 'rolling', ta, band: ta >= 70 ? '70+' : ta >= 60 ? '60-69' : ta >= 50 ? '50-59' : ta >= 40 ? '40-49' : '30-39', cats, eps, epsRaw, rqs: rqs ?? null, reentry: !!reentry, streak: streak ?? 0, rtCostPct: rt ?? null }))(pureEntrySnap.get(coin.addr)) : null,
+    trend:             coin._trend || null,   // Dec-23: trend gate verdict at entry (shadow comparison)
     heliusSec:         heliusSecByAddr.has(coin.addr) ? (({ ok, mintAuth, freezeAuth, program, ext, top1Pct, top10Pct }) => ({ ok, mintAuth, freezeAuth, program, ext, top1Pct, top10Pct }))(heliusSecByAddr.get(coin.addr)) : null,
     // Universal progressive trail state — gap % of ATH gain given back (Phase 3)
     slTrailMode: slTrailMode,            // locked at entry — never changes after ('30' or '50')
@@ -3009,6 +3161,7 @@ async function logDiagnosticTrade(pos, exitPrice, exitReason, pnl) {
       scoreModel:        de.scoreModel         ?? 'old', // Dec-12
       pure:              !!pos.pure,           // Dec-14: pure spec-mode trade
       pureInfo:          pos.pureInfo ?? null,
+      trend:             pos.trend ?? null,
       pureStageAtExit:   pos.pureStage ?? null,
       ...(posPeakTake(pos) || {}),   // Dec-17: peakGainPct / lowGainPct / minsToPeak / heldMins
       liqDrain:          pos.liqDrainInfo ?? null,   // Dec-23: liquidity before / readings / seconds to confirm a drain
@@ -3023,6 +3176,7 @@ async function logDiagnosticTrade(pos, exitPrice, exitReason, pnl) {
     await db.collection('diagnostic_trades').add(record);
     invalidateDiagCache(); // new trade written — next read gets fresh data
     diagnosticTradeCount++;
+    if (record.trend) trendOnClose(record);
     if (record.pure) { try { calibOnClose(record); } catch (_ce) { console.log('[CALIB] error: ' + _ce.message); } }   // Dec-17: calibration engine
     console.log(`[PAPER-LOG] Trade #${diagnosticTradeCount}: ${pos.symbol} ${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(1)}% pnl:${(pnl||0).toFixed(2)} → ${record.outcome}`);
   } catch(e) {
@@ -4080,7 +4234,7 @@ async function processMomentumReentry(positions) {
     // to avoid chasing a dead-cat bounce.
     // Case A: bounce reached/exceeded snapshotHigh → healthy pullback, enter now.
     // Case B: bounce still below snapshotHigh      → price must exceed it first.
-    if (!entry.isPatient && isFinite(entry.expiry)) {
+    if (!entry.isPatient && isFinite(entry.expiry) && TREND.mode !== 'on') {   // Dec-23: rule 2 of 3 (lower-high gate) lifted when the trend gate is ON
       // isPatient=false means AM/SC/PS; isFinite(expiry) rules out legacy entries
       if (entry.postExitHigh < entry.snapshotHigh) {
         // Case B — lower high detected; wait for price to clear the old peak
@@ -4129,7 +4283,7 @@ async function processMomentumReentry(positions) {
           const pathA  = reRSI >= 50 && reRSI <= 75 && !reMACD.declining && green2 && price > (entry.exitPrice || 0);
           // Path B: RSI dipped below 50, now recovering above 45 + MACD not declining
           const pathB  = (entry.rsiMinSinceExit ?? 100) < 50 && reRSI > 45 && !reMACD.declining;
-          if (!pathA && !pathB) {
+          if (TREND.mode !== 'on' && !pathA && !pathB) {   // Dec-23: rule 3 of 3 (Path A needs price above the last exit) lifted when the trend gate is ON
             console.log(`[MREENTRY-GATE] ${entry.symbol} — RSI ${reRSI.toFixed(0)}, pathA:${pathA} pathB:${pathB} — gate blocked`);
             continue;
           }
@@ -7045,6 +7199,12 @@ async function pollTelegramCommands() {
       if (text === '/sl' || text.startsWith('/sl ')) {
         try { await sendTelegramLong(await mslCommand((update.message?.text || '').trim().split(/\s+/))); }   // raw text: token addresses are case-sensitive (text is lower-cased)
         catch (e) { await sendTelegram(`⚠️ /sl error: ${e.message}`); }
+        return;
+      }
+
+      if (text === '/trend' || text.startsWith('/trend ')) {
+        try { await sendTelegramLong(await trendCommand(text.split(/\s+/))); }
+        catch (e) { await sendTelegram(`⚠️ /trend error: ${e.message}`); }
         return;
       }
 
@@ -11552,7 +11712,7 @@ async function scanForEntries() {
     //   within 15 min AND price > SL exit price (quick recovery / wick), OR
     //   after  15 min AND h1 > +2% (upward structure confirmed)
     // Nov-29: bypass-proof — globalGatesBypass no longer skips this gate.
-    if (!_pm && !diagnosticMode && !coin._momentumReentry) {
+    if (!_pm && !diagnosticMode && !coin._momentumReentry && TREND.mode !== 'on') {   // Dec-23: rule 1 of 3 lifted when the trend gate is ON
       if (!checkSLReentryCooldown(coin)) {
         const rec     = slReentryCooldown.get(coin.addr);
         const elapsed = rec ? Date.now() - rec.exitTime : 0;
@@ -12005,6 +12165,8 @@ async function main() {
 
   await loadHistoryFromFirestore();                      // Dec-15: candle history from before the restart
   await loadPureState();                                 // Dec-15: re-entry watch list, loss streaks, suspended coins
+  await trendLoad();                                     // Dec-23: trend gate state
+  setInterval(() => { trendSave().catch(() => {}); }, 300000);
   await noAdoptLoad();                                   // Dec-23: no-adopt list
   await mslLoad();                                       // Dec-23: manual trailing stops
   setInterval(() => { mslTick().catch(() => {}); }, 2000);
