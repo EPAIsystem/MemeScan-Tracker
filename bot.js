@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure28';
+const BUILD_TAG = 'dec2base-pure29';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -2146,20 +2146,61 @@ function trendCandleParams(ageMin) {   // Dec-23: finer than getCandleParams for
 // Dec-24: own cache on top of the shared limiter (pure27). Big candles change slowly, so they stay fresh longer; if the service refuses
 // (429 pause / call budget) a cached copy up to 3x its normal age is used and flagged stale, instead of 'no data'.
 const trendCandleCache = new Map();   // `${pool}:${label}` → { candles, ts }
-const TREND_TTL_MS = { '1m': 45_000, '5m': 120_000, '15m': 300_000, '1h': 900_000, '4h': 900_000, '1d': 900_000 };
+const TREND_TTL_MS = { '1m': 45_000, '5m': 600_000, '15m': 900_000, '1h': 1_800_000, '4h': 5_400_000, '1d': 21_600_000 };   // Dec-24: history is cached long; the latest candle is rebuilt live from the bot's own readings
 async function trendCandles(pair, ageMin, priority = 'entry') {
   const p = trendCandleParams(ageMin || 60), key = `${pair}:${p.label}`, ttl = TREND_TTL_MS[p.label] || 60_000, hit = trendCandleCache.get(key), now = Date.now();
   if (hit && now - hit.ts < ttl) return { candles: hit.candles, p, cached: true };
   const candles = await fetchOHLCV(pair, 'solana', p.tf, p.agg, p.limit, priority);
   if (candles.length) {
     trendCandleCache.set(key, { candles, ts: Date.now() });
-    if (trendCandleCache.size > 300) for (const [k, v] of trendCandleCache) if (Date.now() - v.ts > 3 * 900_000) trendCandleCache.delete(k);
+    if (trendCandleCache.size > 300) for (const [k, v] of trendCandleCache) if (Date.now() - v.ts > 3 * (TREND_TTL_MS[k.split(':')[1]] || 900_000)) trendCandleCache.delete(k);
     return { candles, p };
   }
   if (hit && now - hit.ts < 3 * ttl) return { candles: hit.candles, p, stale: Math.round((now - hit.ts) / 1000) };
   const paused = Date.now() < _ohlcvPauseUntil;
   const throttled = !paused && !geckoRoom(priority);
   return { candles: [], p, paused, throttled };
+}
+// Dec-24 (Manny): young coins (< 1 h) use the bot's OWN candles (its 15-second price readings, ~22 min of watching needed); older coins
+// use the service's history (cached long) with the latest candle rebuilt live from the bot's own readings; if the service refuses,
+// the bot's own candles at the same size, then smaller sizes, as long as they give 22+ candles.
+const TREND_MS = { '1m': 60_000, '5m': 300_000, '15m': 900_000, '1h': 3_600_000, '4h': 14_400_000, '1d': 86_400_000 };
+const TREND_SIZES = ['1d', '4h', '1h', '15m', '5m', '1m'];
+function trendOwnCandles(addr, label) {
+  return buildCandlesFromHistory(addr, TREND_MS[label]).map(c => ({ ...c, vol: 1 }));
+}
+function trendPatchLive(candles, addr, label) {
+  const ms = TREND_MS[label], hist = priceHistory.get(addr) || [];
+  if (!hist.length || !candles.length) return { candles, patched: false };
+  const lastTs = candles[candles.length - 1].ts, snaps = hist.filter(sn => sn.ts >= lastTs);
+  if (!snaps.length || snaps[0].ts - lastTs > 2 * ms) return { candles, patched: false };   // no own readings, or a gap: do not stitch
+  const out = candles.map(x => ({ ...x }));
+  for (const sn of snaps) {
+    const start = Math.floor(sn.ts / ms) * ms, last = out[out.length - 1];
+    if (last.ts === start) { last.high = Math.max(last.high, sn.price); last.low = Math.min(last.low, sn.price); last.close = sn.price; }
+    else if (start > last.ts) out.push({ ts: start, open: last.close, high: Math.max(last.close, sn.price), low: Math.min(last.close, sn.price), close: sn.price, vol: 1 });
+  }
+  return { candles: out, patched: true };
+}
+async function trendGetCandles(coin, addr, pair) {
+  const age = coin.ageMinutes || 60, p = trendCandleParams(age);
+  if (p.label === '1m') {                                   // young coin: own candles first
+    const own = trendOwnCandles(addr, '1m');
+    if (own.length >= 22) return { candles: own.slice(-60), p, src: 'own' };
+    const r = pair ? await trendCandles(pair, age) : { candles: [] };
+    if (r.candles.length) return { ...r, src: r.stale !== undefined ? 'service (stale)' : 'service' };
+    return { candles: [], p, src: 'none', young: own.length, paused: r.paused, throttled: r.throttled };
+  }
+  const r = pair ? await trendCandles(pair, age) : { candles: [] };
+  if (r.candles.length) {
+    const pt = trendPatchLive(r.candles, addr, p.label);
+    return { ...r, candles: pt.candles, src: pt.patched ? 'service + live' : (r.stale !== undefined ? 'service (stale)' : 'service') };
+  }
+  for (const lab of TREND_SIZES.slice(TREND_SIZES.indexOf(p.label))) {      // service refused: own candles, same size then smaller
+    const own = trendOwnCandles(addr, lab);
+    if (own.length >= 22) return { candles: own.slice(-60), p: { ...p, label: lab }, src: lab === p.label ? 'own' : 'own (smaller candles)' };
+  }
+  return { candles: [], p, src: 'none', paused: r.paused, throttled: r.throttled };
 }
 // Prefetch: coins that matched a strategy are queued (max 12) and their candles fetched at 'background' priority, one per tick,
 // only when the shared limiter has room — so the entry-time check usually finds them in the cache.
@@ -2169,16 +2210,21 @@ function trendPrefetch(coins) {
   for (const coin of coins) {
     const pair = coin.pairAddress || getPairAddressFromDexUrl(coin.dexUrl); if (!pair) continue;
     const p = trendCandleParams(coin.ageMinutes || 60), key = `${pair}:${p.label}`, hit = trendCandleCache.get(key);
+    if (p.label === '1m') continue;                      // young coins use the bot's own candles
     if (hit && Date.now() - hit.ts < (TREND_TTL_MS[p.label] || 60_000)) continue;
     if (trendQueue.has(key)) continue;
     if (trendQueue.size >= 12) trendQueue.delete(trendQueue.keys().next().value);
-    trendQueue.set(key, { pair, age: coin.ageMinutes || 60 });
+    trendQueue.set(key, { pair, age: coin.ageMinutes || 60, tries: 0 });
   }
 }
 async function trendPrefetchTick() {
   if (!trendQueue.size || TREND.mode === 'off' || !geckoRoom('background')) return;
   const [key, j] = trendQueue.entries().next().value; trendQueue.delete(key);
-  try { const r = await trendCandles(j.pair, j.age, 'background'); if (r.candles.length && !r.cached && !r.stale) { TREND.stats.prefetched = (TREND.stats.prefetched || 0) + 1; } } catch (_e) { /* next tick */ }
+  try {
+    const r = await trendCandles(j.pair, j.age, 'background');
+    if (r.candles.length && !r.cached && !r.stale) TREND.stats.prefetched = (TREND.stats.prefetched || 0) + 1;
+    else if (!r.candles.length && (j.tries || 0) < 5) trendQueue.set(key, { ...j, tries: (j.tries || 0) + 1 });   // refused: stay queued, retry when the limiter has room
+  } catch (_e) { /* next tick */ }
 }
 // Pure function of the candles (+ optional share of buys in the last trades): returns the verdict. Unit-tested.
 function trendClassify(c, buyShare, P_ = TREND) {
@@ -2238,15 +2284,16 @@ async function trendCheck(coin, addr) {
   let v;
   try {
     const pair = coin.pairAddress || getPairAddressFromDexUrl(coin.dexUrl);
-    if (!pair) v = { state: 'nodata', allow: false, reason: 'no pool address', nd: 'no pool address' };
+    if (!pair && !(coin.ageMinutes < 60)) v = { state: 'nodata', allow: false, reason: 'no pool address', nd: 'no pool address' };
     else {
-      const r = await trendCandles(pair, coin.ageMinutes || 60);
-      v = r.paused ? { state: 'nodata', allow: false, reason: 'candle API paused (429)', nd: 'API paused (rate limit)' }
+      const r = await trendGetCandles(coin, addr, pair);
+      v = r.young !== undefined && !r.candles.length ? { state: 'nodata', allow: false, reason: `new coin: bot has watched it ${r.young} of 22 candles`, nd: 'new coin: own history too short' }
+        : r.paused ? { state: 'nodata', allow: false, reason: 'candle API paused (429)', nd: 'API paused (rate limit)' }
         : r.throttled ? { state: 'nodata', allow: false, reason: 'candle call budget used up', nd: 'call budget used up' }
         : !r.candles.length ? { state: 'nodata', allow: false, reason: 'candle API returned no candles', nd: 'API returned nothing (error/empty)' }
         : trendClassify(r.candles, trendBuyShare(coin));
       if (v.state === 'nodata' && !v.nd) v.nd = r.candles.length < 22 ? `too few candles (${r.candles.length < 10 ? '<10' : r.candles.length < 16 ? '10-15' : '16-21'})` : 'indicators not ready';
-      v.tf = r.p.label; v.ncand = r.candles.length;
+      v.tf = r.p.label; v.ncand = r.candles.length; v.src = r.src; { const sr = (TREND.stats.src = TREND.stats.src || {}); sr[r.src || '?'] = (sr[r.src || '?'] || 0) + 1; }
       if (r.stale !== undefined) { v.stale = r.stale; if (v.reason) v.reason = `[candles ${r.stale}s old] ` + v.reason; TREND.stats.stale = (TREND.stats.stale || 0) + 1; }
       else if (r.cached) TREND.stats.cached = (TREND.stats.cached || 0) + 1;
       else if (r.candles.length) TREND.stats.fresh = (TREND.stats.fresh || 0) + 1;
@@ -2297,13 +2344,13 @@ function trendStatusText() {
     `Buys only dips inside a clear uptrend, at the exhaustion of the dip. Candles follow the coin's age (<1h 1m · <6h 5m · <24h 15m · <7d 1h · <30d 4h · older 1d).\n` +
     `Settings: ADX ≥ ${TREND.adx} · dip ≥ ${TREND.dipAtr} ATR · turn signs ≥ ${TREND.signs} of 4  (/trend adx N · dip N · signs N)\n` +
     `_Since ${hrs}h:_ checks ${s.checks} · would allow ${s.allow}\nTrend read: ${kv(s.state)}\nBlocked because: ${kv(s.why)}\nNo-data reasons: ${kv(s.nodata || {})}\nBy candle size: ${kv(s.ages || {})}\nCandle service (GeckoTerminal, whole bot): tries ${_ohlcvStats.tries} · ok ${_ohlcvStats.ok} · empty ${_ohlcvStats.empty} · rate-limited ${_ohlcvStats.r429} · errors ${_ohlcvStats.err} · held back by the bot's own limit (${GECKO_MAX_PER_MIN}/min) ${_ohlcvStats.throttled} · held during 429 pause ${_ohlcvStats.paused}\n` +
-    `\nCandles used: fresh fetch ${s.fresh || 0} · from cache ${s.cached || 0} · stale cache ${s.stale || 0} · prefetched ${s.prefetched || 0}\n\n*Closed trades by the gate's verdict at entry* (net after fees, each trade capped at +50%)\nWould have ALLOWED: ${row(o.allow)}\nWould have BLOCKED (it read the coin): ${row(o.block)}\nNO DATA (could not read, not a verdict): ${row(o.nodata || { n: 0, w: 0, sum: 0 })}\n` +
+    `\nCandles used: fresh fetch ${s.fresh || 0} · from cache ${s.cached || 0} · stale cache ${s.stale || 0} · prefetched ${s.prefetched || 0}\nCandle source: ${kv(s.src || {})}\n\n*Closed trades by the gate's verdict at entry* (net after fees, each trade capped at +50%)\nWould have ALLOWED: ${row(o.allow)}\nWould have BLOCKED (it read the coin): ${row(o.block)}\nNO DATA (could not read, not a verdict): ${row(o.nodata || { n: 0, w: 0, sum: 0 })}\n` +
     `\nUse /trend shadow · /trend on · /trend off · /trend reset (clears the counts). ON also lifts the 3 old re-entry rules (stop-loss cooldown, lower-high gate, price-above-exit path).`;
 }
 async function trendCommand(parts) {
   const sub = (parts[1] || '').toLowerCase(), val = Number(parts[2]);
   if (['on', 'off', 'shadow'].includes(sub)) { TREND.mode = sub; await trendSave(); return trendStatusText(); }
-  if (sub === 'reset') { TREND.stats = { checks: 0, allow: 0, state: {}, why: {}, nodata: {}, ages: {} }; TREND.out = { allow: { n: 0, w: 0, sum: 0 }, block: { n: 0, w: 0, sum: 0 }, nodata: { n: 0, w: 0, sum: 0 } }; TREND.since = Date.now(); for (const k of ['tries', 'ok', 'empty', 'r429', 'err', 'paused', 'throttled']) _ohlcvStats[k] = 0; await trendSave(); return 'Trend gate counts cleared.\n\n' + trendStatusText(); }
+  if (sub === 'reset') { TREND.stats = { checks: 0, allow: 0, state: {}, why: {}, nodata: {}, ages: {}, src: {} }; TREND.out = { allow: { n: 0, w: 0, sum: 0 }, block: { n: 0, w: 0, sum: 0 }, nodata: { n: 0, w: 0, sum: 0 } }; TREND.since = Date.now(); for (const k of ['tries', 'ok', 'empty', 'r429', 'err', 'paused', 'throttled']) _ohlcvStats[k] = 0; await trendSave(); return 'Trend gate counts cleared.\n\n' + trendStatusText(); }
   if (sub === 'adx')   { if (!(val >= 10 && val <= 40)) return 'Use /trend adx 10–40'; TREND.adx = val; await trendSave(); return trendStatusText(); }
   if (sub === 'dip')   { if (!(val >= 0.2 && val <= 5)) return 'Use /trend dip 0.2–5 (ATRs)'; TREND.dipAtr = val; await trendSave(); return trendStatusText(); }
   if (sub === 'signs') { if (![1, 2, 3, 4].includes(val)) return 'Use /trend signs 1–4'; TREND.signs = val; await trendSave(); return trendStatusText(); }
