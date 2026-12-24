@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure31';
+const BUILD_TAG = 'dec2base-pure32';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -8522,7 +8522,7 @@ async function mslTick() {
     const now = Date.now();
     for (const s of [...MSL.values()]) {
       const q = prices.get(s.addr); if (!q) continue;
-      let pos = positions.find(p => p.address === s.addr && !p.closeRequested);
+      let pos = positions.find(p => p.address === s.addr && !p.closeRequested && !stopClosing.has(p.id));
       if (pos) s.hadPos = true;
       else if (s.hadPos) { MSL.delete(s.addr); await mslSave(true); calibTellSafe(`ℹ️ Manual stop for *${mslClean(s.symbol)}* removed — the bot's position in it has closed.`); continue; }
       const r = slUpdate(s, q.price, now);
@@ -8545,7 +8545,7 @@ async function mslTick() {
         } catch (_e) { /* fall through to the alert */ }
       }
       if (pos) {
-        await savePositionSafe(pos.id, { closeRequested: true, closeReason: 'MANUAL_SL', manualSl: { stop: s.stop, peak: s.peak, gapPct: +(s.gap * 100).toFixed(2), mode: s.mode } });
+        stopSellNow(pos, 'MANUAL_SL', { stop: s.stop, peak: s.peak, gapPct: +(s.gap * 100).toFixed(2), mode: s.mode }, q.price).catch(() => {});   // Dec-24: sells outright (not awaited: the checker keeps running)
         alertCooldown.set(s.addr, now);   // do not re-buy it for the usual 30-min window
         MSL.delete(s.addr); await mslSave(true);
         console.log(`[MSL] ${s.symbol}: stop $${s.stop} hit at $${q.price} — closing position`);
@@ -8558,6 +8558,40 @@ async function mslTick() {
     await mslSave();
   } catch (e) { console.log(`[MSL] tick error: ${e.message}`); }
   finally { _mslBusy = false; }
+}
+// ── Dec-24 (Manny): a stop sells OUTRIGHT — no waiting for the main monitor loop. Used by /sl <address> stops and the /sl all floor. ──
+const stopClosing = new Set();   // position ids being sold right now (the monitor loop skips them)
+async function stopSellNow(pos, reason, info, curPrice) {
+  if (!pos || stopClosing.has(pos.id)) return true;
+  stopClosing.add(pos.id);
+  const isFloor = reason === 'FLOOR_SL';
+  try {
+    await sendTelegram(`⚡ *${isFloor ? 'FLOOR STOP' : 'MANUAL STOP'} HIT — SELLING NOW*\n*${mslClean(pos.symbol)}* price $${fmtPrice(curPrice)} ≤ stop $${fmtPrice(info.stop)} (high $${fmtPrice(info.peak)})`).catch(() => {});
+    const isManual = !!pos.isManual;
+    const exitFill = pos.tradingMode === 'paper' ? simulateFillPrice(curPrice, pos.size * pos.remaining, pos.liquidityAtEntry || 0, false) : curPrice;
+    const exitPnl  = (exitFill - pos.entryPrice) / pos.entryPrice * pos.size * pos.remaining;
+    const pnl      = (pos.pnl || 0) + exitPnl;
+    const res = await realClose(pos, exitFill, reason, pnl);
+    if (!res?.ok) {   // sale failed (quote, balance…): hand it to the main loop, which keeps retrying
+      stopClosing.delete(pos.id);
+      await savePositionSafe(pos.id, { closeRequested: true, closeReason: reason, manualSl: info });
+      return false;
+    }
+    await updateDailyStats(exitPnl, exitPnl > 0, isManual, calcExitFeeUsd(pos, curPrice, exitFill, pos.remaining, res.exitImpactPct), pos.strategyId ?? null);
+    enteredToday.delete(pos.address);
+    await sendTelegram(
+      `${isFloor ? '🛡 *FLOOR STOP HIT*' : '🛑 *MANUAL STOP HIT*'}\n*${pos.symbol}* ${pos.strategyLabel}\n` +
+      `${isFloor ? 'Standing floor' : 'Your stop'} $${fmtPrice(info.stop)} (high $${fmtPrice(info.peak)}, gap ${info.gapPct}%) — the bot will not re-buy it for 30 min\n` +
+      `${fmtTradeResult(pos.size, pnl)}\n📥 Exit price: $${fmtPrice(exitFill)}\n🔗 [Chart](${pos.dexUrl})` +
+      `${res.txHash ? `\n📡 [Tx](https://solscan.io/tx/${res.txHash})` : ''}`
+    ).catch(() => {});
+    return true;
+  } catch (e) {
+    console.log(`[STOP-SELL] ${pos.symbol}: ${e.message}`);
+    stopClosing.delete(pos.id);
+    await savePositionSafe(pos.id, { closeRequested: true, closeReason: reason, manualSl: info }).catch(() => {});
+    return false;
+  }
 }
 // ── Dec-24 standing trailing floor (Manny): /sl all <pct%> — every position the bot holds trails <pct> below its highest price. ──
 // Separate checker (own 2 s price read + own close request), so it still works if the bot's built-in stop logic misbehaves. Never moves down.
@@ -8590,7 +8624,7 @@ async function floorTick() {
   if (!FLOOR.pct || _floorBusy) return;
   _floorBusy = true;
   try {
-    const positions = ((await getOpenPositions()) || []).filter(p => p.address && !p.closeRequested && !MSL.has(p.address));
+    const positions = ((await getOpenPositions()) || []).filter(p => p.address && !p.closeRequested && !stopClosing.has(p.id) && !MSL.has(p.address));
     const live = new Set(positions.map(p => p.id));
     let changed = false;
     for (const id of [...FLOOR.st.keys()]) if (!live.has(id)) { FLOOR.st.delete(id); changed = true; }
@@ -8609,7 +8643,7 @@ async function floorTick() {
       const r = slUpdate(st, q.price, now);
       if (st.peak !== before) changed = true;
       if (!r.hit) continue;
-      await savePositionSafe(pos.id, { closeRequested: true, closeReason: 'FLOOR_SL', manualSl: { stop: st.stop, peak: st.peak, gapPct: +(st.gap * 100).toFixed(2), mode: 'floor' } });
+      stopSellNow(pos, 'FLOOR_SL', { stop: st.stop, peak: st.peak, gapPct: +(st.gap * 100).toFixed(2), mode: 'floor' }, q.price).catch(() => {});   // Dec-24: sells outright
       alertCooldown.set(pos.address, now);
       FLOOR.st.delete(pos.id); changed = true;
       console.log(`[FLOOR] ${pos.symbol}: floor $${st.stop} hit at $${q.price} — closing position`);
@@ -9516,6 +9550,7 @@ async function monitorPositions() {
   // the daily limit return below.
   for (const pos of positions) {
     if (!pos.closeRequested) continue;
+    if (stopClosing.has(pos.id)) continue;   // Dec-24: being sold right now by a stop
     const isManual = !!pos.isManual;
     const price    = await getCurrentPrice(pos.address, pos.chain) || pos.entryPrice;
     const exitFillPriceManual = pos.tradingMode === 'paper'
@@ -9552,6 +9587,7 @@ async function monitorPositions() {
       console.log('[BOT] Daily loss limit hit — closing all positions');
       dayHaltedToday = true;
       for (const pos of remaining_positions) {
+        if (stopClosing.has(pos.id)) continue;
         const price         = await getCurrentPrice(pos.address, pos.chain) || pos.entryPrice;
         const exitFillPrice = pos.tradingMode === 'paper'
           ? simulateFillPrice(price, pos.size * pos.remaining, pos.liquidityAtEntry || 0, false)
@@ -9586,6 +9622,7 @@ async function monitorPositions() {
   const priceCache = await batchFetchPricesForPositions(remaining_positions);
 
   for (const pos of remaining_positions) {
+    if (stopClosing.has(pos.id)) continue;   // Dec-24: being sold right now by a stop
     const isManual = !!pos.isManual;
 
     // Skip if already emergency-exited this tick (rug on same coin, multiple positions)
