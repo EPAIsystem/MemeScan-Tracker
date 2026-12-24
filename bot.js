@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure25';
+const BUILD_TAG = 'dec2base-pure26';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -2129,7 +2129,7 @@ function checkSLReentryCooldown(coin) {
 //   EXHAUSTION TRIGGER = >= signs of 4: RSI turning up after a drop of 8+ points · MACD histogram not falling · buyers >= 50% of recent trades · last candle closes in the top half of its range
 const TREND = {
   mode: 'shadow', adx: 20, dipAtr: 1.0, signs: 3,
-  stats: { checks: 0, allow: 0, state: {}, why: {} },
+  stats: { checks: 0, allow: 0, state: {}, why: {}, nodata: {}, ages: {} },
   out: { allow: { n: 0, w: 0, sum: 0 }, block: { n: 0, w: 0, sum: 0 } },
   since: Date.now(),
 };
@@ -2208,15 +2208,20 @@ async function trendCheck(coin, addr) {
   let v;
   try {
     const pair = coin.pairAddress || getPairAddressFromDexUrl(coin.dexUrl);
-    if (!pair) v = { state: 'nodata', allow: false, reason: 'no pool address' };
+    if (!pair) v = { state: 'nodata', allow: false, reason: 'no pool address', nd: 'no pool address' };
     else {
       const r = await trendCandles(pair, coin.ageMinutes || 60);
-      v = r.paused ? { state: 'nodata', allow: false, reason: 'candle API paused (429)' } : trendClassify(r.candles, trendBuyShare(coin));
-      v.tf = r.p.label;
+      v = r.paused ? { state: 'nodata', allow: false, reason: 'candle API paused (429)', nd: 'API paused (rate limit)' }
+        : !r.candles.length ? { state: 'nodata', allow: false, reason: 'candle API returned no candles', nd: 'API returned nothing (error/empty)' }
+        : trendClassify(r.candles, trendBuyShare(coin));
+      if (v.state === 'nodata' && !v.nd) v.nd = r.candles.length < 22 ? `too few candles (${r.candles.length < 10 ? '<10' : r.candles.length < 16 ? '10-15' : '16-21'})` : 'indicators not ready';
+      v.tf = r.p.label; v.ncand = r.candles.length;
     }
-  } catch (e) { v = { state: 'nodata', allow: false, reason: `error: ${e.message}` }; }
-  const st = TREND.stats; st.checks++; if (v.allow) st.allow++;
+  } catch (e) { v = { state: 'nodata', allow: false, reason: `error: ${e.message}`, nd: 'error in the check' }; }
+  const st = TREND.stats; st.nodata = st.nodata || {}; st.ages = st.ages || {}; st.checks++; if (v.allow) st.allow++;
   st.state[v.state] = (st.state[v.state] || 0) + 1;
+  { const ageKey = `${v.tf || '?'}${v.state === 'nodata' ? ' nodata' : ' read'}`; st.ages[ageKey] = (st.ages[ageKey] || 0) + 1; }   // which candle size works / fails
+  if (v.state === 'nodata') st.nodata[v.nd || 'other'] = (st.nodata[v.nd || 'other'] || 0) + 1;
   if (!v.allow) { const k = v.state === 'up' ? (v.pullback === false ? 'no dip / shallow' : 'too few turn signs') : v.state; st.why[k] = (st.why[k] || 0) + 1; }
   coin._trend = { mode: TREND.mode, allow: v.allow, state: v.state, tf: v.tf || null, reason: String(v.reason || '').slice(0, 160), depthAtr: v.det?.depthAtr ?? null, signs: v.det?.signs ?? null };
   console.log(`[TREND] ${TREND.mode.toUpperCase()} ${sym} (${v.tf || '?'}): ${v.allow ? '✅ allow' : '⛔ block'} — ${v.reason}`);
@@ -2256,14 +2261,14 @@ function trendStatusText() {
   return `📈 *TREND GATE: ${TREND.mode === 'on' ? '✅ ON (blocking)' : TREND.mode === 'shadow' ? '👁 SHADOW (logging only)' : '⛔ OFF'}* · old bot only\n` +
     `Buys only dips inside a clear uptrend, at the exhaustion of the dip. Candles follow the coin's age (<1h 1m · <6h 5m · <24h 15m · <7d 1h · <30d 4h · older 1d).\n` +
     `Settings: ADX ≥ ${TREND.adx} · dip ≥ ${TREND.dipAtr} ATR · turn signs ≥ ${TREND.signs} of 4  (/trend adx N · dip N · signs N)\n` +
-    `_Since ${hrs}h:_ checks ${s.checks} · would allow ${s.allow}\nTrend read: ${kv(s.state)}\nBlocked because: ${kv(s.why)}\n` +
+    `_Since ${hrs}h:_ checks ${s.checks} · would allow ${s.allow}\nTrend read: ${kv(s.state)}\nBlocked because: ${kv(s.why)}\nNo-data reasons: ${kv(s.nodata || {})}\nBy candle size: ${kv(s.ages || {})}\nCandle service (GeckoTerminal, whole bot): tries ${_ohlcvStats.tries} · ok ${_ohlcvStats.ok} · empty ${_ohlcvStats.empty} · rate-limited ${_ohlcvStats.r429} · errors ${_ohlcvStats.err}\n` +
     `\n*Closed trades by the gate's verdict at entry* (net after fees, each trade capped at +50%)\nWould have ALLOWED: ${row(o.allow)}\nWould have BLOCKED: ${row(o.block)}\n` +
     `\nUse /trend shadow · /trend on · /trend off · /trend reset (clears the counts). ON also lifts the 3 old re-entry rules (stop-loss cooldown, lower-high gate, price-above-exit path).`;
 }
 async function trendCommand(parts) {
   const sub = (parts[1] || '').toLowerCase(), val = Number(parts[2]);
   if (['on', 'off', 'shadow'].includes(sub)) { TREND.mode = sub; await trendSave(); return trendStatusText(); }
-  if (sub === 'reset') { TREND.stats = { checks: 0, allow: 0, state: {}, why: {} }; TREND.out = { allow: { n: 0, w: 0, sum: 0 }, block: { n: 0, w: 0, sum: 0 } }; TREND.since = Date.now(); await trendSave(); return 'Trend gate counts cleared.\n\n' + trendStatusText(); }
+  if (sub === 'reset') { TREND.stats = { checks: 0, allow: 0, state: {}, why: {}, nodata: {}, ages: {} }; TREND.out = { allow: { n: 0, w: 0, sum: 0 }, block: { n: 0, w: 0, sum: 0 } }; TREND.since = Date.now(); await trendSave(); return 'Trend gate counts cleared.\n\n' + trendStatusText(); }
   if (sub === 'adx')   { if (!(val >= 10 && val <= 40)) return 'Use /trend adx 10–40'; TREND.adx = val; await trendSave(); return trendStatusText(); }
   if (sub === 'dip')   { if (!(val >= 0.2 && val <= 5)) return 'Use /trend dip 0.2–5 (ATRs)'; TREND.dipAtr = val; await trendSave(); return trendStatusText(); }
   if (sub === 'signs') { if (![1, 2, 3, 4].includes(val)) return 'Use /trend signs 1–4'; TREND.signs = val; await trendSave(); return trendStatusText(); }
