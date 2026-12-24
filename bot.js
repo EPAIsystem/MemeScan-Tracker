@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure32';
+const BUILD_TAG = 'dec2base-pure33';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -8430,7 +8430,7 @@ async function noAdoptCommand(parts) {
 //   (2) price + percent → stop starts at the price and stays there until peak × (1 − pct) rises above it, then trails at pct below each new high.
 //   (3) price only → the bot reads the gap between today's price and your level and trails at that gap from the start.
 // Held by the bot → the position is closed through the existing manual-close path (reason MANUAL_SL). Not held → Telegram alert (repeated, max 5).
-// A stop needs two readings under it, >= 2 s apart (one bad DexScreener reading must not fire it). Saved in paper_config/manual_sl.
+// Dec-24 (Manny): a stop fires on the FIRST reading at or below it (no confirmation wait). Saved in paper_config/manual_sl.
 const MSL = new Map();
 const MSL_MAX = 30, MSL_CONFIRM_MS = 2000, MSL_ALERT_EVERY_MS = 30000, MSL_ALERT_MAX = 5;
 const mslClean = (t) => String(t || '').replace(/[_*`\[\]]/g, ' ').trim();
@@ -8462,7 +8462,7 @@ function slUpdate(s, price, now = Date.now()) {
   if (price <= s.stop) {
     if (!s.belowFirst) { s.belowFirst = now; s.belowLast = now; s.belowN = 1; }
     else if (now - s.belowLast >= 1000) { s.belowLast = now; s.belowN++; }
-    hit = s.belowN >= 2 && now - s.belowFirst >= MSL_CONFIRM_MS;
+    hit = true;   // Dec-24 (Manny): the FIRST reading at or below the stop fires it — no confirmation wait
   } else { s.belowFirst = 0; s.belowLast = 0; s.belowN = 0; }   // alert count is reset only by a real recovery (mslTick)
   return { moved, hit };
 }
@@ -8661,7 +8661,7 @@ async function floorCommand(args) {
   const parsed = slParse([a]); if (parsed.err) return parsed.err;
   if (parsed.pct === null) return 'Give a percent, for example /sl all 25%.';
   FLOOR.pct = parsed.pct; FLOOR.st.clear(); await floorSave();   // restarts from the highest price now; peaks already seen are rebuilt on the next tick
-  return `🛡 *Standing floor set: ${(FLOOR.pct * 100).toFixed(1)}%*\nEvery position the bot holds (now and later) trails ${(FLOOR.pct * 100).toFixed(1)}% below its highest price, never moving down. If hit (two readings 2 s apart) the bot sells it. A coin with your own /sl <address> stop follows that stop instead.`;
+  return `🛡 *Standing floor set: ${(FLOOR.pct * 100).toFixed(1)}%*\nEvery position the bot holds (now and later) trails ${(FLOOR.pct * 100).toFixed(1)}% below its highest price, never moving down. If hit (the first price reading at or below it) the bot sells it. A coin with your own /sl <address> stop follows that stop instead.`;
 }
 const calibTellSafe = (m) => sendTelegram(m).catch(() => {});
 async function mslCommand(parts) {
@@ -8692,7 +8692,7 @@ async function mslCommand(parts) {
   } catch (_e) { /* alert-only */ }
   c.s.hadPos = !!pos; await mslSave(true);
   return `✅ *Stop ${had ? 'replaced' : 'set'}*\n*${mslClean(q.symbol)}* now $${fmtPrice(q.price)}\n🛑 Stop $${fmtPrice(c.s.stop)} (${((1 - c.s.stop / q.price) * 100).toFixed(1)}% below the price) — ${slModeText(c.s)}\n` +
-    (pos ? `${adopted ? '♻️ Found in the bot wallet and adopted. ' : ''}The bot holds this token: it will sell it if the stop is hit (two readings 2 s apart).`
+    (pos ? `${adopted ? '♻️ Found in the bot wallet and adopted. ' : ''}The bot holds this token: it will sell it if the stop is hit (the first price reading at or below it).`
          : realMode && NO_ADOPT.has(addr) ? `This token is on your no-adopt list, so the bot will not sell it: alert-only. /adopt ${addr} lets the bot adopt and sell it.`
          : realMode ? `Not in the bot's active wallet (or worth under $1): you get a Telegram alert if the stop is hit (up to ${MSL_ALERT_MAX}, 30 s apart), and another if the price rises back above it. If you buy it into the bot wallet later, the bot adopts it and sells it.`
          : `Paper mode has no wallet, so this is alert-only: you get a Telegram alert if the stop is hit (up to ${MSL_ALERT_MAX}, 30 s apart), and another if the price rises back above it.`) +
