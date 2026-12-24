@@ -2035,6 +2035,7 @@ async function analyzeSwingData(pairAddress, ageMinutes, entryPrice, isGroupA) {
     if (!pairAddress) return { swingSL: null, skipEntry: false, lowerLow: false };
     const windowMinutes = Math.min(30, Math.max(1, Math.floor(ageMinutes * 0.15)));
     const limit = Math.max(2, windowMinutes);
+    if (!geckoSlot('entry')) return { swingSL: null, skipEntry: false, lowerLow: false };   // same fail-open as any API error
 
     const result = await new Promise((resolve) => {
       const req = https.request({
@@ -2052,6 +2053,7 @@ async function analyzeSwingData(pairAddress, ageMinutes, entryPrice, isGroupA) {
       req.end();
     });
 
+    if (result.status === 429) _ohlcvPauseUntil = Date.now() + 45_000;
     if (result.status !== 200) return { swingSL: null, skipEntry: false, lowerLow: false };
     const data = JSON.parse(result.body);
     const candles = data?.data?.attributes?.ohlcv_list;
@@ -2133,7 +2135,6 @@ const TREND = {
   out: { allow: { n: 0, w: 0, sum: 0 }, block: { n: 0, w: 0, sum: 0 } },
   since: Date.now(),
 };
-const trendCandleCache = new Map();
 function trendCandleParams(ageMin) {   // Dec-23: finer than getCandleParams for 1-24 h coins so a dip turn is visible
   if (ageMin < 60)    return { tf: 'minute', agg: 1,  limit: 60, label: '1m' };
   if (ageMin < 360)   return { tf: 'minute', agg: 5,  limit: 60, label: '5m' };
@@ -2143,12 +2144,11 @@ function trendCandleParams(ageMin) {   // Dec-23: finer than getCandleParams for
   return                     { tf: 'day',    agg: 1,  limit: 60, label: '1d' };
 }
 async function trendCandles(pair, ageMin) {
-  const p = trendCandleParams(ageMin || 60), key = `${pair}:${p.label}`, hit = trendCandleCache.get(key);
-  if (hit && Date.now() - hit.ts < 30000) return { candles: hit.candles, p };
-  if (Date.now() < _ohlcvPauseUntil) return { candles: [], p, paused: true };
-  const candles = await fetchOHLCV(pair, 'solana', p.tf, p.agg, p.limit);
-  if (candles.length) trendCandleCache.set(key, { candles, ts: Date.now() });
-  return { candles, p };
+  const p = trendCandleParams(ageMin || 60);
+  const candles = await fetchOHLCV(pair, 'solana', p.tf, p.agg, p.limit, 'entry');
+  const paused = !candles.length && Date.now() < _ohlcvPauseUntil;
+  const throttled = !candles.length && !paused && !geckoRoom('entry');
+  return { candles, p, paused, throttled };
 }
 // Pure function of the candles (+ optional share of buys in the last trades): returns the verdict. Unit-tested.
 function trendClassify(c, buyShare, P_ = TREND) {
@@ -2212,6 +2212,7 @@ async function trendCheck(coin, addr) {
     else {
       const r = await trendCandles(pair, coin.ageMinutes || 60);
       v = r.paused ? { state: 'nodata', allow: false, reason: 'candle API paused (429)', nd: 'API paused (rate limit)' }
+        : r.throttled ? { state: 'nodata', allow: false, reason: 'candle call budget used up', nd: 'call budget used up' }
         : !r.candles.length ? { state: 'nodata', allow: false, reason: 'candle API returned no candles', nd: 'API returned nothing (error/empty)' }
         : trendClassify(r.candles, trendBuyShare(coin));
       if (v.state === 'nodata' && !v.nd) v.nd = r.candles.length < 22 ? `too few candles (${r.candles.length < 10 ? '<10' : r.candles.length < 16 ? '10-15' : '16-21'})` : 'indicators not ready';
@@ -2261,14 +2262,14 @@ function trendStatusText() {
   return `📈 *TREND GATE: ${TREND.mode === 'on' ? '✅ ON (blocking)' : TREND.mode === 'shadow' ? '👁 SHADOW (logging only)' : '⛔ OFF'}* · old bot only\n` +
     `Buys only dips inside a clear uptrend, at the exhaustion of the dip. Candles follow the coin's age (<1h 1m · <6h 5m · <24h 15m · <7d 1h · <30d 4h · older 1d).\n` +
     `Settings: ADX ≥ ${TREND.adx} · dip ≥ ${TREND.dipAtr} ATR · turn signs ≥ ${TREND.signs} of 4  (/trend adx N · dip N · signs N)\n` +
-    `_Since ${hrs}h:_ checks ${s.checks} · would allow ${s.allow}\nTrend read: ${kv(s.state)}\nBlocked because: ${kv(s.why)}\nNo-data reasons: ${kv(s.nodata || {})}\nBy candle size: ${kv(s.ages || {})}\nCandle service (GeckoTerminal, whole bot): tries ${_ohlcvStats.tries} · ok ${_ohlcvStats.ok} · empty ${_ohlcvStats.empty} · rate-limited ${_ohlcvStats.r429} · errors ${_ohlcvStats.err}\n` +
+    `_Since ${hrs}h:_ checks ${s.checks} · would allow ${s.allow}\nTrend read: ${kv(s.state)}\nBlocked because: ${kv(s.why)}\nNo-data reasons: ${kv(s.nodata || {})}\nBy candle size: ${kv(s.ages || {})}\nCandle service (GeckoTerminal, whole bot): tries ${_ohlcvStats.tries} · ok ${_ohlcvStats.ok} · empty ${_ohlcvStats.empty} · rate-limited ${_ohlcvStats.r429} · errors ${_ohlcvStats.err} · held back by the bot's own limit (${GECKO_MAX_PER_MIN}/min) ${_ohlcvStats.throttled} · held during 429 pause ${_ohlcvStats.paused}\n` +
     `\n*Closed trades by the gate's verdict at entry* (net after fees, each trade capped at +50%)\nWould have ALLOWED: ${row(o.allow)}\nWould have BLOCKED: ${row(o.block)}\n` +
     `\nUse /trend shadow · /trend on · /trend off · /trend reset (clears the counts). ON also lifts the 3 old re-entry rules (stop-loss cooldown, lower-high gate, price-above-exit path).`;
 }
 async function trendCommand(parts) {
   const sub = (parts[1] || '').toLowerCase(), val = Number(parts[2]);
   if (['on', 'off', 'shadow'].includes(sub)) { TREND.mode = sub; await trendSave(); return trendStatusText(); }
-  if (sub === 'reset') { TREND.stats = { checks: 0, allow: 0, state: {}, why: {}, nodata: {}, ages: {} }; TREND.out = { allow: { n: 0, w: 0, sum: 0 }, block: { n: 0, w: 0, sum: 0 } }; TREND.since = Date.now(); await trendSave(); return 'Trend gate counts cleared.\n\n' + trendStatusText(); }
+  if (sub === 'reset') { TREND.stats = { checks: 0, allow: 0, state: {}, why: {}, nodata: {}, ages: {} }; TREND.out = { allow: { n: 0, w: 0, sum: 0 }, block: { n: 0, w: 0, sum: 0 } }; TREND.since = Date.now(); for (const k of ['tries', 'ok', 'empty', 'r429', 'err', 'paused', 'throttled']) _ohlcvStats[k] = 0; await trendSave(); return 'Trend gate counts cleared.\n\n' + trendStatusText(); }
   if (sub === 'adx')   { if (!(val >= 10 && val <= 40)) return 'Use /trend adx 10–40'; TREND.adx = val; await trendSave(); return trendStatusText(); }
   if (sub === 'dip')   { if (!(val >= 0.2 && val <= 5)) return 'Use /trend dip 0.2–5 (ATRs)'; TREND.dipAtr = val; await trendSave(); return trendStatusText(); }
   if (sub === 'signs') { if (![1, 2, 3, 4].includes(val)) return 'Use /trend signs 1–4'; TREND.signs = val; await trendSave(); return trendStatusText(); }
@@ -4448,6 +4449,24 @@ const _ohlcvStats = { tries: 0, ok: 0, empty: 0, r429: 0, err: 0, paused: 0, thr
 const OHLCV_MAX_PER_MIN = 14;          // Dec-15: own budget for candle calls (GeckoTerminal free limit is about 30/min)
 const _ohlcvCallTimes = [];
 let _ohlcvPauseUntil = 0;     // Dec-15: set when the free API answers 429 — no calls until then
+// Dec-24 (Manny): ONE limiter and ONE cache for every GeckoTerminal call. Before this only the backfill had a budget; the other callers
+// hit the API freely (also during a 429 pause), so most calls were refused. Priority: entry checks > open positions > background.
+const GECKO_MAX_PER_MIN = Math.max(1, Number(process.env.GECKO_MAX_PER_MIN) || 10);   // CoinGecko docs: ~10/min keyless (other pages say 30)
+const GECKO_CAP = { entry: GECKO_MAX_PER_MIN, position: Math.max(1, GECKO_MAX_PER_MIN - 2), background: Math.max(1, GECKO_MAX_PER_MIN - 3) };
+const _geckoCalls = [];
+function geckoRoom(priority) {
+  const now = Date.now();
+  while (_geckoCalls.length && now - _geckoCalls[0] >= 60_000) _geckoCalls.shift();
+  return now >= _ohlcvPauseUntil && _geckoCalls.length < GECKO_CAP[priority];
+}
+function geckoSlot(priority) {   // claims one call; false = do not call now
+  if (!geckoRoom(priority)) return false;
+  _geckoCalls.push(Date.now());
+  return true;
+}
+const OHLCV_CACHE_TTL = 30_000;
+const _ohlcvCache = new Map();      // request key → { candles, limit, ts }
+const _ohlcvInflight = new Map();   // request key → promise (two callers share one call)
 // Dec-17 (Manny, option A): REAL trade flow. GeckoTerminal's free pool-trades endpoint (last 300 trades, each with time, direction, USD size) gives exact buy/sell
 // counts per minute, where the DexScreener snapshots only carry a rolling 5-minute total. Used for open pure positions (EPS) and for coins about to enter (TA),
 // both through nsBuildCandles so TA and EPS read the same numbers. Shares the ~30 calls/min free limit with the candle backfill (14 + 14 per min).
@@ -4462,6 +4481,7 @@ async function tfFetch(addr, pairAddress, chain, kind) {
     if (now < _ohlcvPauseUntil) { _tfStats.paused++; return false; }
     while (_tfCallTimes.length && now - _tfCallTimes[0] > 60000) _tfCallTimes.shift();
     if (_tfCallTimes.length >= (kind === 'pos' ? TRADE_MAX_PER_MIN : TRADE_MAX_PER_MIN - TRADE_ENTRY_RESERVE)) { _tfStats.budget++; return false; }
+    if (!geckoSlot(kind === 'pos' ? 'position' : 'entry')) { _tfStats.budget++; return false; }
     _tfCallTimes.push(now); _tfInflight.add(addr); _tfStats.tries++;
     try {
       const r = await httpGet('api.geckoterminal.com', `/api/v2/networks/${String(chain || 'solana').toLowerCase()}/pools/${pairAddress}/trades`);
@@ -4485,8 +4505,29 @@ async function tfFetch(addr, pairAddress, chain, kind) {
     } finally { _tfInflight.delete(addr); }
   } catch (_e) { _tfStats.err++; return false; }
 }
-async function fetchOHLCV(pairAddress, network, timeframe, aggregate, limit = 50) {
+async function fetchOHLCV(pairAddress, network, timeframe, aggregate, limit = 50, priority = 'background') {
   if (!pairAddress) return [];
+  const key = `${network}:${pairAddress}:${timeframe}:${aggregate}`;
+  const hit = _ohlcvCache.get(key);
+  if (hit && Date.now() - hit.ts < OHLCV_CACHE_TTL && hit.limit >= limit) return hit.candles.slice(-limit);
+  const flying = _ohlcvInflight.get(key);
+  if (flying && flying.limit >= limit) return (await flying.p).slice(-limit);
+  if (!geckoSlot(priority)) {
+    if (Date.now() < _ohlcvPauseUntil) _ohlcvStats.paused++; else _ohlcvStats.throttled++;
+    return [];
+  }
+  const p = fetchOHLCVNow(pairAddress, network, timeframe, aggregate, limit);
+  _ohlcvInflight.set(key, { p, limit });
+  try {
+    const candles = await p;
+    if (candles.length) {
+      _ohlcvCache.set(key, { candles, limit, ts: Date.now() });
+      if (_ohlcvCache.size > 200) for (const [k, v] of _ohlcvCache) if (Date.now() - v.ts > OHLCV_CACHE_TTL) _ohlcvCache.delete(k);
+    }
+    return candles;
+  } finally { _ohlcvInflight.delete(key); }
+}
+async function fetchOHLCVNow(pairAddress, network, timeframe, aggregate, limit) {
   _ohlcvStats.tries++;
   try {
     // Dec-15: moved from api.coingecko.com (shared with the trending / new-pool lists; 0 of 157 calls succeeded) to the public GeckoTerminal API
@@ -4581,22 +4622,13 @@ function getCandleParams(ageMinutes) {
   return                         { timeframe: 'day',    aggregate: 1,  limit: 60 };
 }
 
-/** 30-second candle cache — prevents GeckoTerminal hammering per monitor tick. */
-const coinCandleCache     = new Map(); // `${addr}:${tf}:${agg}` → { candles, ts }
-const COIN_CANDLE_CACHE_TTL = 30_000;
-
 /**
- * Fetches age-appropriate candles for a pair with 30-s in-memory cache.
+ * Fetches age-appropriate candles for a pair (30-s cache and shared limiter in fetchOHLCV).
  */
-async function fetchCoinCandles(pairAddress, ageMinutes) {
+async function fetchCoinCandles(pairAddress, ageMinutes, priority = 'entry') {
   if (!pairAddress) return [];
   const { timeframe, aggregate, limit } = getCandleParams(ageMinutes || 60);
-  const key    = `${pairAddress}:${timeframe}:${aggregate}`;
-  const cached = coinCandleCache.get(key);
-  if (cached && (Date.now() - cached.ts) < COIN_CANDLE_CACHE_TTL) return cached.candles;
-  const candles = await fetchOHLCV(pairAddress, 'solana', timeframe, aggregate, limit);
-  coinCandleCache.set(key, { candles, ts: Date.now() });
-  return candles;
+  return fetchOHLCV(pairAddress, 'solana', timeframe, aggregate, limit, priority);   // cached there; refusals are not cached
 }
 
 /**
@@ -5702,6 +5734,7 @@ async function seedHistoryFromOHLCV(result) {
     const prev = _ohlcvSeeded.get(addr);                     // { next, fails } (or an old-style timestamp)
     if (prev && typeof prev === 'object' && Date.now() < prev.next) return have;
     if (Date.now() < _ohlcvPauseUntil) { _ohlcvStats.paused++; return have; }
+    if (!geckoRoom('background')) { _ohlcvStats.throttled++; return have; }
     { const _t = Date.now(); while (_ohlcvCallTimes.length && _t - _ohlcvCallTimes[0] > 60_000) _ohlcvCallTimes.shift();
       if (_ohlcvCallTimes.length >= OHLCV_MAX_PER_MIN) { _ohlcvStats.throttled++; return have; }   // budget used: first coins in the scan order get it
       _ohlcvCallTimes.push(_t); }
@@ -9940,7 +9973,7 @@ async function monitorPositions() {
         try {
           const exPairAddr = pos.pairAddress || getPairAddressFromDexUrl(pos.dexUrl);
           const exCandles  = exPairAddr
-            ? await fetchCoinCandles(exPairAddr, pos.ageMinutes || (pos.coinAgeDays || 0) * 1440 || 60)
+            ? await fetchCoinCandles(exPairAddr, pos.ageMinutes || (pos.coinAgeDays || 0) * 1440 || 60, 'position')
             : [];
           if (exCandles.length >= 5) {
             const exRSI  = computeRSI(exCandles);
@@ -10692,7 +10725,7 @@ async function monitorPositions() {
       try {
         const raPairAddr = pos.pairAddress || getPairAddressFromDexUrl(pos.dexUrl);
         const raCandles  = raPairAddr
-          ? await fetchCoinCandles(raPairAddr, pos.ageMinutes || (pos.coinAgeDays || 0) * 1440 || 60)
+          ? await fetchCoinCandles(raPairAddr, pos.ageMinutes || (pos.coinAgeDays || 0) * 1440 || 60, 'position')
           : [];
         if (raCandles.length >= 15) {
           const raRSI        = computeRSI(raCandles);
