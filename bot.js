@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure30';
+const BUILD_TAG = 'dec2base-pure31';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -8559,10 +8559,81 @@ async function mslTick() {
   } catch (e) { console.log(`[MSL] tick error: ${e.message}`); }
   finally { _mslBusy = false; }
 }
+// ── Dec-24 standing trailing floor (Manny): /sl all <pct%> — every position the bot holds trails <pct> below its highest price. ──
+// Separate checker (own 2 s price read + own close request), so it still works if the bot's built-in stop logic misbehaves. Never moves down.
+// A coin with your own /sl <address> stop follows that stop instead. Closes through the manual-close path (reason FLOOR_SL, 30-min re-buy block).
+const FLOOR = { pct: null, st: new Map() };   // st: position id → { peak, stop, gap, belowFirst, belowLast, belowN }
+let _floorBusy = false, _floorSaved = '';
+async function floorSave() {
+  if (!db) return;
+  try {
+    const peaks = {}; for (const [id, v] of FLOOR.st) peaks[id] = v.peak;
+    const payload = JSON.stringify({ pct: FLOOR.pct, peaks });
+    if (payload === _floorSaved) return;
+    await db.collection('paper_config').doc('floor_sl').set({ savedAt: Date.now(), data: payload });
+    _floorSaved = payload;
+  } catch (e) { console.log(`[FLOOR] save error: ${e.message}`); }
+}
+async function floorLoad() {
+  if (!db) return;
+  try {
+    const doc = await db.collection('paper_config').doc('floor_sl').get();
+    if (!doc.exists) return;
+    const d = JSON.parse(doc.data().data || '{}');
+    FLOOR.pct = d.pct > 0 ? d.pct : null;
+    for (const [id, peak] of Object.entries(d.peaks || {})) if (peak > 0 && FLOOR.pct) FLOOR.st.set(id, { peak, gap: FLOOR.pct, stop: peak * (1 - FLOOR.pct), belowFirst: 0, belowLast: 0, belowN: 0 });
+    _floorSaved = JSON.stringify({ pct: FLOOR.pct, peaks: d.peaks || {} });
+    console.log(`[FLOOR] restored: ${FLOOR.pct ? (FLOOR.pct * 100).toFixed(1) + '% trailing floor' : 'off'}, ${FLOOR.st.size} peaks`);
+  } catch (e) { console.log(`[FLOOR] load error: ${e.message}`); }
+}
+async function floorTick() {
+  if (!FLOOR.pct || _floorBusy) return;
+  _floorBusy = true;
+  try {
+    const positions = ((await getOpenPositions()) || []).filter(p => p.address && !p.closeRequested && !MSL.has(p.address));
+    const live = new Set(positions.map(p => p.id));
+    let changed = false;
+    for (const id of [...FLOOR.st.keys()]) if (!live.has(id)) { FLOOR.st.delete(id); changed = true; }
+    if (!positions.length) { if (changed) await floorSave(); return; }
+    const prices = await mslPrices([...new Set(positions.map(p => p.address))]);
+    const now = Date.now();
+    for (const pos of positions) {
+      const q = prices.get(pos.address); if (!q) continue;
+      let st = FLOOR.st.get(pos.id);
+      if (!st) {   // first sight: highest of the entry price, the bot's own recorded peak and the price now
+        const peak = Math.max(pos.entryPrice || 0, pos.peakPrice || 0, q.price);
+        st = { peak, gap: FLOOR.pct, stop: peak * (1 - FLOOR.pct), belowFirst: 0, belowLast: 0, belowN: 0 };
+        FLOOR.st.set(pos.id, st); changed = true;
+      }
+      const before = st.peak;
+      const r = slUpdate(st, q.price, now);
+      if (st.peak !== before) changed = true;
+      if (!r.hit) continue;
+      await savePositionSafe(pos.id, { closeRequested: true, closeReason: 'FLOOR_SL', manualSl: { stop: st.stop, peak: st.peak, gapPct: +(st.gap * 100).toFixed(2), mode: 'floor' } });
+      alertCooldown.set(pos.address, now);
+      FLOOR.st.delete(pos.id); changed = true;
+      console.log(`[FLOOR] ${pos.symbol}: floor $${st.stop} hit at $${q.price} — closing position`);
+    }
+    if (changed) await floorSave();
+  } catch (e) { console.log(`[FLOOR] tick error: ${e.message}`); }
+  finally { _floorBusy = false; }
+}
+async function floorCommand(args) {
+  const a = (args[0] || '').toLowerCase();
+  if (!a) return FLOOR.pct
+    ? `🛡 *Standing floor is ON*: ${(FLOOR.pct * 100).toFixed(1)}% below the highest price, for every position the bot holds (${FLOOR.st.size} tracked now). A coin with your own /sl <address> stop follows that stop instead.\n/sl all off turns it off · /sl all 20% changes it.`
+    : `🛡 *Standing floor is OFF.* /sl all 25% turns it on: every position the bot holds trails 25% below its highest price.`;
+  if (a === 'off') { FLOOR.pct = null; FLOOR.st.clear(); await floorSave(); return '🛡 Standing floor turned OFF.'; }
+  const parsed = slParse([a]); if (parsed.err) return parsed.err;
+  if (parsed.pct === null) return 'Give a percent, for example /sl all 25%.';
+  FLOOR.pct = parsed.pct; FLOOR.st.clear(); await floorSave();   // restarts from the highest price now; peaks already seen are rebuilt on the next tick
+  return `🛡 *Standing floor set: ${(FLOOR.pct * 100).toFixed(1)}%*\nEvery position the bot holds (now and later) trails ${(FLOOR.pct * 100).toFixed(1)}% below its highest price, never moving down. If hit (two readings 2 s apart) the bot sells it. A coin with your own /sl <address> stop follows that stop instead.`;
+}
 const calibTellSafe = (m) => sendTelegram(m).catch(() => {});
 async function mslCommand(parts) {
   const sub = (parts[1] || '').toLowerCase();
   if (!sub || sub === 'list') return MSL.size ? `🛑 *Manual stops* (${MSL.size})\n` + [...MSL.values()].map(slLine).join('\n') + `\n\n/sl clear <address|all> · /sl <address> 15% · /sl <address> 0.0000865 · /sl <address> 0.0000865 15%` : 'No manual stops set.\nUse /sl <token address> 15%  or  /sl <token address> 0.0000865  or  /sl <token address> 0.0000865 15%';
+  if (sub === 'all') return floorCommand(parts.slice(2));
   if (sub === 'clear') {
     const t = parts[2]; if (!t) return 'Use /sl clear <token address> or /sl clear all';
     if (String(t).toLowerCase() === 'all') { const n = MSL.size; MSL.clear(); await mslSave(true); return `Cleared ${n} manual stops.`; }
@@ -9452,14 +9523,15 @@ async function monitorPositions() {
       : price;
     const exitPnl  = (exitFillPriceManual - pos.entryPrice) / pos.entryPrice * pos.size * pos.remaining;
     const pnl      = (pos.pnl || 0) + exitPnl;
-    const _isMsl = pos.closeReason === 'MANUAL_SL';   // Dec-23: closed by your /sl stop
-    const _result = await realClose(pos, exitFillPriceManual, _isMsl ? 'MANUAL_SL' : 'MANUAL_CLOSE', pnl);
+    const _isFloor = pos.closeReason === 'FLOOR_SL';   // Dec-24: closed by the standing floor
+    const _isMsl = pos.closeReason === 'MANUAL_SL' || _isFloor;   // Dec-23: closed by your /sl stop
+    const _result = await realClose(pos, exitFillPriceManual, _isFloor ? 'FLOOR_SL' : _isMsl ? 'MANUAL_SL' : 'MANUAL_CLOSE', pnl);
     if (!_result?.ok) continue;
     await updateDailyStats(exitPnl, exitPnl > 0, isManual, calcExitFeeUsd(pos, price, exitFillPriceManual, pos.remaining, _result.exitImpactPct), pos.strategyId ?? null);
     enteredToday.delete(pos.address);
     await sendTelegram(
-      `${_isMsl ? '🛑 *MANUAL STOP HIT*' : '🚫 *MANUAL CLOSE*'}\n*${pos.symbol}* ${pos.strategyLabel}\n` +
-      `${_isMsl && pos.manualSl ? `Your stop $${fmtPrice(pos.manualSl.stop)} (high $${fmtPrice(pos.manualSl.peak)}, gap ${pos.manualSl.gapPct}%) — the bot will not re-buy it for 30 min\n` : ''}` +
+      `${_isFloor ? '🛡 *FLOOR STOP HIT*' : _isMsl ? '🛑 *MANUAL STOP HIT*' : '🚫 *MANUAL CLOSE*'}\n*${pos.symbol}* ${pos.strategyLabel}\n` +
+      `${_isMsl && pos.manualSl ? `${_isFloor ? 'Standing floor' : 'Your stop'} $${fmtPrice(pos.manualSl.stop)} (high $${fmtPrice(pos.manualSl.peak)}, gap ${pos.manualSl.gapPct}%) — the bot will not re-buy it for 30 min\n` : ''}` +
       `${fmtTradeResult(pos.size, pnl)}\n` +
       `📥 Exit price: $${fmtPrice(exitFillPriceManual)}\n🔗 [Chart](${pos.dexUrl})` +
       `${_result.txHash ? `\n📡 [Tx](https://solscan.io/tx/${_result.txHash})` : ''}`
@@ -12325,6 +12397,8 @@ async function main() {
   await noAdoptLoad();                                   // Dec-23: no-adopt list
   await mslLoad();                                       // Dec-23: manual trailing stops
   setInterval(() => { mslTick().catch(() => {}); }, 2000);
+  await floorLoad();                                     // Dec-24: standing trailing floor
+  setInterval(() => { floorTick().catch(() => {}); }, 2000);
   await lockLoad();                                      // Dec-20: profit-lock settings
   await calibLoad();                                     // Dec-17: calibration engine state + calibrated floors
   setInterval(() => { try { calibDayCheck(); } catch (_e) {} calibSave().catch(() => {}); }, 300_000);
