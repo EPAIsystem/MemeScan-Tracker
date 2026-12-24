@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure29';
+const BUILD_TAG = 'dec2base-pure30';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -3091,6 +3091,10 @@ async function closePosition(id, data) {
 // Returns { ok: true, txHash?, exitImpactPct? } on success,
 //         { ok: false, error } when the sell failed (position stays open).
 // Callers MUST check .ok and skip stats/notifications when false.
+const zeroBalSeen = new Map();            // pos.id → time of first zero-balance reading
+const ZERO_BAL_CONFIRM_MS = 2 * 60 * 1000; // second zero reading must be ≥2 min later
+const exitFailAlertAt = new Map();        // pos.id → last exit-failure alert time
+const EXIT_FAIL_ALERT_MS = 15 * 60 * 1000;
 async function realClose(pos, exitPrice, exitReason, pnl, extraData = {}) {
   let txHash = null;
   let exitImpactPct = null;
@@ -3102,14 +3106,44 @@ async function realClose(pos, exitPrice, exitReason, pnl, extraData = {}) {
       if (!exitResult || !exitResult.txHash) {
         const reason = exitResult?.error || 'Unknown error';
         console.error(`[REAL] ⛔ EXIT failed for ${pos.symbol} (${exitReason}): ${reason} — position NOT closed`);
-        await sendTelegram(
-          `⛔ *REAL EXIT FAILED — Position NOT Closed*\n\n` +
-          `*${pos.symbol}* — ${exitReason}\n` +
-          `Reason: ${reason}\n\n` +
-          `_Position is still open. Tokens are in your wallet. Bot will retry on next trigger._`
-        ).catch(() => {});
+        // Dec-24 (Manny): zero wallet balance on two checks ≥2 min apart = tokens are gone → write the record off ONCE (no endless alerts).
+        if (reason === 'Zero token balance — already sold?') {
+          const _firstZero = zeroBalSeen.get(pos.id);
+          if (!_firstZero) {
+            zeroBalSeen.set(pos.id, Date.now());
+            return { ok: false, error: reason, zeroPending: true };   // first zero reading: stay silent, confirm on a later trigger
+          }
+          if (Date.now() - _firstZero >= ZERO_BAL_CONFIRM_MS) {
+            zeroBalSeen.delete(pos.id);
+            exitFailAlertAt.delete(pos.id);
+            const _last = exitPrice || pos.entryPrice;
+            await sendTelegram(
+              `⚠️ *POSITION WRITTEN OFF* — ${pos.symbol}\n\n` +
+              `The wallet holds none of this token (zero balance on two checks).\n` +
+              `Position closed in records (P&L not counted). Last known price: $${Number(_last).toFixed(8)}\n\n` +
+              `_If this was an unintended external sale, check your wallet manually._`
+            ).catch(() => {});
+            await closePosition(pos.id, { exitPrice: _last, exitReason: 'zero-balance-writeoff', pnl: 0 })
+              .catch(e => console.error(`[REAL] write-off failed for ${pos.symbol}:`, e.message));
+            posEpsLast.delete(pos.id); nsForgetPosition(pos.id); graduationGrace.delete(pos.id); posLastLiq.delete(pos.id);
+            return { ok: false, error: reason, zeroClosed: true };
+          }
+          return { ok: false, error: reason, zeroPending: true };   // still waiting for the second reading
+        }
+        zeroBalSeen.delete(pos.id);   // tokens reappeared or a different error: restart the zero count
+        // Dec-24 (Manny): repeated failure alert at most once per position every 15 minutes
+        if (Date.now() - (exitFailAlertAt.get(pos.id) || 0) >= EXIT_FAIL_ALERT_MS) {
+          exitFailAlertAt.set(pos.id, Date.now());
+          await sendTelegram(
+            `⛔ *REAL EXIT FAILED — Position NOT Closed*\n\n` +
+            `*${pos.symbol}* — ${exitReason}\n` +
+            `Reason: ${reason}\n\n` +
+            `_Position is still open. Bot keeps retrying quietly; next alert for this position in 15 min if it still fails._`
+          ).catch(() => {});
+        }
         return { ok: false, error: reason };
       }
+      zeroBalSeen.delete(pos.id); exitFailAlertAt.delete(pos.id);
       txHash = exitResult.txHash;
       exitImpactPct = exitResult.exitImpactPct ?? null;
       extraData.exitTxHash = txHash;
@@ -8389,7 +8423,7 @@ async function noAdoptCommand(parts) {
   if (!NO_ADOPT.delete(a)) return 'That token was not on the no-adopt list.';
   await noAdoptSave();
   try { if (((await getTradingConfig()).tradingMode || 'paper') === 'real') await detectAndRecoverOrphans(true); } catch (_e) { /* next scan */ }
-  return '✅ Removed from no-adopt. If it is in the bot wallet (worth $0.50 or more) the bot adopts it now.';
+  return '✅ Removed from no-adopt. If it is in the bot wallet (worth $1 or more) the bot adopts it now.';
 }
 // ── Dec-23 manual trailing stop (Manny): /sl <token address> <percent and/or price> ─────────────────────────────────────────────────────
 // Any Solana token. Three forms:  (1) percent only  → stop = peak × (1 − pct), trails up from now.
@@ -8555,7 +8589,7 @@ async function mslCommand(parts) {
   return `✅ *Stop ${had ? 'replaced' : 'set'}*\n*${mslClean(q.symbol)}* now $${fmtPrice(q.price)}\n🛑 Stop $${fmtPrice(c.s.stop)} (${((1 - c.s.stop / q.price) * 100).toFixed(1)}% below the price) — ${slModeText(c.s)}\n` +
     (pos ? `${adopted ? '♻️ Found in the bot wallet and adopted. ' : ''}The bot holds this token: it will sell it if the stop is hit (two readings 2 s apart).`
          : realMode && NO_ADOPT.has(addr) ? `This token is on your no-adopt list, so the bot will not sell it: alert-only. /adopt ${addr} lets the bot adopt and sell it.`
-         : realMode ? `Not in the bot's active wallet (or worth under $0.50): you get a Telegram alert if the stop is hit (up to ${MSL_ALERT_MAX}, 30 s apart), and another if the price rises back above it. If you buy it into the bot wallet later, the bot adopts it and sells it.`
+         : realMode ? `Not in the bot's active wallet (or worth under $1): you get a Telegram alert if the stop is hit (up to ${MSL_ALERT_MAX}, 30 s apart), and another if the price rises back above it. If you buy it into the bot wallet later, the bot adopts it and sells it.`
          : `Paper mode has no wallet, so this is alert-only: you get a Telegram alert if the stop is hit (up to ${MSL_ALERT_MAX}, 30 s apart), and another if the price rises back above it.`) +
     (c.tight ? `\n⚠️ A gap under 3% is tight — normal noise can hit it. Add a percent (e.g. ${addr.slice(0, 4)}… 0.0000865 8%) for a wider trailing gap.` : '');
 }
@@ -9224,7 +9258,7 @@ async function filterByLpLock(matches) {
 // the trader bought manually outside the bot.
 const TOKEN_PROGRAM_ID_STR  = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
 const TOKEN_2022_ID_STR     = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb';
-const ORPHAN_MIN_USD        = 0.50;  // ignore dust below this USD value
+const ORPHAN_MIN_USD        = 1.00;  // Dec-24 (Manny): was 0.50 — ignore dust below $1 until it rises to ≥ $1
 const ORPHAN_RECENT_CLOSE_MS = 3 * 60 * 1000;   // Dec-23: replaces the 24 h exclusion — only guards against re-adopting a token whose sell has not yet cleared from the balance
 let lastOrphanScan = 0;
 const ORPHAN_SCAN_INTERVAL  = 5000; // Nov-28: 60s→5s — detect orphans within 5 seconds
