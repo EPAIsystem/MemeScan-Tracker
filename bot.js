@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure33';
+const BUILD_TAG = 'dec2base-pure34';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -7349,6 +7349,8 @@ async function pollTelegramCommands() {
         return;
       }
 
+      if (text === '/guard') { await sendTelegramLong(guardCommand()); return; }
+
       if (text === '/sl' || text.startsWith('/sl ')) {
         try { await sendTelegramLong(await mslCommand((update.message?.text || '').trim().split(/\s+/))); }   // raw text: token addresses are case-sensitive (text is lower-cased)
         catch (e) { await sendTelegram(`⚠️ /sl error: ${e.message}`); }
@@ -8534,6 +8536,10 @@ async function mslTick() {
         s.low = null;
       }
       if (!r.hit) continue;
+      if (!pos && GUARD.has(s.addr)) {   // Dec-25: token in the wallet guard (paper mode) — your stop sells it from the wallet; the stop is removed once the sale succeeds
+        guardSell(GUARD.get(s.addr), 'MANUAL_SL', { stop: s.stop, peak: s.peak }, q.price).catch(() => {});
+        continue;
+      }
       if (!pos && now - (s.lastScan || 0) > 10000) {   // real mode: the token may sit in the bot wallet, not yet adopted
         s.lastScan = now;
         try {
@@ -8663,6 +8669,148 @@ async function floorCommand(args) {
   FLOOR.pct = parsed.pct; FLOOR.st.clear(); await floorSave();   // restarts from the highest price now; peaks already seen are rebuilt on the next tick
   return `🛡 *Standing floor set: ${(FLOOR.pct * 100).toFixed(1)}%*\nEvery position the bot holds (now and later) trails ${(FLOOR.pct * 100).toFixed(1)}% below its highest price, never moving down. If hit (the first price reading at or below it) the bot sells it. A coin with your own /sl <address> stop follows that stop instead.`;
 }
+// ── Dec-25 WALLET GUARD (Manny): paper mode only. Any token worth ≥ $1 in the bot wallet is adopted by the guard and sold when its stop is hit. ──
+// Stop = the /sl all percent (trailing below the highest price seen) or, if the floor is off, 50% trailing (my gap-fill = the standard adoption stop).
+// A token with your own /sl <address> stop follows that stop (and is sold when it is hit). /noadopt keeps a token out. The guard has its own records
+// (paper_config/wallet_guard, wallet_guard_history): nothing goes into paper positions or paper stats. In real mode the normal adoption takes over.
+const GUARD = new Map();   // mint → { addr, symbol, adoptPrice, peak, stop, gap, belowFirst, belowLast, belowN, sellBusy, nextTry, walletId, addedAt }
+const GUARD_MIN_USD = 1.00, GUARD_SCAN_MS = 15000, GUARD_DEFAULT_GAP = 0.50, GUARD_MAX = 30;
+const guardSeen = new Map();   // mint → { next } skip repeated lookups of dust / no-pair mints
+const guardSold = new Map();   // mint → time of our own sale (do not re-adopt a stale balance right after)
+let _guardScanAt = 0, _guardScanBusy = false, _guardTickBusy = false, _guardSaved = '';
+const guardGap = () => (FLOOR.pct > 0 ? FLOOR.pct : GUARD_DEFAULT_GAP);
+async function guardSave() {
+  if (!db) return;
+  try {
+    const payload = JSON.stringify([...GUARD.values()].map(g => ({ addr: g.addr, symbol: g.symbol, adoptPrice: g.adoptPrice, peak: g.peak, walletId: g.walletId, addedAt: g.addedAt })));
+    if (payload === _guardSaved) return;
+    await db.collection('paper_config').doc('wallet_guard').set({ savedAt: Date.now(), data: payload });
+    _guardSaved = payload;
+  } catch (e) { console.log(`[GUARD] save error: ${e.message}`); }
+}
+async function guardLoad() {
+  if (!db) return;
+  try {
+    const doc = await db.collection('paper_config').doc('wallet_guard').get();
+    if (!doc.exists) return;
+    for (const g of JSON.parse(doc.data().data || '[]')) if (g && g.addr && g.peak > 0) GUARD.set(g.addr, { ...g, gap: guardGap(), stop: g.peak * (1 - guardGap()), belowFirst: 0, belowLast: 0, belowN: 0, sellBusy: false, nextTry: 0 });
+    _guardSaved = JSON.stringify([...GUARD.values()].map(g => ({ addr: g.addr, symbol: g.symbol, adoptPrice: g.adoptPrice, peak: g.peak, walletId: g.walletId, addedAt: g.addedAt })));
+    console.log(`[GUARD] restored ${GUARD.size} guarded tokens`);
+  } catch (e) { console.log(`[GUARD] load error: ${e.message}`); }
+}
+// Scan the bot wallet. Paper mode only. force = true from /sl (so a token you just bought is picked up now).
+async function guardScan(force = false) {
+  if (_guardScanBusy) return 0;
+  const now = Date.now();
+  if (!force && now - _guardScanAt < GUARD_SCAN_MS) return 0;
+  _guardScanBusy = true; _guardScanAt = now;
+  let added = 0;
+  try {
+    const cfg = await getTradingConfig();
+    if ((cfg.tradingMode || 'paper') === 'real') { if (GUARD.size) { GUARD.clear(); await guardSave(); } return 0; }   // real mode: normal adoption takes over
+    const wallet = await selectWalletForChain('solana', cfg);
+    if (!wallet) return 0;
+    const pk = process.env[wallet.envKey + '_PRIVATE_KEY']; if (!pk || !SolanaWeb3) return 0;
+    const keypair = parseSolanaKeypair(pk.trim());
+    const { Connection, PublicKey } = SolanaWeb3;
+    const connection = new Connection(SOL_RPC, 'confirmed');
+    const bal = new Map();   // mint → { raw, decimals }
+    let okRead = false;
+    for (const progIdStr of [TOKEN_PROGRAM_ID_STR, TOKEN_2022_ID_STR]) {
+      try {
+        const { value } = await connection.getParsedTokenAccountsByOwner(keypair.publicKey, { programId: new PublicKey(progIdStr) });
+        okRead = true;
+        for (const a of value) {
+          const info = a.account.data.parsed.info, raw = BigInt(info.tokenAmount?.amount || '0');
+          if (raw === BigInt(0) || info.mint === SOL_MINT) continue;
+          const prev = bal.get(info.mint); bal.set(info.mint, { raw: (prev ? prev.raw : BigInt(0)) + raw, decimals: info.tokenAmount?.decimals ?? 6 });
+        }
+      } catch (e) { console.warn(`[GUARD] token program ${progIdStr.slice(0, 8)} query failed: ${e.message}`); }
+    }
+    if (!okRead) return 0;
+    let dirty = false;
+    for (const mint of [...GUARD.keys()]) if (!bal.has(mint)) { GUARD.delete(mint); dirty = true; console.log(`[GUARD] ${mint.slice(0, 6)} no longer in the wallet — removed`); }   // sold or moved
+    const cands = [...bal.keys()].filter(m => !GUARD.has(m) && !NO_ADOPT.has(m) && !((guardSold.get(m) || 0) > now - ORPHAN_RECENT_CLOSE_MS) && (guardSeen.get(m)?.next || 0) <= now);
+    for (let i = 0; i < cands.length && GUARD.size < GUARD_MAX; i += 30) {
+      const batch = cands.slice(i, i + 30), px = await mslPrices(batch);
+      if (px.failed && !px.size) continue;
+      for (const mint of batch) {
+        const q = px.get(mint), b = bal.get(mint);
+        if (!q) { guardSeen.set(mint, { next: now + 300000 }); continue; }
+        const usd = Number(b.raw) / (10 ** b.decimals) * q.price;
+        if (usd < GUARD_MIN_USD) { guardSeen.set(mint, { next: now + 60000 }); continue; }
+        if (GUARD.size >= GUARD_MAX) break;
+        const g = { addr: mint, symbol: q.symbol, adoptPrice: q.price, peak: q.price, gap: guardGap(), stop: q.price * (1 - guardGap()), belowFirst: 0, belowLast: 0, belowN: 0, sellBusy: false, nextTry: 0, walletId: wallet.id, addedAt: now };
+        GUARD.set(mint, g); added++; dirty = true;
+        const own = MSL.has(mint);
+        await sendTelegram(`🛡 *WALLET GUARD — token adopted*\n*${mslClean(q.symbol)}* ≈ $${usd.toFixed(2)} at $${fmtPrice(q.price)}\n` +
+          (own ? `Your own /sl stop applies to it.` : `Stop: ${(guardGap() * 100).toFixed(0)}% below the highest price (now $${fmtPrice(g.stop)}), ${FLOOR.pct > 0 ? 'your /sl all setting' : 'the default 50% because /sl all is off'}. If it falls to the stop the bot sells it at once.`) +
+          `\n_/noadopt ${mint} keeps it out._`).catch(() => {});
+      }
+    }
+    if (dirty) await guardSave();
+  } catch (e) { console.log(`[GUARD] scan error: ${e.message}`); }
+  finally { _guardScanBusy = false; }
+  return added;
+}
+async function guardSell(g, reason, info, curPrice) {
+  if (g.sellBusy || Date.now() < g.nextTry) return;
+  g.sellBusy = true;
+  try {
+    if (!g.alerted) { g.alerted = true; await sendTelegram(`⚡ *WALLET GUARD — STOP HIT — SELLING NOW*\n*${mslClean(g.symbol)}* price $${fmtPrice(curPrice)} ≤ stop $${fmtPrice(info.stop)} (high $${fmtPrice(info.peak)})`).catch(() => {}); }
+    const wallets = await getWallets();
+    const wallet = wallets.find(w => w.id === g.walletId) || wallets.find(w => normaliseChain(w.chain) === 'solana' && w.active !== false);
+    if (!wallet) { g.nextTry = Date.now() + 10000; return; }
+    const res = await executeRealExit({ id: 'guard:' + g.addr, address: g.addr, chain: 'solana', symbol: g.symbol, remaining: 1.0, realTokenAmount: null }, wallet, curPrice);
+    if (res && res.txHash) {
+      const px = res.executedPrice || curPrice, chg = (px / g.adoptPrice - 1) * 100;
+      GUARD.delete(g.addr); guardSold.set(g.addr, Date.now()); alertCooldown.set(g.addr, Date.now()); exitFailAlertAt.delete('guard:' + g.addr);
+      if (MSL.has(g.addr)) { MSL.delete(g.addr); await mslSave(true); }
+      await guardSave();
+      if (db) db.collection('wallet_guard_history').add({ addr: g.addr, symbol: g.symbol, reason, adoptPrice: g.adoptPrice, peak: g.peak, stop: info.stop, exitPrice: px, tx: res.txHash, closedAt: Date.now() }).catch(() => {});
+      await sendTelegram(`🛡 *WALLET GUARD — SOLD*\n*${mslClean(g.symbol)}* ${reason === 'MANUAL_SL' ? 'your /sl stop' : 'guard stop'} $${fmtPrice(info.stop)} (high $${fmtPrice(info.peak)})\n📥 Exit price: $${fmtPrice(px)} (${chg >= 0 ? '+' : ''}${chg.toFixed(1)}% vs the price when the guard adopted it)\n📡 [Tx](https://solscan.io/tx/${res.txHash})`).catch(() => {});
+      return;
+    }
+    const err = res?.error || 'Unknown error';
+    if (err === 'Zero token balance — already sold?') {
+      GUARD.delete(g.addr); await guardSave();
+      await sendTelegram(`⚠️ *WALLET GUARD* — *${mslClean(g.symbol)}* is no longer in the wallet (zero balance). Removed from the guard.`).catch(() => {});
+      return;
+    }
+    g.nextTry = Date.now() + 3000;   // retry quickly; alert at most once per 15 min
+    if (Date.now() - (exitFailAlertAt.get('guard:' + g.addr) || 0) >= EXIT_FAIL_ALERT_MS) {
+      exitFailAlertAt.set('guard:' + g.addr, Date.now());
+      await sendTelegram(`⛔ *WALLET GUARD — sale failed*\n*${mslClean(g.symbol)}* — ${err}\n_Still holding it. The guard keeps retrying; next alert in 15 min if it still fails._`).catch(() => {});
+    }
+  } catch (e) { g.nextTry = Date.now() + 5000; console.log(`[GUARD] sell error ${g.symbol}: ${e.message}`); }
+  finally { g.sellBusy = false; }
+}
+async function guardTick() {
+  if (!GUARD.size || _guardTickBusy) return;
+  _guardTickBusy = true;
+  try {
+    const cfg = await getTradingConfig();
+    if ((cfg.tradingMode || 'paper') === 'real') return;
+    const prices = await mslPrices([...GUARD.keys()]);
+    const now = Date.now(); let dirty = false;
+    for (const g of [...GUARD.values()]) {
+      const q = prices.get(g.addr); if (!q) continue;
+      if (MSL.has(g.addr)) { if (q.price > g.peak) { g.peak = q.price; dirty = true; } continue; }   // your own /sl stop governs this one (mslTick sells it)
+      g.gap = guardGap(); g.stop = g.peak * (1 - g.gap);
+      const before = g.peak, r = slUpdate(g, q.price, now);
+      if (g.peak !== before) dirty = true;
+      if (g.sellBusy) continue;
+      if (r.hit) guardSell(g, 'GUARD_SL', { stop: g.stop, peak: g.peak }, q.price).catch(() => {});   // sells outright, not awaited
+      else g.alerted = false;
+    }
+    if (dirty && now - (guardTick._saved || 0) > 30000) { guardTick._saved = now; await guardSave(); }
+  } catch (e) { console.log(`[GUARD] tick error: ${e.message}`); }
+  finally { _guardTickBusy = false; }
+}
+function guardCommand() {
+  return GUARD.size ? `🛡 *Wallet guard* (${GUARD.size}) — paper mode, tokens in the bot wallet\n` + [...GUARD.values()].map(g => `*${mslClean(g.symbol)}* \`${g.addr.slice(0, 6)}…${g.addr.slice(-4)}\` — stop $${fmtPrice(g.stop)} · high $${fmtPrice(g.peak)} · ${(g.gap * 100).toFixed(0)}% trailing${MSL.has(g.addr) ? ' · your own /sl applies' : ''}`).join('\n') + `\n\nStop = your /sl all percent (50% when it is off). /noadopt <address> keeps a token out.`
+    : `🛡 *Wallet guard* — no tokens guarded. In paper mode it adopts any token worth $1 or more in the bot wallet (checked every 15 s) and sells it if the stop is hit.`;
+}
 const calibTellSafe = (m) => sendTelegram(m).catch(() => {});
 async function mslCommand(parts) {
   const sub = (parts[1] || '').toLowerCase();
@@ -8685,6 +8833,7 @@ async function mslCommand(parts) {
   let adopted = false, realMode = false;
   try {
     realMode = ((await getTradingConfig()).tradingMode || 'paper') === 'real';
+    if (!realMode && !pos) await guardScan(true);   // Dec-25: paper mode — let the wallet guard pick the token up now
     if (realMode && !pos) {
       await detectAndRecoverOrphans(true);
       pos = ((await getOpenPositions()) || []).find(p => p.address === addr); adopted = !!pos;
@@ -8692,7 +8841,8 @@ async function mslCommand(parts) {
   } catch (_e) { /* alert-only */ }
   c.s.hadPos = !!pos; await mslSave(true);
   return `✅ *Stop ${had ? 'replaced' : 'set'}*\n*${mslClean(q.symbol)}* now $${fmtPrice(q.price)}\n🛑 Stop $${fmtPrice(c.s.stop)} (${((1 - c.s.stop / q.price) * 100).toFixed(1)}% below the price) — ${slModeText(c.s)}\n` +
-    (pos ? `${adopted ? '♻️ Found in the bot wallet and adopted. ' : ''}The bot holds this token: it will sell it if the stop is hit (the first price reading at or below it).`
+    (GUARD.has(addr) ? `🛡 This token is in the bot wallet and the wallet guard holds it: the bot sells it from the wallet if your stop is hit (the stop is then removed).`
+         : pos ? `${adopted ? '♻️ Found in the bot wallet and adopted. ' : ''}The bot holds this token: it will sell it if the stop is hit (the first price reading at or below it).`
          : realMode && NO_ADOPT.has(addr) ? `This token is on your no-adopt list, so the bot will not sell it: alert-only. /adopt ${addr} lets the bot adopt and sell it.`
          : realMode ? `Not in the bot's active wallet (or worth under $1): you get a Telegram alert if the stop is hit (up to ${MSL_ALERT_MAX}, 30 s apart), and another if the price rises back above it. If you buy it into the bot wallet later, the bot adopts it and sells it.`
          : `Paper mode has no wallet, so this is alert-only: you get a Telegram alert if the stop is hit (up to ${MSL_ALERT_MAX}, 30 s apart), and another if the price rises back above it.`) +
@@ -12436,6 +12586,9 @@ async function main() {
   setInterval(() => { mslTick().catch(() => {}); }, 2000);
   await floorLoad();                                     // Dec-24: standing trailing floor
   setInterval(() => { floorTick().catch(() => {}); }, 2000);
+  await guardLoad();                                     // Dec-25: wallet guard (paper mode)
+  setInterval(() => { guardScan().catch(() => {}); }, 5000);
+  setInterval(() => { guardTick().catch(() => {}); }, 2000);
   await lockLoad();                                      // Dec-20: profit-lock settings
   await calibLoad();                                     // Dec-17: calibration engine state + calibrated floors
   setInterval(() => { try { calibDayCheck(); } catch (_e) {} calibSave().catch(() => {}); }, 300_000);
