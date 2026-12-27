@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure34';
+const BUILD_TAG = 'dec2base-pure35';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -6628,6 +6628,50 @@ async function pollTelegramCommands() {
           continue;
         }
 
+        // ── /check card: Enter Trade (manual entry) ─────────────────────────────
+        if (data.startsWith('check_enter:')) {
+          const addr = data.slice('check_enter:'.length);
+          const st = checkState.get(addr);
+          if (!st || Date.now() - st.t > CHECK_TTL_MS) await sendTelegram(`⏰ This check card has expired — send /check ${addr} again.`);
+          else if (enteredToday.has(addr)) await sendTelegram(`ℹ️ *${st.coin.symbol}* was already entered this session.`);
+          else {
+            checkState.delete(addr);   // one tap = one entry
+            enteredToday.add(addr);
+            await sendTelegram(`⏳ Entering *${mslClean(st.coin.symbol)}* at the live price…`);
+            try {
+              const { pair } = await checkFetchPair(addr);   // fresh price: the card may be minutes old
+              if (!pair || !(parseFloat(pair.priceUsd) > 0)) throw new Error('no live price on DexScreener');
+              const coin = checkCoin(addr, pair);
+              const pos = await enterPosition(coin, { isManual: true });
+              if (!pos) {
+                enteredToday.delete(addr);
+                await sendTelegram(`⛔ *${mslClean(coin.symbol)}* not entered${coin._blockReason ? ' — ' + String(coin._blockReason).replace(/[_*`\[\]]/g, ' ') : ''}`);
+              } else {
+                alertCooldown.set(addr, Date.now());
+                await sendTelegram(
+                  `${pos.tradingMode === 'real' ? '💰 *ENTERED — REAL TRADE*' : '✅ *ENTERED — PAPER TRADE*'}\n\n*${mslClean(coin.symbol)}* — ${mslClean(coin.name)}\n` +
+                  `📥 Entry: $${fmtPrice(coin.price)}\n💰 Position: ${pos.sizeNote || '$' + pos.size}${pos.walletLabel ? ` · ${pos.walletLabel}` : ''}\n🛑 SL: $${fmtPrice(pos.currentSL || pos.sl)}\n🔗 [Chart](${coin.dexUrl})`);
+              }
+            } catch (e) { enteredToday.delete(addr); await sendTelegram(`❌ *ENTRY ERROR — ${mslClean(st.coin.symbol)}*\n${String(e.message).slice(0, 200)}`); }
+          }
+          continue;
+        }
+        // ── /check card: "I bought it — adopt now" (real: orphan adoption · paper: wallet guard) ──
+        if (data.startsWith('check_adopt:')) {
+          const addr = data.slice('check_adopt:'.length);
+          try {
+            const real = ((await getTradingConfig()).tradingMode || 'paper') === 'real';
+            if (NO_ADOPT.has(addr)) await sendTelegram(`This token is on your no-adopt list, so the bot will not adopt it. /adopt ${addr} removes it from the list.`);
+            else {
+              if (real) await detectAndRecoverOrphans(true); else await guardScan(true);
+              const held = real ? ((await getOpenPositions()) || []).some(p => p.address === addr) : GUARD.has(addr);
+              if (!held) await sendTelegram(`👛 Not adopted yet. Buy it in the bot wallet first (only a token worth $1 or more is adopted), then tap the button again or wait: the bot scans the wallet every ${real ? '5' : '15'} seconds anyway.`);
+              // when it is held, the adoption alert has just been sent by the adoption code itself
+            }
+          } catch (e) { await sendTelegram(`⚠️ Adopt scan failed: ${String(e.message).slice(0, 160)}`); }
+          continue;
+        }
+
         // ── MANUAL SKIP: user tapped "Skip" on a signal alert ─────────────────
         if (data.startsWith('manual_skip:')) {
           const addr = data.slice('manual_skip:'.length);
@@ -7350,6 +7394,14 @@ async function pollTelegramCommands() {
       }
 
       if (text === '/guard') { await sendTelegramLong(guardCommand()); return; }
+
+      if (text === '/check' || text.startsWith('/check ')) {
+        try {
+          const _ck = await checkCommand((rawText.split(/\s+/)[1] || '').trim());   // raw text: addresses are case-sensitive
+          if (_ck.buttons) await sendTelegramWithButtons(_ck.text, _ck.buttons); else await sendTelegramLong(_ck.text);
+        } catch (e) { await sendTelegram(`⚠️ /check error: ${String(e.message).slice(0, 200)}`); }
+        return;
+      }
 
       if (text === '/sl' || text.startsWith('/sl ')) {
         try { await sendTelegramLong(await mslCommand((update.message?.text || '').trim().split(/\s+/))); }   // raw text: token addresses are case-sensitive (text is lower-cased)
@@ -8810,6 +8862,75 @@ async function guardTick() {
 function guardCommand() {
   return GUARD.size ? `🛡 *Wallet guard* (${GUARD.size}) — paper mode, tokens in the bot wallet\n` + [...GUARD.values()].map(g => `*${mslClean(g.symbol)}* \`${g.addr.slice(0, 6)}…${g.addr.slice(-4)}\` — stop $${fmtPrice(g.stop)} · high $${fmtPrice(g.peak)} · ${(g.gap * 100).toFixed(0)}% trailing${MSL.has(g.addr) ? ' · your own /sl applies' : ''}`).join('\n') + `\n\nStop = your /sl all percent (50% when it is off). /noadopt <address> keeps a token out.`
     : `🛡 *Wallet guard* — no tokens guarded. In paper mode it adopts any token worth $1 or more in the bot wallet (checked every 15 s) and sells it if the stop is hit.`;
+}
+// ── Dec-27 /check <address> (Manny): read-only check of a token found outside the bot — Helius mint check + market data + trend read. ──
+// Ends with buttons: tap to enter (manual entry, like the manual-mode signal) or "I bought it — adopt now" (real: orphan adoption, paper: wallet guard).
+const checkState = new Map();   // address → { coin, t } for the buttons on the card (15 min)
+const CHECK_TTL_MS = 15 * 60 * 1000;
+async function checkFetchPair(addr) {
+  const r = await httpGet('api.dexscreener.com', `/latest/dex/tokens/${addr}`);
+  const d = JSON.parse(r.body);
+  const pairs = (d.pairs || []).filter(p => p.chainId === 'solana').sort((a, b) => (b.liquidity?.usd || 0) - (a.liquidity?.usd || 0));
+  return { pair: pairs[0] || null, n: pairs.length };
+}
+function checkCoin(addr, pair) {
+  const b = pair.txns?.m5?.buys || 0, sl = pair.txns?.m5?.sells || 0;
+  return {
+    symbol: pair.baseToken?.symbol || '?', name: pair.baseToken?.name || '', addr, chain: pair.chainId,
+    price: parseFloat(pair.priceUsd || 0), liq: pair.liquidity?.usd || 0, mcap: pair.fdv || pair.marketCap || 0,
+    score: 100, pairAddress: pair.pairAddress, dexUrl: `https://dexscreener.com/${pair.chainId}/${pair.pairAddress}`, strategy: MANUAL_STRATEGY,
+    ageMinutes: pair.pairCreatedAt ? Math.max(0, (Date.now() - pair.pairCreatedAt) / 60000) : 99999,
+    m5Buys: b, m5Txns: b + sl, buyPct: b + sl > 0 ? 100 * b / (b + sl) : 0,
+    m5Ch: pair.priceChange?.m5 ?? 0, ch1: pair.priceChange?.h1 ?? null,
+  };
+}
+async function checkCommand(addr) {
+  if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(addr || '')) return { text: 'Use: /check <token address>\nIt checks the token with Helius (mint authority, freeze authority, holders), shows its market data and trend, and offers to enter it. It buys nothing by itself.' };
+  const out = []; let heliusBlocked = false;
+  // 1) Helius mint check (same function the entry gate uses)
+  if (!HELIUS_KEY) out.push('🔑 *Helius mint check:* not available (HELIUS\\_API\\_KEY is not set).');
+  else {
+    const h = await heliusSecurityCheck(addr).catch(e => ({ ok: false, block: ['check failed: ' + e.message], blocked: true }));
+    heliusBlocked = !!(h.ok && h.blocked);
+    const prog = h.program === TOKEN_2022_ID_STR ? 'Token-2022' : h.program ? 'classic SPL' : '?';
+    out.push(
+      `🔑 *Helius mint check: ${!h.ok ? '⚠️ COULD NOT CHECK' : h.blocked ? '⛔ BLOCKED' : '✅ PASS'}*` +
+      (h.block && h.block.length ? `\n   ${h.block.map(x => String(x).replace(/[_*`\[\]]/g, ' ')).join('\n   ')}` : '') +
+      (h.ok ? `\n   Mint authority: ${h.mintAuth ? 'PRESENT ⚠️' : 'none ✅'} · Freeze authority: ${h.freezeAuth ? 'PRESENT ⚠️' : 'none ✅'}\n   Program: ${prog}${h.ext && h.ext.length ? ' · extensions: ' + h.ext.join(', ') : ''}` +
+        (h.top1Pct != null ? `\n   Top holder ${h.top1Pct}% · top 10 hold ${h.top10Pct}% (info only)` : '') : ''));
+  }
+  // 2) Market data
+  let coin = null;
+  try {
+    const { pair, n } = await checkFetchPair(addr);
+    if (!pair) out.push('📊 *Market:* not found on DexScreener (no Solana pool yet).');
+    else {
+      coin = checkCoin(addr, pair);
+      const ageTxt = coin.ageMinutes < 90 ? `${Math.round(coin.ageMinutes)} min` : coin.ageMinutes < 2880 ? `${(coin.ageMinutes / 60).toFixed(1)} h` : `${(coin.ageMinutes / 1440).toFixed(1)} d`;
+      const pc = (v) => v == null ? '–' : `${v > 0 ? '+' : ''}${Number(v).toFixed(1)}%`;
+      out.push(
+        `📊 *${mslClean(coin.symbol)}* — ${mslClean(coin.name)}\n` +
+        `💵 Price $${fmtPrice(coin.price)} · Liq $${Math.round(coin.liq).toLocaleString('en-US')} · MCap $${Math.round(coin.mcap).toLocaleString('en-US')}\n` +
+        `⏱ Age ${ageTxt} · pool ${pair.dexId || '?'}${n > 1 ? ` (+${n - 1} more)` : ''}\n` +
+        `📈 5m ${pc(pair.priceChange?.m5)} · 1h ${pc(pair.priceChange?.h1)} · 24h ${pc(pair.priceChange?.h24)} · 24h volume $${Math.round(pair.volume?.h24 || 0).toLocaleString('en-US')}\n` +
+        `🔁 Last 5 min: ${pair.txns?.m5?.buys || 0} buys / ${pair.txns?.m5?.sells || 0} sells (${coin.m5Txns ? Math.round(coin.buyPct) + '% buys' : 'no trades'})`);
+      // 3) Trend read (same classifier as the gate, read-only: does not touch the gate's counters)
+      try {
+        const r = await trendGetCandles(coin, addr, coin.pairAddress);
+        const v = !r.candles || !r.candles.length ? { state: 'nodata', reason: r.young !== undefined ? `new coin: the bot has watched it ${r.young} of 22 candles` : r.paused ? 'candle API paused (rate limit)' : 'no candles available' }
+          : trendClassify(r.candles, trendBuyShare(coin));
+        out.push(`📐 *Trend* (${r.p?.label || '?'} candles): *${String(v.state).toUpperCase()}*${v.allow ? ' — dip inside an uptrend ✅' : ''}\n   ${String(v.reason || '').replace(/[_*`\[\]]/g, ' ')}`);
+      } catch (e) { out.push(`📐 *Trend:* could not read (${String(e.message).slice(0, 80)}).`); }
+    }
+  } catch (e) { out.push(`📊 *Market:* DexScreener lookup failed (${String(e.message).slice(0, 80)}).`); }
+  const text = out.join('\n\n') + `\n\n\`${addr}\`` + (coin ? `\n🔗 [Chart](${coin.dexUrl})` : '');
+  if (!coin || !(coin.price > 0)) return { text };
+  checkState.set(addr, { coin, t: Date.now() });
+  for (const [k, v] of checkState) if (Date.now() - v.t > CHECK_TTL_MS) checkState.delete(k);
+  const cfg = await getTradingConfig().catch(() => ({}));
+  const size = calcDynamicPositionSize(coin.liq || 0, coin.mcap || 0, parseFloat(cfg.positionSize) || POSITION_SIZE);
+  return { text: text + (heliusBlocked ? `\n\n⚠️ *The bot's own entry gate would refuse this token (Helius BLOCKED). A manual tap still enters it.*` : '') + `\n\n💰 Est. size if you enter: $${size.toFixed(0)} (${(cfg.tradingMode || 'paper') === 'real' ? 'REAL' : 'paper'} mode)`,
+    buttons: [[{ text: `✅ Enter Trade ($${size.toFixed(0)})`, callback_data: `check_enter:${addr}` }, { text: '👛 I bought it — adopt now', callback_data: `check_adopt:${addr}` }]] };
 }
 const calibTellSafe = (m) => sendTelegram(m).catch(() => {});
 async function mslCommand(parts) {
