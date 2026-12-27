@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure35';
+const BUILD_TAG = 'dec2base-pure36';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -8540,7 +8540,7 @@ async function mslPrices(addrs) {
         if (p.chainId !== 'solana' || !p.baseToken) continue;
         const a = p.baseToken.address, price = parseFloat(p.priceUsd || 0), liq = p.liquidity?.usd ?? 0;
         if (!(price > 0) || !addrs.includes(a)) continue;
-        const prev = out.get(a); if (!prev || liq > prev.liq) out.set(a, { price, liq, symbol: p.baseToken.symbol || a.slice(0, 6), url: p.url });
+        const prev = out.get(a); if (!prev || liq > prev.liq) out.set(a, { price, liq, symbol: p.baseToken.symbol || a.slice(0, 6), url: p.url, pair: p.pairAddress });
       }
     } catch (_e) { out.failed = true; /* next tick */ }
   }
@@ -8567,11 +8567,11 @@ async function mslLoad() {
     console.log(`[MSL] restored ${MSL.size} manual stops`);
   } catch (e) { console.log(`[MSL] load error: ${e.message}`); }
 }
-async function mslTick() {
+async function mslTick(pre) {
   if (!MSL.size || _mslBusy) return;
   _mslBusy = true;
   try {
-    const prices = await mslPrices([...MSL.keys()]);
+    const prices = pre || await mslPrices([...MSL.keys()]);
     let positions = []; try { positions = (await getOpenPositions()) || []; } catch (_e) { /* keep going with alerts only */ }
     const now = Date.now();
     for (const s of [...MSL.values()]) {
@@ -8640,7 +8640,7 @@ async function stopSellNow(pos, reason, info, curPrice) {
     await sendTelegram(
       `${isFloor ? '🛡 *FLOOR STOP HIT*' : '🛑 *MANUAL STOP HIT*'}\n*${pos.symbol}* ${pos.strategyLabel}\n` +
       `${isFloor ? 'Standing floor' : 'Your stop'} $${fmtPrice(info.stop)} (high $${fmtPrice(info.peak)}, gap ${info.gapPct}%) — the bot will not re-buy it for 30 min\n` +
-      `${fmtTradeResult(pos.size, pnl)}\n📥 Exit price: $${fmtPrice(exitFill)}\n🔗 [Chart](${pos.dexUrl})` +
+      `${fmtTradeResult(pos.size, pnl)}\n📥 Exit price: $${fmtPrice(exitFill)}\n${pos.arrivalPrice ? `📍 vs arrival price $${fmtPrice(pos.arrivalPrice)}: ${exitFill >= pos.arrivalPrice ? '+' : ''}${((exitFill / pos.arrivalPrice - 1) * 100).toFixed(1)}%\n` : ''}🔗 [Chart](${pos.dexUrl})` +
       `${res.txHash ? `\n📡 [Tx](https://solscan.io/tx/${res.txHash})` : ''}`
     ).catch(() => {});
     return true;
@@ -8678,7 +8678,7 @@ async function floorLoad() {
     console.log(`[FLOOR] restored: ${FLOOR.pct ? (FLOOR.pct * 100).toFixed(1) + '% trailing floor' : 'off'}, ${FLOOR.st.size} peaks`);
   } catch (e) { console.log(`[FLOOR] load error: ${e.message}`); }
 }
-async function floorTick() {
+async function floorTick(pre) {
   if (!FLOOR.pct || _floorBusy) return;
   _floorBusy = true;
   try {
@@ -8687,7 +8687,7 @@ async function floorTick() {
     let changed = false;
     for (const id of [...FLOOR.st.keys()]) if (!live.has(id)) { FLOOR.st.delete(id); changed = true; }
     if (!positions.length) { if (changed) await floorSave(); return; }
-    const prices = await mslPrices([...new Set(positions.map(p => p.address))]);
+    const prices = pre || await mslPrices([...new Set(positions.map(p => p.address))]);
     const now = Date.now();
     for (const pos of positions) {
       const q = prices.get(pos.address); if (!q) continue;
@@ -8697,6 +8697,7 @@ async function floorTick() {
         st = { peak, gap: FLOOR.pct, stop: peak * (1 - FLOOR.pct), belowFirst: 0, belowLast: 0, belowN: 0 };
         FLOOR.st.set(pos.id, st); changed = true;
       }
+      st.gap = FLOOR.pct; st.stop = st.peak * (1 - FLOOR.pct);   // follows the current /sl all percent
       const before = st.peak;
       const r = slUpdate(st, q.price, now);
       if (st.peak !== before) changed = true;
@@ -8718,8 +8719,37 @@ async function floorCommand(args) {
   if (a === 'off') { FLOOR.pct = null; FLOOR.st.clear(); await floorSave(); return '🛡 Standing floor turned OFF.'; }
   const parsed = slParse([a]); if (parsed.err) return parsed.err;
   if (parsed.pct === null) return 'Give a percent, for example /sl all 25%.';
-  FLOOR.pct = parsed.pct; FLOOR.st.clear(); await floorSave();   // restarts from the highest price now; peaks already seen are rebuilt on the next tick
+  FLOOR.pct = parsed.pct; for (const st of FLOOR.st.values()) { st.gap = parsed.pct; st.stop = st.peak * (1 - parsed.pct); }   // Dec-27: highs already seen are kept; only the gap changes
+  await floorSave();
   return `🛡 *Standing floor set: ${(FLOOR.pct * 100).toFixed(1)}%*\nEvery position the bot holds (now and later) trails ${(FLOOR.pct * 100).toFixed(1)}% below its highest price, never moving down. If hit (the first price reading at or below it) the bot sells it. A coin with your own /sl <address> stop follows that stop instead.`;
+}
+// ── Dec-27 (Manny, option 1): the highest price since a token ARRIVED in the bot wallet, plus the price at arrival. ──
+// Arrival = block time of the oldest transaction on the token account (Helius). High / arrival price = candles from the pool since then (GeckoTerminal).
+// Tokens that arrived more than 24 h ago, or whose history is too long to read, are not looked up (MY GAP-FILL: a long-held token would otherwise be sold at once on an old high).
+const ARRIVAL_MAX_MS = 24 * 3600 * 1000;
+async function walletArrival(mint, tokenAccount, pairAddress) {
+  try {
+    if (!HELIUS_KEY || !tokenAccount || !pairAddress || !heliusBudgetOk()) return null;
+    heliusSecStats.creditsToday++;
+    const sigs = await heliusRpc('getSignaturesForAddress', [String(tokenAccount), { limit: 1000 }]);
+    if (!Array.isArray(sigs) || !sigs.length || sigs.length >= 1000) return null;
+    const t = (sigs[sigs.length - 1].blockTime || 0) * 1000;
+    if (!t || Date.now() - t > ARRIVAL_MAX_MS) return null;
+    const mins = (Date.now() - t) / 60000;
+    const c = mins < 600 ? { tf: 'minute', agg: 1, sec: 60 } : { tf: 'minute', agg: 5, sec: 300 };   // ≤ 10 h on 1m candles, else 5m (limit 1000 candles)
+    const limit = Math.min(1000, Math.ceil(mins * 60 / c.sec) + 3);
+    const cs = await fetchOHLCV(pairAddress, 'solana', c.tf, c.agg, limit, 'entry');
+    const out = { arrivedAt: t, arrivalPrice: null, high: null };
+    if (!cs || !cs.length) return out;
+    const i = cs.findIndex(x => x.ts + c.sec * 1000 > t);
+    if (i < 0) return out;
+    const k = cs[i];
+    out.arrivalPrice = (t - k.ts) < c.sec * 500 ? k.open : k.close;
+    out.high = Math.max(...cs.slice(i).map(x => x.high || 0));
+    if (!(out.arrivalPrice > 0)) out.arrivalPrice = null;
+    if (!(out.high > 0)) out.high = null;
+    return out;
+  } catch (e) { console.log(`[ARRIVAL] ${String(mint).slice(0, 6)}: ${e.message}`); return null; }
 }
 // ── Dec-25 WALLET GUARD (Manny): paper mode only. Any token worth ≥ $1 in the bot wallet is adopted by the guard and sold when its stop is hit. ──
 // Stop = the /sl all percent (trailing below the highest price seen) or, if the floor is off, 50% trailing (my gap-fill = the standard adoption stop).
@@ -8734,7 +8764,7 @@ const guardGap = () => (FLOOR.pct > 0 ? FLOOR.pct : GUARD_DEFAULT_GAP);
 async function guardSave() {
   if (!db) return;
   try {
-    const payload = JSON.stringify([...GUARD.values()].map(g => ({ addr: g.addr, symbol: g.symbol, adoptPrice: g.adoptPrice, peak: g.peak, walletId: g.walletId, addedAt: g.addedAt })));
+    const payload = JSON.stringify([...GUARD.values()].map(g => ({ addr: g.addr, symbol: g.symbol, adoptPrice: g.adoptPrice, peak: g.peak, walletId: g.walletId, addedAt: g.addedAt, arrivalPrice: g.arrivalPrice || null, arrivedAt: g.arrivedAt || null })));
     if (payload === _guardSaved) return;
     await db.collection('paper_config').doc('wallet_guard').set({ savedAt: Date.now(), data: payload });
     _guardSaved = payload;
@@ -8746,7 +8776,7 @@ async function guardLoad() {
     const doc = await db.collection('paper_config').doc('wallet_guard').get();
     if (!doc.exists) return;
     for (const g of JSON.parse(doc.data().data || '[]')) if (g && g.addr && g.peak > 0) GUARD.set(g.addr, { ...g, gap: guardGap(), stop: g.peak * (1 - guardGap()), belowFirst: 0, belowLast: 0, belowN: 0, sellBusy: false, nextTry: 0 });
-    _guardSaved = JSON.stringify([...GUARD.values()].map(g => ({ addr: g.addr, symbol: g.symbol, adoptPrice: g.adoptPrice, peak: g.peak, walletId: g.walletId, addedAt: g.addedAt })));
+    _guardSaved = JSON.stringify([...GUARD.values()].map(g => ({ addr: g.addr, symbol: g.symbol, adoptPrice: g.adoptPrice, peak: g.peak, walletId: g.walletId, addedAt: g.addedAt, arrivalPrice: g.arrivalPrice || null, arrivedAt: g.arrivedAt || null })));
     console.log(`[GUARD] restored ${GUARD.size} guarded tokens`);
   } catch (e) { console.log(`[GUARD] load error: ${e.message}`); }
 }
@@ -8775,7 +8805,7 @@ async function guardScan(force = false) {
         for (const a of value) {
           const info = a.account.data.parsed.info, raw = BigInt(info.tokenAmount?.amount || '0');
           if (raw === BigInt(0) || info.mint === SOL_MINT) continue;
-          const prev = bal.get(info.mint); bal.set(info.mint, { raw: (prev ? prev.raw : BigInt(0)) + raw, decimals: info.tokenAmount?.decimals ?? 6 });
+          const prev = bal.get(info.mint); bal.set(info.mint, { raw: (prev ? prev.raw : BigInt(0)) + raw, decimals: info.tokenAmount?.decimals ?? 6, acct: prev ? prev.acct : String(a.pubkey) });
         }
       } catch (e) { console.warn(`[GUARD] token program ${progIdStr.slice(0, 8)} query failed: ${e.message}`); }
     }
@@ -8792,11 +8822,14 @@ async function guardScan(force = false) {
         const usd = Number(b.raw) / (10 ** b.decimals) * q.price;
         if (usd < GUARD_MIN_USD) { guardSeen.set(mint, { next: now + 60000 }); continue; }
         if (GUARD.size >= GUARD_MAX) break;
-        const g = { addr: mint, symbol: q.symbol, adoptPrice: q.price, peak: q.price, gap: guardGap(), stop: q.price * (1 - guardGap()), belowFirst: 0, belowLast: 0, belowN: 0, sellBusy: false, nextTry: 0, walletId: wallet.id, addedAt: now };
+        const arr = await walletArrival(mint, b.acct, q.pair);   // Dec-27: high since the token arrived + price at arrival
+        const peak0 = Math.max(q.price, arr?.high || 0);
+        const g = { addr: mint, symbol: q.symbol, adoptPrice: q.price, peak: peak0, gap: guardGap(), stop: peak0 * (1 - guardGap()), belowFirst: 0, belowLast: 0, belowN: 0, sellBusy: false, nextTry: 0, walletId: wallet.id, addedAt: now, arrivalPrice: arr?.arrivalPrice || null, arrivedAt: arr?.arrivedAt || null };
         GUARD.set(mint, g); added++; dirty = true;
         const own = MSL.has(mint);
         await sendTelegram(`🛡 *WALLET GUARD — token adopted*\n*${mslClean(q.symbol)}* ≈ $${usd.toFixed(2)} at $${fmtPrice(q.price)}\n` +
-          (own ? `Your own /sl stop applies to it.` : `Stop: ${(guardGap() * 100).toFixed(0)}% below the highest price (now $${fmtPrice(g.stop)}), ${FLOOR.pct > 0 ? 'your /sl all setting' : 'the default 50% because /sl all is off'}. If it falls to the stop the bot sells it at once.`) +
+          (arr && arr.arrivalPrice ? `📍 Arrived ${Math.round((now - arr.arrivedAt) / 60000)} min ago at $${fmtPrice(arr.arrivalPrice)} (${q.price >= arr.arrivalPrice ? '+' : ''}${((q.price / arr.arrivalPrice - 1) * 100).toFixed(1)}% now) · high since arrival $${fmtPrice(peak0)}\n` : `📍 Arrival time not found: the stop starts from the current price.\n`) +
+          (own ? `Your own /sl stop applies to it.` : `Stop: ${(guardGap() * 100).toFixed(0)}% below the highest price (now $${fmtPrice(g.stop)}), ${FLOOR.pct > 0 ? 'your /sl all setting' : 'the default 50% because /sl all is off'}. ` + (g.stop >= q.price ? `⚠️ The price is already at or below the stop: the bot sells it now.` : `If it falls to the stop the bot sells it at once.`)) +
           `\n_/noadopt ${mint} keeps it out._`).catch(() => {});
       }
     }
@@ -8820,7 +8853,7 @@ async function guardSell(g, reason, info, curPrice) {
       if (MSL.has(g.addr)) { MSL.delete(g.addr); await mslSave(true); }
       await guardSave();
       if (db) db.collection('wallet_guard_history').add({ addr: g.addr, symbol: g.symbol, reason, adoptPrice: g.adoptPrice, peak: g.peak, stop: info.stop, exitPrice: px, tx: res.txHash, closedAt: Date.now() }).catch(() => {});
-      await sendTelegram(`🛡 *WALLET GUARD — SOLD*\n*${mslClean(g.symbol)}* ${reason === 'MANUAL_SL' ? 'your /sl stop' : 'guard stop'} $${fmtPrice(info.stop)} (high $${fmtPrice(info.peak)})\n📥 Exit price: $${fmtPrice(px)} (${chg >= 0 ? '+' : ''}${chg.toFixed(1)}% vs the price when the guard adopted it)\n📡 [Tx](https://solscan.io/tx/${res.txHash})`).catch(() => {});
+      await sendTelegram(`🛡 *WALLET GUARD — SOLD*\n*${mslClean(g.symbol)}* ${reason === 'MANUAL_SL' ? 'your /sl stop' : 'guard stop'} $${fmtPrice(info.stop)} (high $${fmtPrice(info.peak)})\n📥 Exit price: $${fmtPrice(px)} (${chg >= 0 ? '+' : ''}${chg.toFixed(1)}% vs the price when the guard adopted it)\n${g.arrivalPrice ? `📍 vs arrival price $${fmtPrice(g.arrivalPrice)}: ${px >= g.arrivalPrice ? '+' : ''}${((px / g.arrivalPrice - 1) * 100).toFixed(1)}%\n` : ''}📡 [Tx](https://solscan.io/tx/${res.txHash})`).catch(() => {});
       return;
     }
     const err = res?.error || 'Unknown error';
@@ -8837,13 +8870,13 @@ async function guardSell(g, reason, info, curPrice) {
   } catch (e) { g.nextTry = Date.now() + 5000; console.log(`[GUARD] sell error ${g.symbol}: ${e.message}`); }
   finally { g.sellBusy = false; }
 }
-async function guardTick() {
+async function guardTick(pre) {
   if (!GUARD.size || _guardTickBusy) return;
   _guardTickBusy = true;
   try {
     const cfg = await getTradingConfig();
     if ((cfg.tradingMode || 'paper') === 'real') return;
-    const prices = await mslPrices([...GUARD.keys()]);
+    const prices = pre || await mslPrices([...GUARD.keys()]);
     const now = Date.now(); let dirty = false;
     for (const g of [...GUARD.values()]) {
       const q = prices.get(g.addr); if (!q) continue;
@@ -8932,6 +8965,27 @@ async function checkCommand(addr) {
   return { text: text + (heliusBlocked ? `\n\n⚠️ *The bot's own entry gate would refuse this token (Helius BLOCKED). A manual tap still enters it.*` : '') + `\n\n💰 Est. size if you enter: $${size.toFixed(0)} (${(cfg.tradingMode || 'paper') === 'real' ? 'REAL' : 'paper'} mode)`,
     buttons: [[{ text: `✅ Enter Trade ($${size.toFixed(0)})`, callback_data: `check_enter:${addr}` }, { text: '👛 I bought it — adopt now', callback_data: `check_adopt:${addr}` }]] };
 }
+// ── Dec-27 (Manny): ONE shared price loop for every stop (/sl <address>, the /sl all floor, the wallet guard). ──
+// One DexScreener call per cycle covers all watched tokens (30 per call), every 0.5 s. If DexScreener answers badly the loop slows down (up to 2 s) and speeds up again when it recovers.
+let _stopPollMs = 500, _stopOk = 0, _stopCycleBusy = false;
+const stopLoopStats = { cycles: 0, slow: 0, last: 0 };
+async function stopCycle() {
+  if (_stopCycleBusy) return;
+  _stopCycleBusy = true;
+  try {
+    const addrs = new Set([...MSL.keys(), ...GUARD.keys()]);
+    if (FLOOR.pct > 0) { try { for (const p of ((await getOpenPositions()) || [])) if (p.address && !p.closeRequested && !stopClosing.has(p.id)) addrs.add(p.address); } catch (_e) { /* next cycle */ } }
+    if (!addrs.size) return;
+    const prices = await mslPrices([...addrs]);
+    stopLoopStats.cycles++; stopLoopStats.last = Date.now();
+    if (prices.failed) { _stopPollMs = Math.min(2000, _stopPollMs * 2); _stopOk = 0; stopLoopStats.slow++; }
+    else if (_stopPollMs > 500 && ++_stopOk >= 20) { _stopPollMs = Math.max(500, _stopPollMs / 2); _stopOk = 0; }
+    if (prices.failed && !prices.size) return;
+    await Promise.all([mslTick(prices).catch(() => {}), floorTick(prices).catch(() => {}), guardTick(prices).catch(() => {})]);
+  } catch (e) { console.log(`[STOPS] cycle error: ${e.message}`); }
+  finally { _stopCycleBusy = false; }
+}
+function stopLoopStart() { stopCycle().finally(() => setTimeout(stopLoopStart, _stopPollMs)); }
 const calibTellSafe = (m) => sendTelegram(m).catch(() => {});
 async function mslCommand(parts) {
   const sub = (parts[1] || '').toLowerCase();
@@ -9708,6 +9762,7 @@ async function detectAndRecoverOrphans(force = false) {
         mintAddress,
         rawBalance,
         decimals: info.tokenAmount?.decimals ?? 6,
+        tokenAccount: acct.pubkey ? String(acct.pubkey) : null,   // Dec-27: for the arrival lookup
       });
     }
     if (!orphans.length) return 0;
@@ -9740,15 +9795,20 @@ async function detectAndRecoverOrphans(force = false) {
         const liq     = best.liquidity?.usd   || 0;
         const mcap    = parseFloat(best.marketCap || best.fdv || 0);
 
-        // Create recovery position — entry = current price, SL = 50% below current
+        const arr  = await walletArrival(orphan.mintAddress, orphan.tokenAccount, best.pairAddress);   // Dec-27: high since the token arrived
+        const peak = Math.max(price, arr?.high || 0);
+        const slAt = peak * (slTrailMode === '50' ? 0.50 : 0.70);
+        // Create recovery position — entry = current price, SL = 50% below the highest price since arrival (current price when unknown)
         const ref = db.collection(positions).doc();
         const recoveryPos = {
           symbol,
           address:           orphan.mintAddress,
           chain:             'solana',
           entryPrice:        price,
-          currentSL:         price * (slTrailMode === '50' ? 0.50 : 0.70),
-          peakPrice:         price,
+          currentSL:         slAt,
+          peakPrice:         peak,
+          arrivalPrice:      arr?.arrivalPrice || null,
+          arrivedAt:         arr?.arrivedAt || null,
           size:              usdValue,
           remaining:         1.0,
           pnl:               0,
@@ -9781,12 +9841,13 @@ async function detectAndRecoverOrphans(force = false) {
           `*${symbol}* found in wallet with no position record.\n\n` +
           `💵 Est. value: *$${usdValue.toFixed(2)}*\n` +
           `📈 Current price: $${fmtPrice(price)}\n` +
-          `🛑 SL set at: $${fmtPrice(price * 0.50)} (50% below current)\n\n` +
+          (arr && arr.arrivalPrice ? `📍 Arrived ${Math.round((Date.now() - arr.arrivedAt) / 60000)} min ago at $${fmtPrice(arr.arrivalPrice)} (${price >= arr.arrivalPrice ? '+' : ''}${((price / arr.arrivalPrice - 1) * 100).toFixed(1)}% now) · high since arrival $${fmtPrice(peak)}\n` : `📍 Arrival time not found: the stop starts from the current price.\n`) +
+          `🛑 SL set at: $${fmtPrice(slAt)} (${slTrailMode === '50' ? '50' : '30'}% below the high)${slAt >= price ? ' ⚠️ price is already at or below it — the bot sells now' : ''}\n\n` +
           `Bot is now monitoring with standard SL/TP rules.\n` +
-          `Entry = current price. SL trails up as price rises.\n` +
+          `Stop-loss base = highest price since arrival. SL trails up as price rises.\n` +
           `🔗 [Chart](${dexUrl})`
         ).catch(() => {});
-        console.log(`[ORPHAN] ♻️ Recovered ${symbol} ($${usdValue.toFixed(2)}) price $${fmtPrice(price)} SL $${fmtPrice(price * 0.50)}`);
+        console.log(`[ORPHAN] ♻️ Recovered ${symbol} ($${usdValue.toFixed(2)}) price $${fmtPrice(price)} SL $${fmtPrice(slAt)} (peak $${fmtPrice(peak)})`);
 
         await sleep(500); // pace DexScreener calls
       } catch(orphanErr) {
@@ -12704,12 +12765,10 @@ async function main() {
   setInterval(() => { trendPrefetchTick().catch(() => {}); }, 2500);
   await noAdoptLoad();                                   // Dec-23: no-adopt list
   await mslLoad();                                       // Dec-23: manual trailing stops
-  setInterval(() => { mslTick().catch(() => {}); }, 2000);
   await floorLoad();                                     // Dec-24: standing trailing floor
-  setInterval(() => { floorTick().catch(() => {}); }, 2000);
   await guardLoad();                                     // Dec-25: wallet guard (paper mode)
   setInterval(() => { guardScan().catch(() => {}); }, 5000);
-  setInterval(() => { guardTick().catch(() => {}); }, 2000);
+  stopLoopStart();                                       // Dec-27: one shared 0.5 s price loop for /sl, the floor and the guard
   await lockLoad();                                      // Dec-20: profit-lock settings
   await calibLoad();                                     // Dec-17: calibration engine state + calibrated floors
   setInterval(() => { try { calibDayCheck(); } catch (_e) {} calibSave().catch(() => {}); }, 300_000);
