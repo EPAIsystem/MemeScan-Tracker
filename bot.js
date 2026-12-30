@@ -1,6 +1,6 @@
 const https = require('https');
 // Dec-10: build stamp — shown in /status and entry alerts so trades can be tied to the code that made them
-const BUILD_TAG = 'dec2base-pure36';
+const BUILD_TAG = 'dec2base-pure37';
 const BUILD_ID  = (() => {
   try { return require('child_process').execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
   catch (_e) { return (process.env.FLY_IMAGE_REF || process.env.FLY_MACHINE_VERSION || 'nogit').split(':').pop().slice(0, 14); }
@@ -3405,8 +3405,11 @@ async function generateDiagnosticReport(isFinalReport = false) {
     // ── 1. Closed trades from Firestore (cached 5 min to stay inside Spark quota) ──
     // Dec-11: manual closes (clear-all, close command, tap-close) are not strategy results — leave them out of the report
     const _allDiag = await getDiagTrades();
-    const closed = _allDiag.filter(t => !String(t.exitReason || '').toUpperCase().startsWith('MANUAL'));
-    const _manualExcluded = _allDiag.length - closed.length;
+    const _noManual = _allDiag.filter(t => !String(t.exitReason || '').toUpperCase().startsWith('MANUAL'));
+    const _manualExcluded = _allDiag.length - _noManual.length;
+    // Dec-30 (Manny): LIQ_DRAINED exits are left out of every total — the exit price of a drained pool is unreliable and records fake gains (e.g. +239,953%)
+    const closed = _noManual.filter(t => String(t.exitReason || '').toUpperCase() !== 'LIQ_DRAINED');
+    const _drainExcluded = _noManual.length - closed.length;
 
     // ── 2. Still-open diagnostic positions (unrealized) ──────────────────────
     let openDiag = [];
@@ -3848,6 +3851,7 @@ async function generateDiagnosticReport(isFinalReport = false) {
       headerLine,
       `Win Rate (>+5%): *${pct(profitableTotal,total)}* | Avg Gain: *${avg(allGains)}%*`,
       _manualExcluded > 0 ? `_${_manualExcluded} manual close(s) excluded from these stats_` : null,
+      _drainExcluded > 0 ? `_${_drainExcluded} LIQ DRAINED trade(s) excluded from every figure above: a drained pool gives an unreliable exit price (it records fake gains)_` : null,
       ``,
       pnlSection,
       ``,
@@ -8682,7 +8686,7 @@ async function floorTick(pre) {
   if (!FLOOR.pct || _floorBusy) return;
   _floorBusy = true;
   try {
-    const positions = ((await getOpenPositions()) || []).filter(p => p.address && !p.closeRequested && !stopClosing.has(p.id) && !MSL.has(p.address));
+    const positions = ((await getOpenPositions()) || []).filter(p => p.address && p.tradingMode === 'real' && !p.closeRequested && !stopClosing.has(p.id) && !MSL.has(p.address));   // Dec-30 (Manny): real-money positions only; paper positions keep the bot's own stops
     const live = new Set(positions.map(p => p.id));
     let changed = false;
     for (const id of [...FLOOR.st.keys()]) if (!live.has(id)) { FLOOR.st.delete(id); changed = true; }
@@ -8714,14 +8718,14 @@ async function floorTick(pre) {
 async function floorCommand(args) {
   const a = (args[0] || '').toLowerCase();
   if (!a) return FLOOR.pct
-    ? `🛡 *Standing floor is ON*: ${(FLOOR.pct * 100).toFixed(1)}% below the highest price, for every position the bot holds (${FLOOR.st.size} tracked now). A coin with your own /sl <address> stop follows that stop instead.\n/sl all off turns it off · /sl all 20% changes it.`
+    ? `🛡 *Standing floor is ON*: ${(FLOOR.pct * 100).toFixed(1)}% below the highest price, for every REAL-money position the bot holds and every token in the wallet guard (${FLOOR.st.size} tracked now). Paper positions are not touched. A coin with your own /sl <address> stop follows that stop instead.\n/sl all off turns it off · /sl all 20% changes it.`
     : `🛡 *Standing floor is OFF.* /sl all 25% turns it on: every position the bot holds trails 25% below its highest price.`;
   if (a === 'off') { FLOOR.pct = null; FLOOR.st.clear(); await floorSave(); return '🛡 Standing floor turned OFF.'; }
   const parsed = slParse([a]); if (parsed.err) return parsed.err;
   if (parsed.pct === null) return 'Give a percent, for example /sl all 25%.';
   FLOOR.pct = parsed.pct; for (const st of FLOOR.st.values()) { st.gap = parsed.pct; st.stop = st.peak * (1 - parsed.pct); }   // Dec-27: highs already seen are kept; only the gap changes
   await floorSave();
-  return `🛡 *Standing floor set: ${(FLOOR.pct * 100).toFixed(1)}%*\nEvery position the bot holds (now and later) trails ${(FLOOR.pct * 100).toFixed(1)}% below its highest price, never moving down. If hit (the first price reading at or below it) the bot sells it. A coin with your own /sl <address> stop follows that stop instead.`;
+  return `🛡 *Standing floor set: ${(FLOOR.pct * 100).toFixed(1)}%*\nEvery real-money position the bot holds, and every wallet-guard token (now and later), trails ${(FLOOR.pct * 100).toFixed(1)}% below its highest price, never moving down. If hit (the first price reading at or below it) the bot sells it. A coin with your own /sl <address> stop follows that stop instead.`;
 }
 // ── Dec-27 (Manny, option 1): the highest price since a token ARRIVED in the bot wallet, plus the price at arrival. ──
 // Arrival = block time of the oldest transaction on the token account (Helius). High / arrival price = candles from the pool since then (GeckoTerminal).
@@ -8974,7 +8978,7 @@ async function stopCycle() {
   _stopCycleBusy = true;
   try {
     const addrs = new Set([...MSL.keys(), ...GUARD.keys()]);
-    if (FLOOR.pct > 0) { try { for (const p of ((await getOpenPositions()) || [])) if (p.address && !p.closeRequested && !stopClosing.has(p.id)) addrs.add(p.address); } catch (_e) { /* next cycle */ } }
+    if (FLOOR.pct > 0) { try { for (const p of ((await getOpenPositions()) || [])) if (p.address && p.tradingMode === 'real' && !p.closeRequested && !stopClosing.has(p.id)) addrs.add(p.address); } catch (_e) { /* next cycle */ } }
     if (!addrs.size) return;
     const prices = await mslPrices([...addrs]);
     stopLoopStats.cycles++; stopLoopStats.last = Date.now();
